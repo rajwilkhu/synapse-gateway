@@ -478,8 +478,8 @@ fn parse_response(
     model: &str,
     v: &Value,
 ) -> Result<Completion, crate::error::GatewayError> {
-    let content = v["candidates"][0]["content"]["parts"]
-        .as_array()
+    let parts = v["candidates"][0]["content"]["parts"].as_array();
+    let content = parts
         .map(|parts| {
             parts
                 .iter()
@@ -489,13 +489,27 @@ fn parse_response(
                 .join("")
         })
         .unwrap_or_default();
+    // Mirrors the `content` chain above with the predicate flipped — same
+    // `is_thought_part` filter, same text extraction and join, so the two
+    // cannot drift in shape. A result that is empty or whitespace-only
+    // becomes `None`, never `Some("")` — matching `Completion.reasoning`'s
+    // own "non-whitespace" contract (see its doc comment).
+    let reasoning = parts
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| is_thought_part(p))
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .filter(|s| !s.trim().is_empty());
     let usage = &v["usageMetadata"];
     Ok(Completion {
         provider: provider.to_string(),
         model: model.to_string(),
         content,
-        // Task 2 wires the model's thought parts through here.
-        reasoning: None,
+        reasoning,
         tool_calls: Vec::new(),
         finish_reason: FinishReason::Stop,
         input_tokens: usage["promptTokenCount"].as_u64().unwrap_or(0),
@@ -520,6 +534,11 @@ pub fn vertex_chunk_to_items(chunk: &Value, tool_index: &mut u32) -> Vec<StreamI
     if let Some(parts) = chunk["candidates"][0]["content"]["parts"].as_array() {
         for p in parts {
             if is_thought_part(p) {
+                if let Some(text) = p["text"].as_str() {
+                    if !text.is_empty() {
+                        out.push(StreamItem::Reasoning(text.to_string()));
+                    }
+                }
                 continue;
             }
             if let Some(text) = p["text"].as_str() {
@@ -624,7 +643,142 @@ mod tests {
             ]}}]
         });
         let items = vertex_chunk_to_items(&chunk, &mut idx);
-        assert_eq!(items, vec![StreamItem::Delta("answer".into())]);
+        // The thought part no longer vanishes — it surfaces as `Reasoning`,
+        // never as a `Delta` (which would pollute `content`).
+        assert_eq!(
+            items,
+            vec![
+                StreamItem::Reasoning("internal reasoning".into()),
+                StreamItem::Delta("answer".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_response_collects_thought_text_into_reasoning() {
+        let v = serde_json::json!({
+            "candidates": [{"content": {"parts": [
+                {"text": "thinking", "thought": true},
+                {"text": "answer"}
+            ], "role": "model"}}],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}
+        });
+        let c = parse_response("vertex", "gemini-3-pro", &v).unwrap();
+        assert_eq!(c.content, "answer");
+        assert_eq!(c.reasoning, Some("thinking".into()));
+    }
+
+    #[test]
+    fn thought_part_stays_out_of_content_under_response_schema() {
+        // A structured-output reply still carries its thought part as plain
+        // text alongside the schema-shaped answer text. `content` must be
+        // exactly the schema JSON — no thought text leaked in — while
+        // `reasoning` carries the thought separately.
+        let v = serde_json::json!({
+            "candidates": [{"content": {"parts": [
+                {"text": "the user wants a structured object", "thought": true},
+                {"text": "{\"answer\":42}"}
+            ], "role": "model"}}],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}
+        });
+        let c = parse_response("vertex", "gemini-3-pro", &v).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&c.content).unwrap();
+        assert_eq!(parsed, serde_json::json!({"answer": 42}));
+        assert!(!c.content.contains("the user wants a structured object"));
+        assert_eq!(
+            c.reasoning,
+            Some("the user wants a structured object".into())
+        );
+    }
+
+    #[test]
+    fn parse_response_without_thoughts_leaves_reasoning_none() {
+        let v = serde_json::json!({
+            "candidates": [{"content": {"parts": [{"text": "answer"}], "role": "model"}}],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}
+        });
+        let c = parse_response("vertex", "gemini-3-pro", &v).unwrap();
+        assert_eq!(c.reasoning, None);
+    }
+
+    #[test]
+    fn chunk_emits_reasoning_then_delta_in_part_order() {
+        use crate::routing::stream::StreamItem;
+        let mut idx = 0u32;
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": "t", "thought": true},
+                {"text": "a"}
+            ]}}]
+        });
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        assert_eq!(
+            items,
+            vec![
+                StreamItem::Reasoning("t".into()),
+                StreamItem::Delta("a".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn chunk_emits_delta_then_reasoning_in_part_order() {
+        use crate::routing::stream::StreamItem;
+        let mut idx = 0u32;
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": "a"},
+                {"text": "t", "thought": true}
+            ]}}]
+        });
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        assert_eq!(
+            items,
+            vec![
+                StreamItem::Delta("a".into()),
+                StreamItem::Reasoning("t".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_thought_part_emits_no_item() {
+        let mut idx = 0u32;
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": "", "thought": true}
+            ]}}]
+        });
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        assert_eq!(items, Vec::new());
+    }
+
+    #[test]
+    fn both_paths_agree_on_the_same_parts() {
+        use crate::routing::stream::StreamItem;
+        let parts = serde_json::json!([
+            {"text": "thinking part", "thought": true},
+            {"text": "answer part"}
+        ]);
+        let v = serde_json::json!({
+            "candidates": [{"content": {"parts": parts.clone(), "role": "model"}}],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1}
+        });
+        let c = parse_response("vertex", "gemini-3-pro", &v).unwrap();
+
+        let chunk =
+            serde_json::json!({"candidates": [{"content": {"role": "model", "parts": parts}}]});
+        let mut idx = 0u32;
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        let streamed_reasoning = items
+            .into_iter()
+            .find_map(|i| match i {
+                StreamItem::Reasoning(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+
+        assert_eq!(c.reasoning, Some(streamed_reasoning));
     }
 
     #[test]

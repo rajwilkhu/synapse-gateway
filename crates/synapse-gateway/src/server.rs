@@ -987,6 +987,45 @@ mod tests {
     use super::*;
     use http_body_util::BodyExt;
 
+    #[test]
+    fn openai_json_renders_reasoning_content_on_the_message() {
+        // Pins the buffered path end to end: a `Completion` carrying
+        // `reasoning: Some(...)` must surface `reasoning_content` on the
+        // message, exercising the `Accumulator` wiring in `openai_json`
+        // rather than stopping at the `Completion` boundary.
+        let c = crate::routing::executor::Completion {
+            provider: "vertex".into(),
+            model: "gemini-3-pro".into(),
+            content: "answer".into(),
+            reasoning: Some("thinking".into()),
+            tool_calls: Vec::new(),
+            finish_reason: crate::routing::stream::FinishReason::Stop,
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        let v = openai_json(&c, "req-1");
+        assert_eq!(v["choices"][0]["message"]["reasoning_content"], "thinking");
+        assert_eq!(v["choices"][0]["message"]["content"], "answer");
+    }
+
+    #[test]
+    fn openai_json_without_reasoning_omits_reasoning_content() {
+        let c = crate::routing::executor::Completion {
+            provider: "vertex".into(),
+            model: "gemini-3-pro".into(),
+            content: "answer".into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            finish_reason: crate::routing::stream::FinishReason::Stop,
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        let v = openai_json(&c, "req-1");
+        assert!(v["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none());
+    }
+
     #[tokio::test]
     async fn gemini_block_metadata_names_the_patterns() {
         let resp = gemini_error(GatewayError::ContentBlocked {
