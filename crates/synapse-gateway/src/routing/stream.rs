@@ -202,7 +202,17 @@ pub fn stream_item_to_sse_json(item: &StreamItem, id: &str, model: &str) -> Valu
     };
     match item {
         StreamItem::Delta(t) => base(json!({ "content": t }), Value::Null),
-        StreamItem::Reasoning(t) => base(json!({ "reasoning_content": t }), Value::Null),
+        // Gate on the same rule as the buffered message path: an empty or
+        // whitespace-only reasoning fragment emits no `reasoning_content`
+        // key at all, not an empty one (see `with_reasoning_content`). This
+        // layer can't skip the chunk entirely (`stream_item_to_sse_json`
+        // must return a `Value`), so an empty delta stands in — ordinary in
+        // OpenAI streams (the opening chunk routinely carries only a role)
+        // and renders nothing on the client.
+        StreamItem::Reasoning(t) => match t.trim().is_empty() {
+            true => base(json!({}), Value::Null),
+            false => base(json!({ "reasoning_content": t }), Value::Null),
+        },
         StreamItem::ToolCallDelta {
             index,
             id: cid,
@@ -474,5 +484,29 @@ mod tests {
         let v = acc.to_openai_response("abc", "m");
         assert_eq!(v["choices"][0]["message"]["content"], "the answer");
         assert!(!v["choices"][0]["message"]["content"].is_null());
+    }
+
+    #[test]
+    fn whitespace_only_reasoning_delta_carries_no_key() {
+        let v = stream_item_to_sse_json(&StreamItem::Reasoning("  \n\t ".into()), "abc", "m");
+        assert!(v["choices"][0]["delta"].get("reasoning_content").is_none());
+        assert_eq!(v["choices"][0]["delta"], json!({}));
+        assert_eq!(v["choices"][0]["finish_reason"], Value::Null);
+    }
+
+    #[test]
+    fn reasoning_only_message_keeps_an_empty_answer_content() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::Reasoning("let me think".into()));
+        acc.push(StreamItem::Done {
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: FinishReason::Stop,
+        });
+        let v = acc.to_openai_response("abc", "m");
+        let message = &v["choices"][0]["message"];
+        assert_eq!(message["reasoning_content"], "let me think");
+        assert_eq!(message["content"], "");
+        assert!(!message["content"].is_null());
     }
 }
