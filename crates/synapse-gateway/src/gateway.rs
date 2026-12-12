@@ -597,6 +597,9 @@ impl Gateway {
                         model: value["model"].as_str().unwrap_or(&model).to_string(),
                         content: serde_json::to_string(&value["answers"])
                             .unwrap_or_else(|_| "{}".into()),
+                        // Jev's content is a serialised typesafe extraction, not a
+                        // Vertex response; this lane has no reasoning producer.
+                        reasoning: None,
                         tool_calls: Vec::new(),
                         finish_reason: FinishReason::Stop,
                         input_tokens: value["usage"]["input_tokens"].as_u64().unwrap_or(0),
@@ -759,8 +762,11 @@ impl Gateway {
             .policy_of(&req.model)
             .unwrap_or("default")
             .to_string();
-        let output = (lane_str != "jev" && self.guard.has_output(&policy))
-            .then(|| OutputGuard::new(self.guard.clone(), policy.clone()));
+        // The Jev lane has neither output screening nor a reasoning producer,
+        // so one condition decides both guards.
+        let screened = lane_str != "jev" && self.guard.has_output(&policy);
+        let output = screened.then(|| OutputGuard::new(self.guard.clone(), policy.clone()));
+        let reasoning = ReasoningScreen::new(screened, &self.guard, &policy);
         Ok(GuardedStream::new(
             committed.stream,
             model,
@@ -768,6 +774,7 @@ impl Gateway {
             routing,
             policy,
             output,
+            reasoning,
         ))
     }
 
@@ -886,12 +893,21 @@ impl Gateway {
             if !scan.blockers.is_empty() {
                 completion.content.clear();
                 completion.tool_calls.clear();
+                // A blocked answer takes its reasoning with it: the trace that
+                // produced the blocked text must not ship in its place.
+                completion.reasoning = None;
                 completion.finish_reason = FinishReason::ContentFilter;
                 guard_signal = Some("blocked");
                 status = "blocked";
             } else if scan.outcome == "masked" {
                 guard_signal = Some("masked");
             }
+            // Reasoning rides the same policy on its own scan. A blocking
+            // match drops only the reasoning: `content`, `status` and
+            // `guard_signal` stay exactly as the answer's own scan left them,
+            // so a blocked reasoning can never fail the request.
+            completion.reasoning =
+                screen_reasoning(&self.guard, &policy, completion.reasoning.take());
         }
         self.record(
             ctx,
@@ -1426,6 +1442,7 @@ impl Drop for StreamSideEffects {
             provider: self.provider.clone(),
             model: self.model.clone(),
             content: String::new(),
+            reasoning: None,
             tool_calls: Vec::new(),
             finish_reason: FinishReason::Stop,
             input_tokens: self.input_tokens,
@@ -1449,11 +1466,139 @@ impl Drop for StreamSideEffects {
     }
 }
 
+/// Screen a buffered reply's reasoning under the route's output policy,
+/// masking in place and recording its own scan. A blocking match returns
+/// `None` — the reasoning is dropped and nothing else is: the caller's
+/// `content`, `status`, `guard_signal` and `finish_reason` are untouched, so a
+/// blocked reasoning can never fail a request. `None` in is `None` out, and
+/// records nothing.
+fn screen_reasoning(
+    engine: &GuardEngine,
+    policy: &str,
+    reasoning: Option<String>,
+) -> Option<String> {
+    reasoning.and_then(|mut text| {
+        let scan_started = Instant::now();
+        let scan = engine.screen_output(policy, &mut text);
+        engine.record_output_scan_with_scanners(
+            policy,
+            scan.outcome,
+            scan_started.elapsed().as_secs_f64(),
+            &scan.matched,
+        );
+        scan.blockers.is_empty().then_some(text)
+    })
+}
+
+/// The reasoning channel's output screening, held beside — never merged with —
+/// the answer's `OutputGuard`.
+///
+/// Reasoning is screened by the same route policy as answer text, but through
+/// its **own** guard, for two reasons. Releasing it through the answer's guard
+/// would re-emit it with `push_text`, as a `StreamItem::Delta`, making the
+/// model's reasoning answer content — the exact corruption
+/// `vertex_native::is_thought_part` exists to prevent. And pushing reasoning
+/// into the answer guard would flush the answer's held text mid-stream,
+/// changing how answer text is chunked and scanned.
+///
+/// A blocking match drops the reasoning and only the reasoning: the answer
+/// keeps streaming, the stream does not end, `finish_reason` is untouched, and
+/// the run does not fail.
+///
+/// On a screened route this guard holds back `output_holdback_chars` (default
+/// 256) exactly as the answer's guard does, because scanning text that spans
+/// fragments inherently requires holding it. So a trace shorter than the
+/// holdback is not released per chunk: it arrives at the flush — end of
+/// stream (or `Done`), ahead of the answer's own held tail — rather than
+/// fragment by fragment. This is the same trade-off the answer channel
+/// already makes, and the alternative — releasing reasoning unscreened to
+/// keep it live — is the thing the owner decided against; do not "fix" a late
+/// headline that way.
+pub(crate) enum ReasoningScreen {
+    /// No output screening on this route (and so on the Jev lane, which has
+    /// no reasoning producer either): fragments pass through as they are,
+    /// exactly as answer deltas do with no `OutputGuard`.
+    Off,
+    /// Screening is configured, but no reasoning has arrived yet. The guard
+    /// is built on the first fragment because an `OutputGuard` records one
+    /// scan per existence: a response with no reasoning must record exactly
+    /// the one output scan it recorded before this channel existed.
+    Idle(Arc<GuardEngine>, String),
+    /// Screening this response's reasoning.
+    On(OutputGuard),
+    /// A blocking match was screened out. Every later fragment is dropped
+    /// too, so a trace that trips the policy never ships in pieces.
+    Dropped,
+}
+
+impl ReasoningScreen {
+    /// `Off` unless `screened`, which is the answer guard's own condition
+    /// (`lane != "jev" && engine.has_output(policy)`), under the same policy.
+    pub(crate) fn new(screened: bool, engine: &Arc<GuardEngine>, policy: &str) -> Self {
+        match screened {
+            true => Self::Idle(engine.clone(), policy.to_string()),
+            false => Self::Off,
+        }
+    }
+
+    /// Screen one reasoning fragment, returning what may be released.
+    fn push(&mut self, text: String) -> Option<String> {
+        match self {
+            Self::Off => Some(text),
+            Self::Dropped => None,
+            Self::Idle(..) | Self::On(_) => self.screen(|g| g.push(&text)),
+        }
+    }
+
+    /// Release whatever the guard still holds: `OutputGuard::flush`
+    /// mid-stream, `OutputGuard::finish` at the end of the stream so the
+    /// reasoning scan is recorded once with its worst outcome. A guard that
+    /// never saw a fragment is never built, and so records nothing.
+    fn release(&mut self, release: fn(&mut OutputGuard) -> Release) -> Option<String> {
+        match self {
+            Self::On(_) => self.screen(release),
+            _ => None,
+        }
+    }
+
+    /// Run `f` on this response's guard, building it on first use.
+    fn screen(&mut self, f: impl FnOnce(&mut OutputGuard) -> Release) -> Option<String> {
+        match std::mem::replace(self, Self::Dropped) {
+            Self::Idle(engine, policy) => self.apply(OutputGuard::new(engine, policy), f),
+            Self::On(guard) => self.apply(guard, f),
+            // Unreachable: both callers match `Idle`/`On` first. Restore the
+            // state rather than leaving the placeholder behind.
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    /// `f` on `guard`, which survives (as `On`) only while nothing blocks:
+    /// a block leaves the channel `Dropped` and releases nothing. The guard
+    /// records the blocking scan itself, so the outcome is observable.
+    fn apply(
+        &mut self,
+        mut guard: OutputGuard,
+        f: impl FnOnce(&mut OutputGuard) -> Release,
+    ) -> Option<String> {
+        match f(&mut guard) {
+            Release::Text(text) => {
+                *self = Self::On(guard);
+                Some(text)
+            }
+            Release::Blocked(_) => None,
+        }
+    }
+}
+
 /// A streaming response that yields normalized `StreamItem`s and fires
 /// cost/ledger/metrics exactly once when fully consumed OR dropped early
 /// (via the owned `StreamSideEffects` guard). With an `OutputGuard`, delta
 /// text is released only after screening, and a block ends the stream with a
-/// `content_filter` `Done` and a `Blocked` item. Transport-independent.
+/// `content_filter` `Done` and a `Blocked` item. Reasoning is screened
+/// separately, by `ReasoningScreen`. Transport-independent.
 pub struct GuardedStream {
     inner: BoxStream<'static, Result<StreamItem, LegError>>,
     model: String,
@@ -1461,6 +1606,7 @@ pub struct GuardedStream {
     routing: RoutingReport,
     policy: String,
     output: Option<OutputGuard>,
+    reasoning: ReasoningScreen,
     pending: VecDeque<Result<StreamItem, LegError>>,
     ended: bool,
 }
@@ -1473,6 +1619,7 @@ impl GuardedStream {
         routing: RoutingReport,
         policy: String,
         output: Option<OutputGuard>,
+        reasoning: ReasoningScreen,
     ) -> Self {
         Self {
             inner,
@@ -1481,14 +1628,37 @@ impl GuardedStream {
             routing,
             policy,
             output,
+            reasoning,
             pending: VecDeque::new(),
             ended: false,
         }
     }
 
-    /// Queue `item`, passing delta text through the output guard. Tool-call
-    /// deltas and `Done` flush held text first, so order is kept.
+    /// Queue `item`. A `Reasoning` fragment goes through the reasoning guard
+    /// and is re-emitted as a `Reasoning` item; everything else goes through
+    /// the answer guard. The `Reasoning` arm is explicit on purpose: falling
+    /// into `screen_answer`'s catch-all would flush the answer guard
+    /// mid-stream and release the reasoning as a `Delta` — answer content.
     fn screen(&mut self, item: StreamItem) {
+        match item {
+            StreamItem::Reasoning(text) => {
+                let released = self.reasoning.push(text);
+                self.push_reasoning(released);
+            }
+            // `Done` is terminal: held reasoning is released ahead of it so
+            // it keeps its place in the stream.
+            StreamItem::Done { .. } => {
+                self.release_reasoning(OutputGuard::flush);
+                self.screen_answer(item);
+            }
+            item => self.screen_answer(item),
+        }
+    }
+
+    /// Queue a non-reasoning `item`, passing delta text through the output
+    /// guard. Tool-call deltas and `Done` flush held text first, so order is
+    /// kept.
+    fn screen_answer(&mut self, item: StreamItem) {
         let Some(output) = self.output.as_mut() else {
             self.pending.push_back(Ok(item));
             return;
@@ -1508,6 +1678,24 @@ impl GuardedStream {
         }
     }
 
+    /// Queue whatever the reasoning guard still holds, screened. A blocking
+    /// match drops it — never `block`, so the answer still returns.
+    fn release_reasoning(&mut self, release: fn(&mut OutputGuard) -> Release) {
+        let released = self.reasoning.release(release);
+        self.push_reasoning(released);
+    }
+
+    /// Queue released reasoning as a `Reasoning` item. Never `push_text`:
+    /// reasoning released as a `Delta` would become answer content.
+    fn push_reasoning(&mut self, released: Option<String>) {
+        match released {
+            Some(text) if !text.is_empty() => {
+                self.pending.push_back(Ok(StreamItem::Reasoning(text)))
+            }
+            _ => {}
+        }
+    }
+
     /// Queue whatever the output guard still holds, screened, or block.
     /// `release` is `OutputGuard::flush`, or `OutputGuard::finish` at the end
     /// of the stream so the scan is recorded once with its worst outcome.
@@ -1523,6 +1711,7 @@ impl GuardedStream {
     /// replaces the error.
     fn fail(&mut self, e: LegError) {
         self.guard.mark_error();
+        self.release_reasoning(OutputGuard::flush);
         self.release_held(OutputGuard::flush);
         if !self.ended {
             self.pending.push_back(Err(e));
@@ -1537,8 +1726,20 @@ impl GuardedStream {
 
     /// End the stream: a `content_filter` `Done`, the `Blocked` item, and no
     /// more upstream reads. Replacing `inner` drops the upstream body.
+    ///
+    /// A refused answer takes its reasoning with it: queued but unsent
+    /// `Reasoning` items are dropped first, so a `content_filter` response
+    /// never ships the trace that produced the text it was refused for. This
+    /// is the stream's half of the buffered path's `completion.reasoning =
+    /// None` on a blocked answer, and it belongs here — `block` is the one
+    /// place that knows the answer was refused, so the rule holds for every
+    /// ordering rather than only for the arm that releases reasoning ahead of
+    /// `Done`. (Reasoning already delivered to the client cannot be recalled,
+    /// exactly as released answer text cannot.)
     fn block(&mut self, scanners: Vec<String>) {
         self.guard.mark_blocked();
+        self.pending
+            .retain(|item| !matches!(item, Ok(StreamItem::Reasoning(_))));
         let (input_tokens, output_tokens) = self.guard.usage();
         self.pending.push_back(Ok(StreamItem::Done {
             input_tokens,
@@ -1583,6 +1784,9 @@ impl Stream for GuardedStream {
                 }
                 Poll::Ready(Some(Err(e))) => this.fail(e),
                 Poll::Ready(None) => {
+                    // Reasoning first: held reasoning precedes held answer
+                    // text, and `finish` records the reasoning scan once.
+                    this.release_reasoning(OutputGuard::finish);
                     this.release_held(OutputGuard::finish);
                     this.ended = true;
                 }
@@ -1618,6 +1822,7 @@ pub(crate) async fn collect_committed(
             provider,
             model,
             content: acc.content,
+            reasoning: Some(acc.reasoning).filter(|r| !r.trim().is_empty()),
             tool_calls: acc.tool_calls,
             finish_reason: acc.finish_reason,
             input_tokens: acc.input_tokens,
@@ -1734,6 +1939,7 @@ mod tests {
                 RoutingReport::default(),
                 String::new(),
                 None,
+                ReasoningScreen::Off,
             );
             let mut n = 0;
             while let Some(item) = gs.next().await {
@@ -1801,6 +2007,7 @@ mod tests {
             RoutingReport::default(),
             "p".into(),
             Some(OutputGuard::new(ban_forbidden(), "p".into())),
+            ReasoningScreen::new(true, &ban_forbidden(), "p"),
         );
         let items: Vec<String> = gs
             .map(|r| match r {
@@ -1830,6 +2037,7 @@ mod tests {
             RoutingReport::default(),
             "p".into(),
             Some(OutputGuard::new(ban_forbidden(), "p".into())),
+            ReasoningScreen::new(true, &ban_forbidden(), "p"),
         );
         let items: Vec<StreamItem> = gs.map(Result::unwrap).collect().await;
         assert_eq!(
@@ -1871,17 +2079,31 @@ mod tests {
         inner: BoxStream<'static, Result<StreamItem, LegError>>,
         engine: Arc<GuardEngine>,
     ) -> GuardedStream {
-        let ledger = LedgerHandle::spawn(
-            Arc::new(InMemoryLedger::default()) as Arc<dyn LedgerStore>,
-            16,
-        );
-        GuardedStream::new(
-            inner,
-            "m".into(),
-            side_effects(ledger),
-            RoutingReport::default(),
-            "p".into(),
-            Some(OutputGuard::new(engine, "p".into())),
+        output_stream_with_ledger(inner, engine).0
+    }
+
+    /// `output_stream` plus the ledger store behind it, for tests that assert
+    /// on the recorded row (a blocked answer is `blocked`; a blocked
+    /// *reasoning* must leave the row `ok`).
+    fn output_stream_with_ledger(
+        inner: BoxStream<'static, Result<StreamItem, LegError>>,
+        engine: Arc<GuardEngine>,
+    ) -> (GuardedStream, Arc<InMemoryLedger>) {
+        let store = Arc::new(InMemoryLedger::default());
+        let ledger = LedgerHandle::spawn(store.clone() as Arc<dyn LedgerStore>, 16);
+        (
+            GuardedStream::new(
+                inner,
+                "m".into(),
+                side_effects(ledger),
+                RoutingReport::default(),
+                "p".into(),
+                Some(OutputGuard::new(engine.clone(), "p".into())),
+                // Wired exactly as production wires it: screening on, same
+                // engine, same policy.
+                ReasoningScreen::new(true, &engine, "p"),
+            ),
+            store,
         )
     }
 
@@ -1930,6 +2152,363 @@ mod tests {
             ),
             "{items:?}"
         );
+    }
+
+    fn reasoning(t: &str) -> StreamItem {
+        StreamItem::Reasoning(t.into())
+    }
+
+    /// A reasoning fragment is screened by the route's output policy, exactly
+    /// as answer text is: banned reasoning never reaches the client.
+    #[tokio::test]
+    async fn reasoning_is_screened_by_the_same_policy() {
+        use futures::StreamExt;
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("forbidden")),
+            Ok(StreamItem::Delta("fine".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let items: Vec<StreamItem> = output_stream(inner, ban_forbidden())
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert!(
+            !items
+                .iter()
+                .any(|i| matches!(i, StreamItem::Reasoning(t) if t.contains("forbidden"))),
+            "{items:?}"
+        );
+    }
+
+    /// Reasoning must never be able to fail a run: a blocked reasoning drops
+    /// itself and nothing else — the answer streams, `Done` is a normal
+    /// `Stop`, there is no `Blocked` item, and the ledger row stays `ok`.
+    #[tokio::test]
+    async fn a_blocked_reasoning_does_not_block_the_answer() {
+        use futures::StreamExt;
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("forbidden")),
+            Ok(StreamItem::Delta("fine".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let (gs, store) = output_stream_with_ledger(inner, ban_forbidden());
+        let items: Vec<StreamItem> = gs.map(Result::unwrap).collect().await;
+        assert_eq!(
+            items,
+            vec![StreamItem::Delta("fine".into()), done()],
+            "{items:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(store.entries()[0].status, "ok");
+    }
+
+    /// Clean reasoning survives screening and still arrives.
+    #[tokio::test]
+    async fn clean_reasoning_passes_through_screening() {
+        use futures::StreamExt;
+        let inner = futures::stream::iter(vec![Ok(reasoning("harmless")), Ok(done())]).boxed();
+        let items: Vec<StreamItem> = output_stream(inner, ban_forbidden())
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert_eq!(items, vec![reasoning("harmless"), done()], "{items:?}");
+    }
+
+    /// The sharpest failure in this change: screened reasoning released as a
+    /// `Delta` would make the model's reasoning answer content — the exact
+    /// corruption the separate channel exists to prevent.
+    #[tokio::test]
+    async fn reasoning_is_never_re_emitted_as_a_delta() {
+        use futures::StreamExt;
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("harmless")),
+            Ok(StreamItem::Delta("answer".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let items: Vec<StreamItem> = output_stream(inner, ban_forbidden())
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert!(
+            !items
+                .iter()
+                .any(|i| matches!(i, StreamItem::Delta(t) if t.contains("harmless"))),
+            "{items:?}"
+        );
+        assert!(items.contains(&reasoning("harmless")), "{items:?}");
+    }
+
+    /// A reasoning item must not flush the answer guard: the answer's held
+    /// text is released as one delta, chunked and scanned exactly as it is
+    /// when no reasoning is interleaved.
+    #[tokio::test]
+    async fn reasoning_does_not_flush_the_answer_guard() {
+        use futures::StreamExt;
+        let inner = futures::stream::iter(vec![
+            Ok(StreamItem::Delta("par".into())),
+            Ok(reasoning("t")),
+            Ok(StreamItem::Delta("tial".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let items: Vec<StreamItem> = output_stream(inner, ban_forbidden())
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert_eq!(
+            items,
+            vec![reasoning("t"), StreamItem::Delta("partial".into()), done()],
+            "{items:?}"
+        );
+    }
+
+    /// The policy applies in full, not only its blocking scanners: a secret
+    /// in the reasoning is masked, and the answer is untouched.
+    #[tokio::test]
+    async fn a_secret_in_reasoning_is_masked() {
+        use crate::guard::GuardrailsConfig;
+        use futures::StreamExt;
+        let cfg = GuardrailsConfig::from_toml_str(
+            "[guardrails.p]\nscanners = []\noutput_scanners = [{ type = \"secrets\", action = \"mask\" }]",
+        )
+        .unwrap();
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning(
+                "the key is ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789",
+            )),
+            Ok(StreamItem::Delta("answer".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let items: Vec<StreamItem> =
+            output_stream(inner, Arc::new(GuardEngine::from_config(&cfg).unwrap()))
+                .map(Result::unwrap)
+                .collect()
+                .await;
+        assert_eq!(
+            items,
+            vec![
+                reasoning("the key is [REDACTED:secrets]"),
+                StreamItem::Delta("answer".into()),
+                done(),
+            ],
+            "{items:?}"
+        );
+    }
+
+    /// The streaming half of the buffered path's rule: when the *answer* is
+    /// refused, no reasoning ships with it. End to end this already holds
+    /// without `block`'s drop — the answer blocks inside
+    /// `OutputGuard::push`, while the reasoning is still held — so this pins
+    /// the invariant, and `block_drops_reasoning_already_queued` covers the
+    /// drop itself.
+    #[tokio::test]
+    async fn a_blocked_answer_drops_the_reasoning_too() {
+        use futures::StreamExt;
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("trace")),
+            Ok(StreamItem::Delta("fine forbidden".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let items: Vec<StreamItem> = output_stream(inner, ban_forbidden())
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert!(
+            !items.iter().any(|i| matches!(i, StreamItem::Reasoning(_))),
+            "{items:?}"
+        );
+        assert!(
+            matches!(
+                items.as_slice(),
+                [
+                    StreamItem::Done {
+                        finish_reason: FinishReason::ContentFilter,
+                        ..
+                    },
+                    StreamItem::Blocked { .. }
+                ]
+            ),
+            "{items:?}"
+        );
+    }
+
+    /// `block`'s own contract, exercised directly, because no end-to-end
+    /// ordering reaches it today: a blocking output match is caught by
+    /// `OutputGuard::push` (the engine judges blocking matches anywhere in the
+    /// held text, not only inside the released window — see
+    /// `guard::output::tests::block_returns_scanners_and_drops_held_text`), so
+    /// the answer blocks while the reasoning is still held in the reasoning
+    /// guard and never reaches `pending`. A scanner that deferred its verdict
+    /// to the flush (an output classifier, say) would queue reasoning ahead of
+    /// `block` through the `Done` arm; this test is what keeps the rule true
+    /// when it does.
+    #[tokio::test]
+    async fn block_drops_reasoning_already_queued() {
+        use futures::StreamExt;
+        let (mut gs, _store) =
+            output_stream_with_ledger(futures::stream::empty().boxed(), ban_forbidden());
+        gs.pending.push_back(Ok(reasoning("trace")));
+        gs.block(vec!["ban_substrings".into()]);
+        let items: Vec<StreamItem> = gs.map(Result::unwrap).collect().await;
+        assert!(
+            matches!(
+                items.as_slice(),
+                [
+                    StreamItem::Done {
+                        finish_reason: FinishReason::ContentFilter,
+                        ..
+                    },
+                    StreamItem::Blocked { .. }
+                ]
+            ),
+            "{items:?}"
+        );
+    }
+
+    /// The control for the rule above: with nothing blocking, the same shape
+    /// of stream delivers both channels and a normal `Stop`.
+    #[tokio::test]
+    async fn a_blocked_answer_leaves_a_clean_reasoning_alone_when_nothing_blocks() {
+        use futures::StreamExt;
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("trace")),
+            Ok(StreamItem::Delta("fine".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let items: Vec<StreamItem> = output_stream(inner, ban_forbidden())
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert_eq!(
+            items,
+            vec![reasoning("trace"), StreamItem::Delta("fine".into()), done()],
+            "{items:?}"
+        );
+    }
+
+    /// A blocked reasoning is observable, not silent: the reasoning guard
+    /// records its own output scan with the blocking outcome, beside the
+    /// answer's.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn a_blocked_reasoning_records_its_scan() {
+        use crate::guard::GuardrailsConfig;
+        use futures::StreamExt;
+        let (m, exporter) = crate::telemetry::test_metrics();
+        let cfg = GuardrailsConfig::from_toml_str(
+            "[guardrails.p]\nscanners = []\noutput_scanners = [{ type = \"ban_substrings\", substrings = [\"forbidden\"] }]",
+        )
+        .unwrap();
+        let engine = Arc::new(GuardEngine::from_config(&cfg).unwrap().with_metrics(m));
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("forbidden")),
+            Ok(StreamItem::Delta("fine".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let _: Vec<_> = output_stream(inner, engine).collect().await;
+        let text = crate::telemetry::scrape(&exporter);
+        let scans: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with("synapse_guard_scans_total"))
+            .collect::<Vec<_>>()
+            .tap_mut(|lines| lines.sort());
+        assert_eq!(
+            scans,
+            vec![
+                r#"synapse_guard_scans_total{direction="output",lane="chat",outcome="block",policy="p"} 1"#,
+                r#"synapse_guard_scans_total{direction="output",lane="chat",outcome="pass",policy="p"} 1"#,
+            ],
+            "{text}"
+        );
+    }
+
+    /// Held reasoning is released before an upstream error, exactly as held
+    /// answer text is.
+    #[tokio::test]
+    async fn held_reasoning_is_released_before_an_upstream_error() {
+        use futures::StreamExt;
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("thinking")),
+            Err(LegError::MidStream("boom".into())),
+        ])
+        .boxed();
+        let items: Vec<String> = output_stream(inner, ban_forbidden())
+            .map(|r| match r {
+                Ok(item) => format!("{item:?}"),
+                Err(e) => format!("error: {e}"),
+            })
+            .collect()
+            .await;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[0], format!("{:?}", reasoning("thinking")));
+        assert!(items[1].starts_with("error: "), "{items:?}");
+    }
+
+    /// A response with no reasoning records exactly the one output scan it
+    /// recorded before this channel existed: the reasoning guard is built on
+    /// the first fragment, and an `OutputGuard` records one scan per
+    /// existence.
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn a_response_without_reasoning_records_no_extra_scan() {
+        use crate::guard::GuardrailsConfig;
+        use futures::StreamExt;
+        let (m, exporter) = crate::telemetry::test_metrics();
+        let cfg = GuardrailsConfig::from_toml_str(
+            "[guardrails.p]\nscanners = []\noutput_scanners = [{ type = \"ban_substrings\", substrings = [\"forbidden\"] }]",
+        )
+        .unwrap();
+        let engine = Arc::new(GuardEngine::from_config(&cfg).unwrap().with_metrics(m));
+        let inner =
+            futures::stream::iter(vec![Ok(StreamItem::Delta("fine".into())), Ok(done())]).boxed();
+        let _: Vec<_> = output_stream(inner, engine).collect().await;
+        let text = crate::telemetry::scrape(&exporter);
+        let scans: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with("synapse_guard_scans_total"))
+            .collect();
+        assert_eq!(
+            scans,
+            vec![
+                r#"synapse_guard_scans_total{direction="output",lane="chat",outcome="pass",policy="p"} 1"#
+            ],
+            "{text}"
+        );
+    }
+
+    /// The buffered path mirrors the stream: a blocking match clears
+    /// `reasoning` and touches nothing else — the answer, its tool calls and
+    /// its `finish_reason` are exactly as the answer's own scan left them.
+    #[test]
+    fn buffered_blocked_reasoning_clears_only_the_field() {
+        let mut completion = Completion {
+            provider: "p".into(),
+            model: "m".into(),
+            content: "fine".into(),
+            reasoning: Some("forbidden".into()),
+            tool_calls: vec![],
+            finish_reason: FinishReason::Stop,
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        // Exactly the expression the buffered path runs.
+        completion.reasoning = screen_reasoning(&ban_forbidden(), "p", completion.reasoning.take());
+        assert_eq!(completion.reasoning, None);
+        assert_eq!(completion.content, "fine");
+        assert_eq!(completion.finish_reason, FinishReason::Stop);
+    }
+
+    #[test]
+    fn buffered_clean_reasoning_survives_screening() {
+        let screened = screen_reasoning(&ban_forbidden(), "p", Some("harmless".into()));
+        assert_eq!(screened, Some("harmless".into()));
     }
 
     #[cfg(feature = "server")]

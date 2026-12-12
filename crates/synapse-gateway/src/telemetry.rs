@@ -466,6 +466,7 @@ mod tests {
             provider: "qwen".into(),
             model: "qwen-max".into(),
             content: String::new(),
+            reasoning: None,
             tool_calls: Vec::new(),
             finish_reason: FinishReason::Stop,
             input_tokens: 3,
