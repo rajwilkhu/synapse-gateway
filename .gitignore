@@ -12,3 +12,7 @@ service-account.json
 .superpowers
 .DS_Store
 .axonal/
+
+# Superpowers worktrees and SDD scratch (git-ignored working state, never committed).
+.worktrees/
+.superpowers/
