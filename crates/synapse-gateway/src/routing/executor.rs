@@ -1260,6 +1260,8 @@ async fn buffer_one_leg_timed(
         provider: leg.provider.clone(),
         model: leg.model.clone(),
         content: acc.content,
+        // Not a dropped `acc.reasoning`: `next_genai_item` discards
+        // `ReasoningChunk` on this lane, so `acc.reasoning` is always empty here.
         reasoning: None,
         tool_calls: acc.tool_calls,
         finish_reason: acc.finish_reason,
