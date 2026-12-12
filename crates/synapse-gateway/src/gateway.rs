@@ -1504,6 +1504,16 @@ fn screen_reasoning(
 /// A blocking match drops the reasoning and only the reasoning: the answer
 /// keeps streaming, the stream does not end, `finish_reason` is untouched, and
 /// the run does not fail.
+///
+/// On a screened route this guard holds back `output_holdback_chars` (default
+/// 256) exactly as the answer's guard does, because scanning text that spans
+/// fragments inherently requires holding it. So a trace shorter than the
+/// holdback is not released per chunk: it arrives at the flush — end of
+/// stream (or `Done`), ahead of the answer's own held tail — rather than
+/// fragment by fragment. This is the same trade-off the answer channel
+/// already makes, and the alternative — releasing reasoning unscreened to
+/// keep it live — is the thing the owner decided against; do not "fix" a late
+/// headline that way.
 pub(crate) enum ReasoningScreen {
     /// No output screening on this route (and so on the Jev lane, which has
     /// no reasoning producer either): fragments pass through as they are,

@@ -36,6 +36,15 @@ fn vertex_sse_text(content: &str, input: u64, output: u64) -> String {
     )
 }
 
+fn vertex_sse_reasoning(thought: &str, answer: &str, input: u64, output: u64) -> String {
+    let thought_escaped = serde_json::to_string(thought).unwrap();
+    let answer_escaped = serde_json::to_string(answer).unwrap();
+    format!(
+        "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":{thought_escaped},\"thought\":true}},{{\"text\":{answer_escaped}}}]}}}}]}}\n\n\
+         data: {{\"candidates\":[{{\"finishReason\":\"STOP\",\"content\":{{\"role\":\"model\",\"parts\":[]}}}}],\"usageMetadata\":{{\"promptTokenCount\":{input},\"candidatesTokenCount\":{output}}}}}\n\n"
+    )
+}
+
 fn vertex_sse_tool(name: &str, args_json: &str, input: u64, output: u64) -> String {
     format!(
         "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"functionCall\":{{\"name\":\"{name}\",\"args\":{args_json}}}}}]}}}}]}}\n\n\
@@ -403,6 +412,52 @@ async fn http_native_buffered_response_schema() {
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["object"], "chat.completion");
     assert_eq!(v["choices"][0]["message"]["content"], "http-ok");
+}
+
+#[tokio::test]
+async fn http_native_buffered_reasoning_content() {
+    let mock = MockServer::start().await;
+    mount_vertex_stream(
+        &mock,
+        None,
+        &vertex_sse_reasoning("thinking it through", "the answer", 5, 3),
+    )
+    .await;
+
+    let gw = Arc::new(native_gateway(&mock.uri()).await);
+    let resp = router(gw)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": ROUTE,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "vertex": {
+                            "thinking_config": { "thinkingLevel": "low" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "the answer");
+    assert_eq!(
+        v["choices"][0]["message"]["reasoning_content"],
+        "thinking it through"
+    );
+    assert!(!v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("thinking it through"));
 }
 
 #[tokio::test]

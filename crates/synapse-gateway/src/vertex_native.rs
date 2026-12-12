@@ -535,7 +535,7 @@ pub fn vertex_chunk_to_items(chunk: &Value, tool_index: &mut u32) -> Vec<StreamI
         for p in parts {
             if is_thought_part(p) {
                 if let Some(text) = p["text"].as_str() {
-                    if !text.is_empty() {
+                    if !text.trim().is_empty() {
                         out.push(StreamItem::Reasoning(text.to_string()));
                     }
                 }
@@ -633,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn vertex_chunk_skips_thought_parts() {
+    fn vertex_chunk_emits_thought_parts_as_reasoning() {
         use crate::routing::stream::StreamItem;
         let mut idx = 0u32;
         let chunk = serde_json::json!({
@@ -747,6 +747,23 @@ mod tests {
         let chunk = serde_json::json!({
             "candidates": [{"content": {"role": "model", "parts": [
                 {"text": "", "thought": true}
+            ]}}]
+        });
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        assert_eq!(items, Vec::new());
+    }
+
+    #[test]
+    fn whitespace_only_thought_part_emits_no_item() {
+        // The streaming branch trims before checking emptiness, exactly as
+        // the buffered `parse_response` chain does (`.filter(|s|
+        // !s.trim().is_empty())`), so the two paths agree on the same
+        // predicate and a whitespace-only thought never becomes a
+        // content-free `Reasoning` item.
+        let mut idx = 0u32;
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": "   \n\t ", "thought": true}
             ]}}]
         });
         let items = vertex_chunk_to_items(&chunk, &mut idx);
