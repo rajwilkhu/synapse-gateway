@@ -597,6 +597,9 @@ impl Gateway {
                         model: value["model"].as_str().unwrap_or(&model).to_string(),
                         content: serde_json::to_string(&value["answers"])
                             .unwrap_or_else(|_| "{}".into()),
+                        // Jev's content is a serialised typesafe extraction, not a
+                        // Vertex response; this lane has no reasoning producer.
+                        reasoning: None,
                         tool_calls: Vec::new(),
                         finish_reason: FinishReason::Stop,
                         input_tokens: value["usage"]["input_tokens"].as_u64().unwrap_or(0),
@@ -1426,6 +1429,7 @@ impl Drop for StreamSideEffects {
             provider: self.provider.clone(),
             model: self.model.clone(),
             content: String::new(),
+            reasoning: None,
             tool_calls: Vec::new(),
             finish_reason: FinishReason::Stop,
             input_tokens: self.input_tokens,
@@ -1618,6 +1622,7 @@ pub(crate) async fn collect_committed(
             provider,
             model,
             content: acc.content,
+            reasoning: Some(acc.reasoning).filter(|r| !r.trim().is_empty()),
             tool_calls: acc.tool_calls,
             finish_reason: acc.finish_reason,
             input_tokens: acc.input_tokens,

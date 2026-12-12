@@ -60,6 +60,14 @@ pub enum StreamItem {
         policy: String,
         scanners: Vec<String>,
     },
+    /// A fragment of the model's reasoning / "thinking" trace — never answer
+    /// content. It is emitted on a channel separate from `Delta` for exactly
+    /// the reason `is_thought_part` (see `vertex_native.rs`) excludes thought
+    /// parts from `content`: merging reasoning into the answer pollutes it
+    /// and, under a `responseSchema`, invalidates structured output. Shaped
+    /// on the wire as `reasoning_content` — a de-facto convention used by
+    /// DeepSeek, vLLM and OpenRouter, not an OpenAI specification field.
+    Reasoning(String),
 }
 
 /// Folds a stream of `StreamItem` into final content + tool calls + usage.
@@ -67,6 +75,9 @@ pub enum StreamItem {
 #[derive(Debug, Default)]
 pub struct Accumulator {
     pub content: String,
+    /// Concatenated `Reasoning` fragments. Never mixed into `content` — see
+    /// `StreamItem::Reasoning`.
+    pub reasoning: String,
     pub tool_calls: Vec<ToolCallOut>,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -84,6 +95,7 @@ impl Accumulator {
     pub fn push(&mut self, item: StreamItem) {
         match item {
             StreamItem::Delta(t) => self.content.push_str(&t),
+            StreamItem::Reasoning(t) => self.reasoning.push_str(&t),
             StreamItem::ToolCallDelta {
                 index,
                 id,
@@ -130,19 +142,22 @@ impl Accumulator {
 
     /// Serialize the accumulated result as an OpenAI `chat.completion` object.
     pub fn to_openai_response(&self, id: &str, model: &str) -> Value {
-        let message = if self.has_tool_calls() {
-            json!({
-                "role": "assistant",
-                "content": Value::Null,
-                "tool_calls": self.tool_calls.iter().map(|c| json!({
-                    "id": c.id,
-                    "type": "function",
-                    "function": { "name": c.name, "arguments": c.arguments },
-                })).collect::<Vec<_>>(),
-            })
-        } else {
-            json!({ "role": "assistant", "content": self.content })
-        };
+        let message = with_reasoning_content(
+            if self.has_tool_calls() {
+                json!({
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": self.tool_calls.iter().map(|c| json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": { "name": c.name, "arguments": c.arguments },
+                    })).collect::<Vec<_>>(),
+                })
+            } else {
+                json!({ "role": "assistant", "content": self.content })
+            },
+            &self.reasoning,
+        );
         json!({
             "id": format!("chatcmpl-{id}"),
             "object": "chat.completion",
@@ -156,6 +171,21 @@ impl Accumulator {
             }
         })
     }
+}
+
+/// Attach `reasoning_content` to an OpenAI message object, but only when
+/// `reasoning.trim()` is non-empty. `reasoning_content` is a de-facto
+/// convention (DeepSeek, vLLM, OpenRouter) rather than an OpenAI
+/// specification field — do not "correct" the name to a spec field, there
+/// isn't one. A caller that never sees reasoning must see byte-identical
+/// output: an empty or whitespace-only reasoning emits no key at all, since
+/// a client that renders the first non-empty of `[thinking, reasoning,
+/// text]` would otherwise show a blank "thinking" block.
+fn with_reasoning_content(mut message: Value, reasoning: &str) -> Value {
+    if !reasoning.trim().is_empty() {
+        message["reasoning_content"] = json!(reasoning);
+    }
+    message
 }
 
 /// Render one `StreamItem` as an OpenAI `chat.completion.chunk` object.
@@ -172,6 +202,7 @@ pub fn stream_item_to_sse_json(item: &StreamItem, id: &str, model: &str) -> Valu
     };
     match item {
         StreamItem::Delta(t) => base(json!({ "content": t }), Value::Null),
+        StreamItem::Reasoning(t) => base(json!({ "reasoning_content": t }), Value::Null),
         StreamItem::ToolCallDelta {
             index,
             id: cid,
@@ -353,5 +384,95 @@ mod tests {
         let v = stream_item_to_sse_json(&item, "abc", "m");
         assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(v["choices"][0]["delta"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn accumulator_concatenates_reasoning_across_items() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::Reasoning("think1".into()));
+        acc.push(StreamItem::Reasoning("think2".into()));
+        assert_eq!(acc.reasoning, "think1think2");
+        assert_eq!(acc.content, "");
+    }
+
+    #[test]
+    fn response_carries_reasoning_content_on_the_message() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::Reasoning("let me think".into()));
+        acc.push(StreamItem::Delta("the answer".into()));
+        acc.push(StreamItem::Done {
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: FinishReason::Stop,
+        });
+        let v = acc.to_openai_response("abc", "m");
+        assert_eq!(
+            v["choices"][0]["message"]["reasoning_content"],
+            "let me think"
+        );
+        assert_eq!(v["choices"][0]["message"]["content"], "the answer");
+    }
+
+    #[test]
+    fn response_without_reasoning_is_unchanged() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::Delta("hi".into()));
+        acc.push(StreamItem::Done {
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: FinishReason::Stop,
+        });
+        let v = acc.to_openai_response("abc", "m");
+        let message = &v["choices"][0]["message"];
+        assert_eq!(message, &json!({ "role": "assistant", "content": "hi" }));
+        assert!(message.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn whitespace_only_reasoning_is_omitted() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::Reasoning("  \n\t ".into()));
+        acc.push(StreamItem::Delta("hi".into()));
+        acc.push(StreamItem::Done {
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: FinishReason::Stop,
+        });
+        let v = acc.to_openai_response("abc", "m");
+        assert!(v["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none());
+    }
+
+    #[test]
+    fn sse_delta_carries_reasoning_content() {
+        let v = stream_item_to_sse_json(&StreamItem::Reasoning("t".into()), "abc", "m");
+        assert_eq!(
+            v["choices"][0]["delta"],
+            json!({ "reasoning_content": "t" })
+        );
+        assert_eq!(v["choices"][0]["finish_reason"], Value::Null);
+    }
+
+    #[test]
+    fn sse_delta_without_reasoning_is_unchanged() {
+        let v = stream_item_to_sse_json(&StreamItem::Delta("hi".into()), "abc", "m");
+        assert_eq!(v["choices"][0]["delta"], json!({ "content": "hi" }));
+    }
+
+    #[test]
+    fn reasoning_is_not_mistaken_for_a_tool_call() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::Reasoning("thinking".into()));
+        acc.push(StreamItem::Delta("the answer".into()));
+        acc.push(StreamItem::Done {
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: FinishReason::Stop,
+        });
+        assert!(!acc.has_tool_calls());
+        let v = acc.to_openai_response("abc", "m");
+        assert_eq!(v["choices"][0]["message"]["content"], "the answer");
+        assert!(!v["choices"][0]["message"]["content"].is_null());
     }
 }

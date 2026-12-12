@@ -913,6 +913,9 @@ fn openai_json(c: &crate::routing::executor::Completion, request_id: &str) -> se
             });
         }
     }
+    if let Some(reasoning) = &c.reasoning {
+        acc.push(StreamItem::Reasoning(reasoning.clone()));
+    }
     acc.push(StreamItem::Done {
         input_tokens: c.input_tokens,
         output_tokens: c.output_tokens,

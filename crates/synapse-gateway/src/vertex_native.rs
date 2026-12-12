@@ -494,6 +494,8 @@ fn parse_response(
         provider: provider.to_string(),
         model: model.to_string(),
         content,
+        // Task 2 wires the model's thought parts through here.
+        reasoning: None,
         tool_calls: Vec::new(),
         finish_reason: FinishReason::Stop,
         input_tokens: usage["promptTokenCount"].as_u64().unwrap_or(0),

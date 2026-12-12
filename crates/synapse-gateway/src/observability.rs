@@ -81,6 +81,7 @@ mod tests {
             provider: "vertex".into(),
             model: "gemini-3-flash".into(),
             content: "x".into(),
+            reasoning: None,
             tool_calls: Vec::new(),
             finish_reason: crate::routing::stream::FinishReason::Stop,
             input_tokens: 1,

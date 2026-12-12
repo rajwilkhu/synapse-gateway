@@ -20,6 +20,10 @@ pub struct Completion {
     pub provider: String,
     pub model: String,
     pub content: String,
+    /// The model's reasoning / "thinking" trace, when the producing lane has
+    /// one and it is non-whitespace. `None` for lanes with no producer (Jev)
+    /// and for responses with no reasoning. See `StreamItem::Reasoning`.
+    pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCallOut>,
     pub finish_reason: FinishReason,
     pub input_tokens: u64,
@@ -963,6 +967,7 @@ async fn run_one_leg(
         provider: leg.provider.clone(),
         model: leg.model.clone(),
         content,
+        reasoning: None,
         tool_calls: Vec::new(),
         finish_reason: FinishReason::Stop,
         input_tokens: usage.prompt_tokens.unwrap_or(0).max(0) as u64,
@@ -1255,6 +1260,7 @@ async fn buffer_one_leg_timed(
         provider: leg.provider.clone(),
         model: leg.model.clone(),
         content: acc.content,
+        reasoning: None,
         tool_calls: acc.tool_calls,
         finish_reason: acc.finish_reason,
         input_tokens: acc.input_tokens,
