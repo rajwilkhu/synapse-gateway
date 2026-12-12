@@ -1716,8 +1716,20 @@ impl GuardedStream {
 
     /// End the stream: a `content_filter` `Done`, the `Blocked` item, and no
     /// more upstream reads. Replacing `inner` drops the upstream body.
+    ///
+    /// A refused answer takes its reasoning with it: queued but unsent
+    /// `Reasoning` items are dropped first, so a `content_filter` response
+    /// never ships the trace that produced the text it was refused for. This
+    /// is the stream's half of the buffered path's `completion.reasoning =
+    /// None` on a blocked answer, and it belongs here — `block` is the one
+    /// place that knows the answer was refused, so the rule holds for every
+    /// ordering rather than only for the arm that releases reasoning ahead of
+    /// `Done`. (Reasoning already delivered to the client cannot be recalled,
+    /// exactly as released answer text cannot.)
     fn block(&mut self, scanners: Vec<String>) {
         self.guard.mark_blocked();
+        self.pending
+            .retain(|item| !matches!(item, Ok(StreamItem::Reasoning(_))));
         let (input_tokens, output_tokens) = self.guard.usage();
         self.pending.push_back(Ok(StreamItem::Done {
             input_tokens,
@@ -2273,6 +2285,99 @@ mod tests {
                 StreamItem::Delta("answer".into()),
                 done(),
             ],
+            "{items:?}"
+        );
+    }
+
+    /// The streaming half of the buffered path's rule: when the *answer* is
+    /// refused, no reasoning ships with it. End to end this already holds
+    /// without `block`'s drop — the answer blocks inside
+    /// `OutputGuard::push`, while the reasoning is still held — so this pins
+    /// the invariant, and `block_drops_reasoning_already_queued` covers the
+    /// drop itself.
+    #[tokio::test]
+    async fn a_blocked_answer_drops_the_reasoning_too() {
+        use futures::StreamExt;
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("trace")),
+            Ok(StreamItem::Delta("fine forbidden".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let items: Vec<StreamItem> = output_stream(inner, ban_forbidden())
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert!(
+            !items.iter().any(|i| matches!(i, StreamItem::Reasoning(_))),
+            "{items:?}"
+        );
+        assert!(
+            matches!(
+                items.as_slice(),
+                [
+                    StreamItem::Done {
+                        finish_reason: FinishReason::ContentFilter,
+                        ..
+                    },
+                    StreamItem::Blocked { .. }
+                ]
+            ),
+            "{items:?}"
+        );
+    }
+
+    /// `block`'s own contract, exercised directly, because no end-to-end
+    /// ordering reaches it today: a blocking output match is caught by
+    /// `OutputGuard::push` (the engine judges blocking matches anywhere in the
+    /// held text, not only inside the released window — see
+    /// `guard::output::tests::block_returns_scanners_and_drops_held_text`), so
+    /// the answer blocks while the reasoning is still held in the reasoning
+    /// guard and never reaches `pending`. A scanner that deferred its verdict
+    /// to the flush (an output classifier, say) would queue reasoning ahead of
+    /// `block` through the `Done` arm; this test is what keeps the rule true
+    /// when it does.
+    #[tokio::test]
+    async fn block_drops_reasoning_already_queued() {
+        use futures::StreamExt;
+        let (mut gs, _store) =
+            output_stream_with_ledger(futures::stream::empty().boxed(), ban_forbidden());
+        gs.pending.push_back(Ok(reasoning("trace")));
+        gs.block(vec!["ban_substrings".into()]);
+        let items: Vec<StreamItem> = gs.map(Result::unwrap).collect().await;
+        assert!(
+            matches!(
+                items.as_slice(),
+                [
+                    StreamItem::Done {
+                        finish_reason: FinishReason::ContentFilter,
+                        ..
+                    },
+                    StreamItem::Blocked { .. }
+                ]
+            ),
+            "{items:?}"
+        );
+    }
+
+    /// The control for the rule above: with nothing blocking, the same shape
+    /// of stream delivers both channels and a normal `Stop`.
+    #[tokio::test]
+    async fn a_blocked_answer_leaves_a_clean_reasoning_alone_when_nothing_blocks() {
+        use futures::StreamExt;
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("trace")),
+            Ok(StreamItem::Delta("fine".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let items: Vec<StreamItem> = output_stream(inner, ban_forbidden())
+            .map(Result::unwrap)
+            .collect()
+            .await;
+        assert_eq!(
+            items,
+            vec![reasoning("trace"), StreamItem::Delta("fine".into()), done()],
             "{items:?}"
         );
     }
