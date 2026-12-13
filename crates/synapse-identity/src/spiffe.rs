@@ -23,9 +23,44 @@ use crate::error::IdentityError;
 
 const MAX_SPIFFE_ID_LEN: usize = 2048;
 const MAX_TRUST_DOMAIN_LEN: usize = 255;
+const MIN_WATCHER_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Validate a SPIFFE trust domain name (`1..=255` bytes, lowercase ASCII `[a-z0-9._-]`).
+pub fn validate_trust_domain(td: &str) -> Result<(), IdentityError> {
+    if td.is_empty() || td.len() > MAX_TRUST_DOMAIN_LEN {
+        return Err(IdentityError::InvalidSpiffeId(format!(
+            "SPIFFE trust domain must be 1..={MAX_TRUST_DOMAIN_LEN} bytes, got '{}'",
+            td
+        )));
+    }
+
+    if !td
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
+    {
+        return Err(IdentityError::InvalidSpiffeId(format!(
+            "SPIFFE trust domain contains invalid characters: '{td}'"
+        )));
+    }
+
+    Ok(())
+}
+
+fn validate_trust_domain_allowlist(domains: &[String]) -> Result<(), IdentityError> {
+    if domains.is_empty() {
+        return Err(IdentityError::InvalidSpiffeId(
+            "SPIFFE trust domain allowlist must not be empty".into(),
+        ));
+    }
+    for td in domains {
+        validate_trust_domain(td)?;
+    }
+    Ok(())
+}
 
 /// A validated SPIFFE ID (`spiffe://<trust-domain>` or `spiffe://<trust-domain>/<path>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct SpiffeId {
     full: String,
     trust_domain: String,
@@ -58,20 +93,7 @@ impl SpiffeId {
             None => (rest, ""),
         };
 
-        if raw_td.is_empty() || raw_td.len() > MAX_TRUST_DOMAIN_LEN {
-            return Err(IdentityError::InvalidSpiffeId(format!(
-                "SPIFFE trust domain must be non-empty and at most {MAX_TRUST_DOMAIN_LEN} bytes: '{s}'"
-            )));
-        }
-
-        if !raw_td
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
-        {
-            return Err(IdentityError::InvalidSpiffeId(format!(
-                "SPIFFE trust domain contains invalid characters: '{raw_td}'"
-            )));
-        }
+        validate_trust_domain(raw_td)?;
 
         if !raw_path.is_empty() {
             if raw_path.ends_with('/') {
@@ -150,17 +172,47 @@ impl FromStr for SpiffeId {
     }
 }
 
+impl TryFrom<String> for SpiffeId {
+    type Error = IdentityError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl TryFrom<&str> for SpiffeId {
+    type Error = IdentityError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<SpiffeId> for String {
+    fn from(id: SpiffeId) -> Self {
+        id.full
+    }
+}
+
 /// HTTP request/connection extension carrying the authenticated peer's [`SpiffeId`], if any.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerSpiffeId(pub Option<SpiffeId>);
 
 /// Extract and validate the single SPIFFE ID from a DER-encoded X.509-SVID certificate.
 ///
-/// Per the SPIFFE X.509-SVID specification, an X.509-SVID MUST contain exactly one URI SAN.
+/// Per the SPIFFE X.509-SVID specification, an X.509-SVID MUST contain exactly one URI SAN
+/// and no trailing DER bytes.
 pub fn extract_spiffe_id_from_der(cert_der: &[u8]) -> Result<SpiffeId, IdentityError> {
-    let (_, cert) = x509_parser::parse_x509_certificate(cert_der).map_err(|e| {
+    let (rem, cert) = x509_parser::parse_x509_certificate(cert_der).map_err(|e| {
         IdentityError::InvalidSvid(format!("failed to parse DER X.509 certificate: {e}"))
     })?;
+
+    if !rem.is_empty() {
+        return Err(IdentityError::InvalidSvid(format!(
+            "DER X.509 certificate contains {} unexpected trailing bytes",
+            rem.len()
+        )));
+    }
 
     let san = cert
         .subject_alternative_name()
@@ -236,6 +288,8 @@ impl SpiffeSourceConfig {
 struct LoadedMaterial {
     certified_key: Arc<CertifiedKey>,
     roots: Arc<RootCertStore>,
+    client_verifier_required: Arc<dyn ClientCertVerifier>,
+    client_verifier_optional: Arc<dyn ClientCertVerifier>,
     spiffe_id: SpiffeId,
 }
 
@@ -275,8 +329,11 @@ impl SpiffeCredentials {
     }
 
     /// Periodically reload SVID and CA bundle files in the background, logging warnings on failure.
+    ///
+    /// Intervals shorter than 10ms (including `Duration::ZERO`) are clamped to 10ms.
     pub fn spawn_watcher(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
         let creds = Arc::clone(self);
+        let interval = interval.max(MIN_WATCHER_INTERVAL);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -311,12 +368,15 @@ impl SpiffeCredentials {
     }
 
     /// Build a live-reloading `rustls::ServerConfig` that presents the current server SVID and
-    /// verifies peer client X.509-SVIDs against the current trust bundle and `allowed_trust_domains`.
+    /// verifies peer client X.509-SVIDs against the current trust bundle and a non-empty
+    /// `allowed_trust_domains` allowlist.
     pub fn server_tls_config(
         self: &Arc<Self>,
         allowed_trust_domains: Vec<String>,
         client_auth_required: bool,
     ) -> Result<rustls::ServerConfig, IdentityError> {
+        validate_trust_domain_allowlist(&allowed_trust_domains)?;
+
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = Arc::new(SpiffeClientCertVerifier {
             creds: Arc::clone(self),
@@ -340,11 +400,14 @@ impl SpiffeCredentials {
     }
 
     /// Build a live-reloading `rustls::ClientConfig` that presents the current client SVID and
-    /// verifies server X.509-SVIDs against the current trust bundle and `allowed_server_trust_domains`.
+    /// verifies server X.509-SVIDs against the current trust bundle and a non-empty
+    /// `allowed_server_trust_domains` allowlist.
     pub fn client_tls_config(
         self: &Arc<Self>,
         allowed_server_trust_domains: Vec<String>,
     ) -> Result<rustls::ClientConfig, IdentityError> {
+        validate_trust_domain_allowlist(&allowed_server_trust_domains)?;
+
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = Arc::new(SpiffeServerCertVerifier {
             creds: Arc::clone(self),
@@ -365,10 +428,15 @@ impl SpiffeCredentials {
     }
 
     fn read_material(cfg: &SpiffeSourceConfig) -> Result<LoadedMaterial, IdentityError> {
-        let cert_pem = std::fs::read(&cfg.cert_path)?;
+        let cert_pem = read_file_with_path(&cfg.cert_path, "SVID certificate PEM")?;
         let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_pem.as_slice())
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| IdentityError::InvalidSvid(format!("failed to parse cert PEM: {e}")))?;
+            .map_err(|e| {
+                IdentityError::InvalidSvid(format!(
+                    "failed to parse cert PEM '{}': {e}",
+                    cfg.cert_path.display()
+                ))
+            })?;
 
         let leaf_der = certs.first().ok_or_else(|| {
             IdentityError::InvalidSvid(format!(
@@ -378,9 +446,14 @@ impl SpiffeCredentials {
         })?;
         let spiffe_id = extract_spiffe_id_from_der(leaf_der.as_ref())?;
 
-        let key_pem = std::fs::read(&cfg.key_path)?;
+        let key_pem = read_file_with_path(&cfg.key_path, "SVID private key PEM")?;
         let private_key = rustls_pemfile::private_key(&mut key_pem.as_slice())
-            .map_err(|e| IdentityError::InvalidSvid(format!("failed to parse key PEM: {e}")))?
+            .map_err(|e| {
+                IdentityError::InvalidSvid(format!(
+                    "failed to parse key PEM '{}': {e}",
+                    cfg.key_path.display()
+                ))
+            })?
             .ok_or_else(|| {
                 IdentityError::InvalidSvid(format!(
                     "private key PEM '{}' contains no private key",
@@ -388,16 +461,24 @@ impl SpiffeCredentials {
                 ))
             })?;
 
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        let certified_key = CertifiedKey::from_der(certs, private_key, &provider)
-            .map_err(|e| IdentityError::Tls(format!("invalid SVID certificate/key pair: {e}")))?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certified_key = CertifiedKey::from_der(certs, private_key, &provider).map_err(|e| {
+            IdentityError::Tls(format!(
+                "invalid SVID certificate/key pair ('{}' / '{}'): {e}",
+                cfg.cert_path.display(),
+                cfg.key_path.display()
+            ))
+        })?;
 
-        let bundle_pem = std::fs::read(&cfg.bundle_path)?;
+        let bundle_pem = read_file_with_path(&cfg.bundle_path, "SPIFFE CA bundle PEM")?;
         let bundle_certs: Vec<CertificateDer<'static>> =
             rustls_pemfile::certs(&mut bundle_pem.as_slice())
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| {
-                    IdentityError::InvalidSvid(format!("failed to parse CA bundle PEM: {e}"))
+                    IdentityError::InvalidSvid(format!(
+                        "failed to parse CA bundle PEM '{}': {e}",
+                        cfg.bundle_path.display()
+                    ))
                 })?;
 
         if bundle_certs.is_empty() {
@@ -410,16 +491,49 @@ impl SpiffeCredentials {
         let mut roots = RootCertStore::empty();
         for ca in bundle_certs {
             roots.add(ca).map_err(|e| {
-                IdentityError::InvalidSvid(format!("invalid CA certificate in bundle: {e}"))
+                IdentityError::InvalidSvid(format!(
+                    "invalid CA certificate in bundle '{}': {e}",
+                    cfg.bundle_path.display()
+                ))
             })?;
         }
+        let roots = Arc::new(roots);
+
+        let client_verifier_required =
+            WebPkiClientVerifier::builder_with_provider(Arc::clone(&roots), Arc::clone(&provider))
+                .build()
+                .map_err(|e| {
+                    IdentityError::Tls(format!(
+                        "failed to build required WebPkiClientVerifier: {e}"
+                    ))
+                })?;
+        let client_verifier_optional =
+            WebPkiClientVerifier::builder_with_provider(Arc::clone(&roots), provider)
+                .allow_unauthenticated()
+                .build()
+                .map_err(|e| {
+                    IdentityError::Tls(format!(
+                        "failed to build optional WebPkiClientVerifier: {e}"
+                    ))
+                })?;
 
         Ok(LoadedMaterial {
             certified_key: Arc::new(certified_key),
-            roots: Arc::new(roots),
+            roots,
+            client_verifier_required,
+            client_verifier_optional,
             spiffe_id,
         })
     }
+}
+
+fn read_file_with_path(path: &Path, label: &str) -> Result<Vec<u8>, IdentityError> {
+    std::fs::read(path).map_err(|e| {
+        IdentityError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to read {label} '{}': {e}", path.display()),
+        ))
+    })
 }
 
 #[derive(Debug)]
@@ -477,28 +591,24 @@ impl ClientCertVerifier for SpiffeClientCertVerifier {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let roots = Arc::clone(&self.creds.material.read().roots);
-        let builder =
-            WebPkiClientVerifier::builder_with_provider(roots, Arc::clone(&self.provider));
-        let builder = if self.client_auth_required {
-            builder
-        } else {
-            builder.allow_unauthenticated()
+        let webpki_verifier = {
+            let guard = self.creds.material.read();
+            if self.client_auth_required {
+                Arc::clone(&guard.client_verifier_required)
+            } else {
+                Arc::clone(&guard.client_verifier_optional)
+            }
         };
-        let webpki_verifier = builder.build().map_err(|e| {
-            rustls::Error::General(format!("failed to construct WebPkiClientVerifier: {e}"))
-        })?;
 
         webpki_verifier.verify_client_cert(end_entity, intermediates, now)?;
 
         let spiffe_id = extract_spiffe_id_from_der(end_entity.as_ref())
             .map_err(|e| rustls::Error::General(format!("invalid client X.509-SVID: {e}")))?;
 
-        if !self.allowed_trust_domains.is_empty()
-            && !self
-                .allowed_trust_domains
-                .iter()
-                .any(|d| d == spiffe_id.trust_domain())
+        if !self
+            .allowed_trust_domains
+            .iter()
+            .any(|d| d == spiffe_id.trust_domain())
         {
             return Err(rustls::Error::General(format!(
                 "untrusted client SPIFFE trust domain '{}'",
@@ -556,7 +666,7 @@ impl ServerCertVerifier for SpiffeServerCertVerifier {
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
+        _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
@@ -571,32 +681,21 @@ impl ServerCertVerifier for SpiffeServerCertVerifier {
             self.provider.signature_verification_algorithms.all,
         )?;
 
-        if cert_has_uri_san(end_entity.as_ref())? {
-            let spiffe_id = extract_spiffe_id_from_der(end_entity.as_ref())
-                .map_err(|e| rustls::Error::General(format!("invalid server X.509-SVID: {e}")))?;
+        let spiffe_id = extract_spiffe_id_from_der(end_entity.as_ref())
+            .map_err(|e| rustls::Error::General(format!("invalid server X.509-SVID: {e}")))?;
 
-            if !self.allowed_server_trust_domains.is_empty()
-                && !self
-                    .allowed_server_trust_domains
-                    .iter()
-                    .any(|d| d == spiffe_id.trust_domain())
-            {
-                return Err(rustls::Error::General(format!(
-                    "untrusted server SPIFFE trust domain '{}'",
-                    spiffe_id.trust_domain()
-                )));
-            }
-            Ok(ServerCertVerified::assertion())
-        } else if !self.allowed_server_trust_domains.is_empty() {
-            Err(rustls::Error::General(
-                "server certificate contains no SPIFFE URI SAN".into(),
-            ))
-        } else {
-            // Standard X.509 server cert with no SPIFFE URI SAN and no SPIFFE domain restriction:
-            // enforce normal DNS/IP subject name matching.
-            rustls::client::verify_server_name(&cert, server_name)?;
-            Ok(ServerCertVerified::assertion())
+        if !self
+            .allowed_server_trust_domains
+            .iter()
+            .any(|d| d == spiffe_id.trust_domain())
+        {
+            return Err(rustls::Error::General(format!(
+                "untrusted server SPIFFE trust domain '{}'",
+                spiffe_id.trust_domain()
+            )));
         }
+
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -634,28 +733,13 @@ impl ServerCertVerifier for SpiffeServerCertVerifier {
     }
 }
 
-fn cert_has_uri_san(cert_der: &[u8]) -> Result<bool, rustls::Error> {
-    let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
-        .map_err(|e| rustls::Error::General(format!("failed to parse server X.509 cert: {e}")))?;
-    let Some(san) = cert
-        .subject_alternative_name()
-        .map_err(|e| rustls::Error::General(format!("invalid server SAN extension: {e}")))?
-    else {
-        return Ok(false);
-    };
-    Ok(san
-        .value
-        .general_names
-        .iter()
-        .any(|gn| matches!(gn, GeneralName::URI(_))))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rcgen::{
-        BasicConstraints, Certificate, CertificateParams, DistinguishedName as RcgenDn,
-        ExtendedKeyUsagePurpose, Ia5String, IsCa, KeyPair, KeyUsagePurpose, SanType,
+        date_time_ymd, BasicConstraints, Certificate, CertificateParams,
+        DistinguishedName as RcgenDn, ExtendedKeyUsagePurpose, Ia5String, IsCa, KeyPair,
+        KeyUsagePurpose, SanType,
     };
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -694,6 +778,25 @@ mod tests {
             let cert = params
                 .signed_by(&key, &self.cert, &self.key)
                 .expect("sign leaf SVID");
+            (cert, key)
+        }
+
+        fn issue_expired_svid(&self, uri: &str) -> (Certificate, KeyPair) {
+            let mut params = CertificateParams::default();
+            params.subject_alt_names = vec![SanType::URI(
+                Ia5String::try_from(uri).expect("valid IA5 URI"),
+            )];
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ];
+            params.not_before = date_time_ymd(2020, 1, 1);
+            params.not_after = date_time_ymd(2020, 1, 2);
+            let key = KeyPair::generate().expect("generate expired leaf key");
+            let cert = params
+                .signed_by(&key, &self.cert, &self.key)
+                .expect("sign expired leaf SVID");
             (cert, key)
         }
     }
@@ -738,6 +841,27 @@ mod tests {
     }
 
     #[test]
+    fn spiffe_id_serde_roundtrip_and_invalid_rejection() {
+        let id = SpiffeId::parse("spiffe://acme.internal/ns/synapse/sa/gateway")
+            .expect("parse valid id");
+        let json = serde_json::to_string(&id).expect("serialize SpiffeId");
+        assert_eq!(json, "\"spiffe://acme.internal/ns/synapse/sa/gateway\"");
+
+        let decoded: SpiffeId = serde_json::from_str(&json).expect("deserialize SpiffeId");
+        assert_eq!(decoded, id);
+        assert_eq!(decoded.trust_domain(), "acme.internal");
+        assert_eq!(decoded.path(), "/ns/synapse/sa/gateway");
+
+        // Invalid string representations must fail deserialization.
+        assert!(serde_json::from_str::<SpiffeId>("\"https://acme.internal/foo\"").is_err());
+        assert!(serde_json::from_str::<SpiffeId>("\"spiffe://ACME.INTERNAL/foo\"").is_err());
+        assert!(serde_json::from_str::<SpiffeId>(
+            "{\"full\":\"https://evil\",\"trust_domain\":\"acme.internal\",\"path\":\"/foo\"}"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn spiffe_id_parse_rejects_invalid_cases() {
         let invalid_cases = [
             "",
@@ -776,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_spiffe_id_enforces_exactly_one_uri_san() {
+    fn extract_spiffe_id_enforces_single_uri_san_and_strict_der() {
         let ca = TestCa::generate("acme-root");
 
         // 1 URI SAN -> pass
@@ -787,6 +911,20 @@ mod tests {
             extracted.as_str(),
             "spiffe://acme.internal/ns/synapse/sa/gateway"
         );
+
+        // Trailing DER bytes -> fail
+        let mut with_trailing = one_uri.der().as_ref().to_vec();
+        with_trailing.push(0x00);
+        assert!(matches!(
+            extract_spiffe_id_from_der(&with_trailing),
+            Err(IdentityError::InvalidSvid(_))
+        ));
+
+        // Malformed DER bytes -> fail
+        assert!(matches!(
+            extract_spiffe_id_from_der(&[0x30, 0x03, 0x01]),
+            Err(IdentityError::InvalidSvid(_))
+        ));
 
         // 0 URI SANs -> fail
         let (zero_uris, _) = ca.issue_svid(&[]);
@@ -807,7 +945,50 @@ mod tests {
     }
 
     #[test]
-    fn source_config_detects_gke_and_spire_layouts() {
+    fn allowlist_validation_is_fail_closed() {
+        let ca = TestCa::generate("acme-root");
+        let (svid, key) = ca.issue_svid(&["spiffe://acme.internal/ns/synapse/sa/gateway"]);
+        let dir = TempDir::new().expect("tempdir");
+        write_spire_bundle(dir.path(), &svid, &key, &ca.cert.pem());
+        let creds = SpiffeCredentials::from_dir(dir.path()).expect("load creds");
+
+        // Empty allowlists must fail closed.
+        assert!(matches!(
+            creds.server_tls_config(vec![], true),
+            Err(IdentityError::InvalidSpiffeId(_))
+        ));
+        assert!(matches!(
+            creds.client_tls_config(vec![]),
+            Err(IdentityError::InvalidSpiffeId(_))
+        ));
+
+        // Invalid trust domain entries must fail closed.
+        for bad_td in [
+            "",
+            "ACME.INTERNAL",
+            "acme.internal:8443",
+            "acme/internal",
+            "*",
+        ] {
+            assert!(
+                matches!(
+                    creds.server_tls_config(vec![bad_td.into()], true),
+                    Err(IdentityError::InvalidSpiffeId(_))
+                ),
+                "expected server_tls_config to reject '{bad_td}'"
+            );
+            assert!(
+                matches!(
+                    creds.client_tls_config(vec![bad_td.into()]),
+                    Err(IdentityError::InvalidSpiffeId(_))
+                ),
+                "expected client_tls_config to reject '{bad_td}'"
+            );
+        }
+    }
+
+    #[test]
+    fn source_config_detects_gke_and_spire_layouts_and_reports_missing_file_paths() {
         let ca = TestCa::generate("acme-root");
         let (svid, key) = ca.issue_svid(&["spiffe://acme.internal/ns/synapse/sa/gateway"]);
 
@@ -833,6 +1014,16 @@ mod tests {
         assert_eq!(spire_cfg.cert_path, spire_dir.path().join("svid.pem"));
         assert_eq!(spire_cfg.key_path, spire_dir.path().join("key.pem"));
         assert_eq!(spire_cfg.bundle_path, spire_dir.path().join("bundle.pem"));
+
+        // Removing key.pem yields an Io error mentioning the exact missing path.
+        std::fs::remove_file(spire_dir.path().join("key.pem")).expect("remove key.pem");
+        let err = SpiffeCredentials::from_dir(spire_dir.path())
+            .expect_err("missing key.pem must fail")
+            .to_string();
+        assert!(
+            err.contains("key.pem"),
+            "expected error '{err}' to include failing file path"
+        );
 
         let empty_dir = TempDir::new().expect("tempdir");
         assert!(matches!(
@@ -983,6 +1174,240 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_svid_and_untrusted_ca_are_rejected_during_handshake() {
+        let trusted_ca = TestCa::generate("trusted-ca");
+        let untrusted_ca = TestCa::generate("untrusted-ca");
+
+        let (server_svid, server_key) =
+            trusted_ca.issue_svid(&["spiffe://acme.internal/ns/synapse/sa/gateway"]);
+        let (valid_client_svid, valid_client_key) =
+            trusted_ca.issue_svid(&["spiffe://acme.internal/ns/agents/sa/valid"]);
+
+        let server_dir = TempDir::new().expect("server tempdir");
+        let valid_client_dir = TempDir::new().expect("valid client tempdir");
+        write_spire_bundle(
+            server_dir.path(),
+            &server_svid,
+            &server_key,
+            &trusted_ca.cert.pem(),
+        );
+        write_spire_bundle(
+            valid_client_dir.path(),
+            &valid_client_svid,
+            &valid_client_key,
+            &trusted_ca.cert.pem(),
+        );
+
+        let server_creds = SpiffeCredentials::from_dir(server_dir.path()).expect("server creds");
+        let valid_client_creds =
+            SpiffeCredentials::from_dir(valid_client_dir.path()).expect("valid client creds");
+        let acceptor = TlsAcceptor::from(Arc::new(
+            server_creds
+                .server_tls_config(vec!["acme.internal".into()], true)
+                .expect("server_tls_config"),
+        ));
+        let valid_connector = TlsConnector::from(Arc::new(
+            valid_client_creds
+                .client_tls_config(vec!["acme.internal".into()])
+                .expect("client_tls_config"),
+        ));
+
+        // a) Expired client X.509-SVID signed by trusted_ca is rejected by server.
+        let (expired_client_svid, expired_client_key) =
+            trusted_ca.issue_expired_svid("spiffe://acme.internal/ns/agents/sa/expired");
+        let expired_client_dir = TempDir::new().expect("expired client tempdir");
+        write_spire_bundle(
+            expired_client_dir.path(),
+            &expired_client_svid,
+            &expired_client_key,
+            &trusted_ca.cert.pem(),
+        );
+        let expired_client_creds =
+            SpiffeCredentials::from_dir(expired_client_dir.path()).expect("load expired creds");
+        let expired_connector = TlsConnector::from(Arc::new(
+            expired_client_creds
+                .client_tls_config(vec!["acme.internal".into()])
+                .expect("expired client_tls_config"),
+        ));
+        assert!(
+            run_duplex_handshake(&acceptor, &expired_connector)
+                .await
+                .is_err(),
+            "expired client SVID must be rejected"
+        );
+
+        // Expired server X.509-SVID signed by trusted_ca is rejected by client.
+        let (expired_server_svid, expired_server_key) =
+            trusted_ca.issue_expired_svid("spiffe://acme.internal/ns/synapse/sa/expired-gw");
+        let expired_server_dir = TempDir::new().expect("expired server tempdir");
+        write_spire_bundle(
+            expired_server_dir.path(),
+            &expired_server_svid,
+            &expired_server_key,
+            &trusted_ca.cert.pem(),
+        );
+        let expired_server_creds =
+            SpiffeCredentials::from_dir(expired_server_dir.path()).expect("load expired server");
+        let expired_acceptor = TlsAcceptor::from(Arc::new(
+            expired_server_creds
+                .server_tls_config(vec!["acme.internal".into()], true)
+                .expect("expired server_tls_config"),
+        ));
+        assert!(
+            run_duplex_handshake(&expired_acceptor, &valid_connector)
+                .await
+                .is_err(),
+            "expired server SVID must be rejected"
+        );
+
+        // b) Client SVID claiming spiffe://acme.internal/... signed by untrusted_ca is rejected.
+        let (forged_client_svid, forged_client_key) =
+            untrusted_ca.issue_svid(&["spiffe://acme.internal/ns/agents/sa/impostor"]);
+        let forged_client_dir = TempDir::new().expect("forged client tempdir");
+        // Give forged client trusted_ca in its bundle so it trusts the server, while presenting
+        // its untrusted_ca-signed client SVID.
+        write_spire_bundle(
+            forged_client_dir.path(),
+            &forged_client_svid,
+            &forged_client_key,
+            &trusted_ca.cert.pem(),
+        );
+        let forged_client_creds =
+            SpiffeCredentials::from_dir(forged_client_dir.path()).expect("load forged client");
+        let forged_connector = TlsConnector::from(Arc::new(
+            forged_client_creds
+                .client_tls_config(vec!["acme.internal".into()])
+                .expect("forged client_tls_config"),
+        ));
+        assert!(
+            run_duplex_handshake(&acceptor, &forged_connector)
+                .await
+                .is_err(),
+            "client SVID signed by untrusted CA must be rejected"
+        );
+
+        // Server SVID claiming spiffe://acme.internal/... signed by untrusted_ca is rejected.
+        let (forged_server_svid, forged_server_key) =
+            untrusted_ca.issue_svid(&["spiffe://acme.internal/ns/synapse/sa/impostor-gw"]);
+        let forged_server_dir = TempDir::new().expect("forged server tempdir");
+        write_spire_bundle(
+            forged_server_dir.path(),
+            &forged_server_svid,
+            &forged_server_key,
+            &trusted_ca.cert.pem(),
+        );
+        let forged_server_creds =
+            SpiffeCredentials::from_dir(forged_server_dir.path()).expect("load forged server");
+        let forged_acceptor = TlsAcceptor::from(Arc::new(
+            forged_server_creds
+                .server_tls_config(vec!["acme.internal".into()], true)
+                .expect("forged server_tls_config"),
+        ));
+        assert!(
+            run_duplex_handshake(&forged_acceptor, &valid_connector)
+                .await
+                .is_err(),
+            "server SVID signed by untrusted CA must be rejected"
+        );
+
+        // Non-SPIFFE server cert (DNS: localhost, 0 URI SANs) signed by trusted_ca is rejected.
+        let mut dns_only_params = CertificateParams::default();
+        dns_only_params.subject_alt_names =
+            vec![SanType::DnsName(Ia5String::try_from("localhost").unwrap())];
+        dns_only_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        dns_only_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let dns_key = KeyPair::generate().expect("generate dns key");
+        let dns_cert = dns_only_params
+            .signed_by(&dns_key, &trusted_ca.cert, &trusted_ca.key)
+            .expect("sign dns cert");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let dns_priv_key = rustls_pemfile::private_key(&mut dns_key.serialize_pem().as_bytes())
+            .expect("parse key")
+            .expect("key present");
+        let dns_server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![dns_cert.der().clone()], dns_priv_key)
+            .expect("single cert");
+        let dns_acceptor = TlsAcceptor::from(Arc::new(dns_server_cfg));
+        assert!(
+            run_duplex_handshake(&dns_acceptor, &valid_connector)
+                .await
+                .is_err(),
+            "server cert without SPIFFE URI SAN must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn torn_or_corrupt_reload_preserves_previous_active_svid() {
+        let ca = TestCa::generate("reload-ca");
+        let (server_svid, server_key) =
+            ca.issue_svid(&["spiffe://acme.internal/ns/synapse/sa/gateway"]);
+        let (client_svid_v1, client_key_v1) =
+            ca.issue_svid(&["spiffe://acme.internal/ns/agents/sa/agent-v1"]);
+        let (client_svid_v2, _client_key_v2) =
+            ca.issue_svid(&["spiffe://acme.internal/ns/agents/sa/agent-v2"]);
+
+        let server_dir = TempDir::new().expect("server tempdir");
+        let client_dir = TempDir::new().expect("client tempdir");
+        write_spire_bundle(server_dir.path(), &server_svid, &server_key, &ca.cert.pem());
+        write_spire_bundle(
+            client_dir.path(),
+            &client_svid_v1,
+            &client_key_v1,
+            &ca.cert.pem(),
+        );
+
+        let server_creds = SpiffeCredentials::from_dir(server_dir.path()).expect("server creds");
+        let client_creds = SpiffeCredentials::from_dir(client_dir.path()).expect("client creds");
+        let acceptor = TlsAcceptor::from(Arc::new(
+            server_creds
+                .server_tls_config(vec!["acme.internal".into()], true)
+                .expect("server_tls_config"),
+        ));
+        let connector = TlsConnector::from(Arc::new(
+            client_creds
+                .client_tls_config(vec!["acme.internal".into()])
+                .expect("client_tls_config"),
+        ));
+
+        // Simulate torn rotation: new cert written while old private key is still on disk.
+        std::fs::write(client_dir.path().join("svid.pem"), client_svid_v2.pem())
+            .expect("write torn svid.pem");
+        assert!(
+            matches!(client_creds.reload(), Err(IdentityError::Tls(_))),
+            "mismatched cert/key must fail reload"
+        );
+        assert_eq!(
+            client_creds.current_spiffe_id().as_str(),
+            "spiffe://acme.internal/ns/agents/sa/agent-v1"
+        );
+
+        // Simulate corrupt PEM on disk.
+        std::fs::write(client_dir.path().join("svid.pem"), b"not a valid pem")
+            .expect("write corrupt svid.pem");
+        assert!(
+            matches!(client_creds.reload(), Err(IdentityError::InvalidSvid(_))),
+            "corrupt PEM must fail reload"
+        );
+        assert_eq!(
+            client_creds.current_spiffe_id().as_str(),
+            "spiffe://acme.internal/ns/agents/sa/agent-v1"
+        );
+
+        // Active v1 credentials must still complete mTLS handshakes cleanly.
+        let peer = run_duplex_handshake(&acceptor, &connector)
+            .await
+            .expect("prior SVID remains active after failed reloads")
+            .expect("peer cert present");
+        assert_eq!(
+            peer.as_str(),
+            "spiffe://acme.internal/ns/agents/sa/agent-v1"
+        );
+    }
+
+    #[tokio::test]
     async fn optional_client_auth_allows_anonymous_and_rejects_untrusted_cert() {
         let ca = TestCa::generate("federated-ca");
         let (server_svid, server_key) =
@@ -1036,21 +1461,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_watcher_reloads_rotated_svid_automatically() {
+    async fn spawn_watcher_clamps_zero_interval_and_reloads_deterministically() {
         let ca = TestCa::generate("watcher-ca");
         let (svid_v1, key_v1) = ca.issue_svid(&["spiffe://acme.internal/ns/synapse/sa/w1"]);
         let dir = TempDir::new().expect("watcher tempdir");
         write_spire_bundle(dir.path(), &svid_v1, &key_v1, &ca.cert.pem());
 
         let creds = SpiffeCredentials::from_dir(dir.path()).expect("load initial");
-        let handle = creds.spawn_watcher(Duration::from_millis(25));
+        // Duration::ZERO must be clamped rather than panicking tokio::time::interval.
+        let handle = creds.spawn_watcher(Duration::ZERO);
 
         let (svid_v2, key_v2) = ca.issue_svid(&["spiffe://acme.internal/ns/synapse/sa/w2"]);
         write_spire_bundle(dir.path(), &svid_v2, &key_v2, &ca.cert.pem());
 
-        tokio::time::sleep(Duration::from_millis(90)).await;
-        handle.abort();
+        let creds_poll = Arc::clone(&creds);
+        tokio::time::timeout(Duration::from_secs(5), async move {
+            while creds_poll.current_spiffe_id().as_str()
+                != "spiffe://acme.internal/ns/synapse/sa/w2"
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watcher should reload SVID within timeout");
 
+        handle.abort();
         assert_eq!(
             creds.current_spiffe_id().as_str(),
             "spiffe://acme.internal/ns/synapse/sa/w2"

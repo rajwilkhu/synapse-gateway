@@ -7,7 +7,6 @@ repository.workspace = true
 description = "SPIFFE X.509-SVID mTLS, RFC 9449 DPoP proof-of-possession, and RFC 8693 OAuth token exchange primitives for Synapse."
 
 [dependencies]
-anyhow = { workspace = true }
 aws-lc-rs = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -26,6 +25,7 @@ uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.17"
 
 [dev-dependencies]
+anyhow = { workspace = true }
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 tokio-rustls = "0.26"
