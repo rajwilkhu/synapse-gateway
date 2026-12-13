@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use tracing_subscriber::{fmt, EnvFilter};
 
 use synapse::ai_task_type::AiTaskTypeTable;
+use synapse::auth::{build_tls_server_config, serve_tls, GatewayAuth};
 use synapse::config::{vertex_project_from_env, AdminAddr, Config, ProviderValidation};
 use synapse::embeddings::openai::OpenAiEmbedder;
 use synapse::embeddings::vertex::VertexEmbedder;
@@ -16,7 +17,7 @@ use synapse::providers::vertex_auth::VertexAuth;
 use synapse::providers::{unsatisfiable_providers, Catalog};
 use synapse::routing::embeddings::EmbeddingRouteTable;
 use synapse::routing::table::RouteTable;
-use synapse::server::apps;
+use synapse::server::apps_with_auth;
 use synapse::vertex_native::VertexNativeProvider;
 
 #[tokio::main]
@@ -206,6 +207,11 @@ async fn main() -> Result<()> {
         embedders.insert(id, embedder);
     }
 
+    let auth = GatewayAuth::from_settings(&config.identity, metrics.clone())
+        .context("initializing gateway identity and authentication")?;
+    let tls = build_tls_server_config(&config.identity)
+        .context("initializing gateway TLS / SPIFFE mTLS server config")?;
+
     let store = synapse::ledger::connect::build_store(&config, metrics.clone()).await;
     let ledger = LedgerHandle::spawn_with_metrics(store, 10_000, metrics.clone());
 
@@ -247,10 +253,11 @@ async fn main() -> Result<()> {
             "a2a seed file absent; starting with empty A2A registry"
         );
     }
-    let (app, admin_app) = apps(
+    let (app, admin_app) = apps_with_auth(
         Arc::new(gateway),
         a2a_registry,
         config.admin_addr == AdminAddr::Shared,
+        auth,
     );
     if let (Some(admin_app), AdminAddr::Listen(addr)) = (admin_app, &config.admin_addr) {
         let admin_listener = tokio::net::TcpListener::bind(addr)
@@ -264,8 +271,16 @@ async fn main() -> Result<()> {
         });
     }
 
-    tracing::info!(addr = %config.addr, "synapse-gateway listening");
+    tracing::info!(
+        addr = %config.addr,
+        auth_mode = config.identity.mode.as_str(),
+        tls = tls.is_some(),
+        "synapse-gateway listening"
+    );
     let listener = tokio::net::TcpListener::bind(&config.addr).await?;
-    axum::serve(listener, app).await?;
+    match tls {
+        Some((tls_config, _spiffe_creds)) => serve_tls(listener, tls_config, app).await?,
+        None => axum::serve(listener, app).await?,
+    }
     Ok(())
 }

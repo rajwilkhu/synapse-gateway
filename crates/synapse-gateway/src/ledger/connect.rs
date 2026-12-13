@@ -12,6 +12,7 @@ async fn try_connect_backend(
     backend: LedgerBackend,
     config: &Config,
 ) -> Option<Arc<dyn LedgerStore>> {
+    let _ = config;
     let label = backend.label();
     let result: Result<Arc<dyn LedgerStore>, LedgerError> = match backend {
         LedgerBackend::Sqlite => {
@@ -189,6 +190,7 @@ mod tests {
             guardrails_mode: crate::config::GuardrailsMode::Required,
             passthrough_models: crate::config::PassthroughModels::Routed,
             admin_addr: crate::config::AdminAddr::Listen(crate::config::DEFAULT_ADMIN_ADDR.into()),
+            identity: Default::default(),
         };
         let store = build_store(&config, GatewayMetrics::noop()).await;
         // NoopLedger: record always succeeds without persisting.
@@ -242,6 +244,7 @@ mod tests {
             guardrails_mode: crate::config::GuardrailsMode::Required,
             passthrough_models: crate::config::PassthroughModels::Routed,
             admin_addr: crate::config::AdminAddr::Listen(crate::config::DEFAULT_ADMIN_ADDR.into()),
+            identity: Default::default(),
         };
         let store = build_store(&config, GatewayMetrics::noop()).await;
         let entry = crate::ledger::UsageEntry {

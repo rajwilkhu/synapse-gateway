@@ -505,12 +505,46 @@ impl StsEngine {
         self.exchange_at(caller_spiffe, dpop_header, req, now).await
     }
 
+    /// Execute an RFC 8693 token exchange against an explicit `expected_htu` at the current
+    /// wall-clock timestamp.
+    pub async fn exchange_with_htu(
+        &self,
+        caller_spiffe: Option<&SpiffeId>,
+        dpop_header: Option<&str>,
+        req: &TokenExchangeRequest,
+        expected_htu: &str,
+    ) -> Result<TokenExchangeResponse, IdentityError> {
+        let now = Utc::now().timestamp();
+        self.exchange_with_htu_at(caller_spiffe, dpop_header, req, expected_htu, now)
+            .await
+    }
+
     /// Execute an RFC 8693 token exchange at an explicit Unix timestamp (`now_unix_secs`).
     pub async fn exchange_at(
         &self,
         caller_spiffe: Option<&SpiffeId>,
         dpop_header: Option<&str>,
         req: &TokenExchangeRequest,
+        now_unix_secs: i64,
+    ) -> Result<TokenExchangeResponse, IdentityError> {
+        self.exchange_with_htu_at(
+            caller_spiffe,
+            dpop_header,
+            req,
+            &self.config.token_endpoint_url,
+            now_unix_secs,
+        )
+        .await
+    }
+
+    /// Execute an RFC 8693 token exchange against an explicit `expected_htu` at an explicit Unix
+    /// timestamp (`now_unix_secs`).
+    pub async fn exchange_with_htu_at(
+        &self,
+        caller_spiffe: Option<&SpiffeId>,
+        dpop_header: Option<&str>,
+        req: &TokenExchangeRequest,
+        expected_htu: &str,
         now_unix_secs: i64,
     ) -> Result<TokenExchangeResponse, IdentityError> {
         // 1. Require mTLS-attested SPIFFE client identity.
@@ -526,14 +560,14 @@ impl StsEngine {
             )));
         }
 
-        // 3. Require and verify RFC 9449 DPoP proof bound to `POST <token_endpoint_url>`.
+        // 3. Require and verify RFC 9449 DPoP proof bound to `POST <expected_htu>`.
         let raw_dpop = dpop_header
             .filter(|h| !h.trim().is_empty())
             .ok_or_else(|| IdentityError::InvalidDpop("missing DPoP proof header".into()))?;
         let verified_dpop = self.dpop_verifier.verify_proof_at(
             raw_dpop,
             "POST",
-            &self.config.token_endpoint_url,
+            expected_htu,
             None,
             None,
             now_unix_secs,
