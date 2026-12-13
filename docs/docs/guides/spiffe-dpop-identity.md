@@ -200,13 +200,29 @@ cp /tmp/synapse-spiffe/bundle.pem /tmp/synapse-spiffe/proxy/bundle.pem
 
 #### 2. Start `synapse-gateway` in `strict` mode {#setup-a-step-2}
 
-Start `synapse-gateway` on `:8443` with SPIFFE mTLS, an ephemeral STS signing key, and an allowlist
-restricting tenant/user assertions to `spiffe://acme.internal/ns/agents/sa/codex`:
+Create minimal `/tmp/synapse-spiffe/routes.toml` and `/tmp/synapse-spiffe/pricing.toml` files (so
+this snippet runs directly from the repository root) and start `synapse-gateway` on `:8443` with
+SPIFFE mTLS, an ephemeral STS signing key, and an allowlist restricting tenant/user assertions to
+`spiffe://acme.internal/ns/agents/sa/codex`:
 
 ```bash
+cat > /tmp/synapse-spiffe/routes.toml <<'EOF'
+[routes."chat"]
+legs = [{ provider = "openai", model = "gpt-4o-mini" }]
+EOF
+
+cat > /tmp/synapse-spiffe/pricing.toml <<'EOF'
+["openai:gpt-4o-mini"]
+input = 0.15
+output = 0.60
+EOF
+
 export OPENAI_API_KEY="sk-..."
 export SYNAPSE_ADDR="127.0.0.1:8443"
 export SYNAPSE_PUBLIC_URL="https://127.0.0.1:8443"
+export SYNAPSE_ROUTES_PATH="/tmp/synapse-spiffe/routes.toml"
+export SYNAPSE_PRICING_PATH="/tmp/synapse-spiffe/pricing.toml"
+export SYNAPSE_GUARDRAILS="optional"
 export SYNAPSE_AUTH_MODE="strict"
 export SYNAPSE_SPIFFE_DIR="/tmp/synapse-spiffe/gateway"
 export SYNAPSE_SPIFFE_TRUST_DOMAINS="acme.internal"
@@ -504,7 +520,7 @@ request by progressing through the three `SYNAPSE_AUTH_MODE` stages:
 | **Request with invalid `Authorization` or `DPoP` proof** | Not inspected | **Rejected (`401` / `403`)** — broken tokens never silently fall back | **Rejected (`401` / `403`)** |
 | **Resolved `RequestCtx.user`** | `x-synapse-user` header | Verified `token.sub` when authenticated; else `x-synapse-user` | Verified `token.sub` only (`x-synapse-user` ignored) |
 | **Resolved `RequestCtx.tenant`** | `x-synapse-tenant` header | Verified `token.tenant` (falls back to `x-synapse-tenant` if token omits `tenant`); else `x-synapse-tenant` | Verified `token.tenant` only (`x-synapse-tenant` ignored; ledger falls back to `SYNAPSE_DEFAULT_TENANT` if absent) |
-| **Resolved `RequestCtx.agent_id`** | `PeerSpiffeId` (if mTLS) | `PeerSpiffeId`, else `token.act.sub` | `PeerSpiffeId`, else `token.act.sub` (enforces `PeerSpiffeId == act.sub` when both exist) |
+| **Resolved `RequestCtx.agent_id`** | `PeerSpiffeId` (if mTLS) | `PeerSpiffeId`, else `token.act.sub` (enforces `PeerSpiffeId == act.sub` with `403 Forbidden` when both exist) | `PeerSpiffeId`, else `token.act.sub` (enforces `PeerSpiffeId == act.sub` with `403 Forbidden` when both exist) |
 
 Non-identity correlation headers (`x-synapse-workspace`, `x-synapse-thread`, `x-synapse-message`,
 `x-synapse-user-task-type`, `x-synapse-ai-task-type`) continue to work unchanged in all modes.
@@ -518,12 +534,14 @@ Non-identity correlation headers (`x-synapse-workspace`, `x-synapse-thread`, `x-
    immediately.
 2. **Stage 2 — Migrate callers and watch metrics**:
    Monitor `synapse_auth_requests_total` on `synapse-gateway` (`:9090/metrics`) and
-   `synapse_proxy_token_exchanges_total` on `synapse-proxy`:
+   `synapse_proxy_token_exchanges_total_total` on `synapse-proxy` (Prometheus appends `_total` to
+   the OpenTelemetry instrument name `synapse_proxy_token_exchanges_total`; see
+   [Proxy metrics](../synapse-family/proxy/metrics.md)):
 
-   | Metric | Labels | Values |
+   | Prometheus metric | Labels | Values |
    |---|---|---|
    | `synapse_auth_requests_total` | `mode`, `scheme`, `outcome` | `mode`: `permissive` \| `strict`<br/>`scheme`: `dpop` \| `bearer` \| `none` \| `other`<br/>`outcome`: `ok` \| `missing_credentials` \| `invalid_token` \| `invalid_dpop` \| `replayed_jti` \| `dpop_required` \| `agent_mismatch` |
-   | `synapse_proxy_token_exchanges_total` | `outcome` | `outcome`: `ok` \| `error` |
+   | `synapse_proxy_token_exchanges_total_total`<br/>*(OTLP: `synapse_proxy_token_exchanges_total`)* | `outcome` | `outcome`: `ok` \| `error` |
 
    Verify with PromQL that legacy unauthenticated calls (`scheme="none"`) and authentication
    rejections have both dropped to zero over a full traffic cycle:
@@ -538,7 +556,7 @@ Non-identity correlation headers (`x-synapse-workspace`, `x-synapse-thread`, `x-
    )
 
    # Failed RFC 8693 token exchanges on synapse-proxy sidecars
-   sum(rate(synapse_proxy_token_exchanges_total{outcome="error"}[5m]))
+   sum(rate(synapse_proxy_token_exchanges_total_total{outcome="error"}[5m]))
    ```
 
 3. **Stage 3 — Flip `SYNAPSE_AUTH_MODE=strict`**:
