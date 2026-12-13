@@ -172,11 +172,19 @@ fn resolve_base_url(
         return Ok(Some(base));
     }
 
-    let scheme = if extensions.get::<A2aHttpsExtension>().is_some() || options.default_https {
-        "https"
-    } else {
-        "http"
+    let uri_https = match uri.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("https") => true,
+        Some(s) if s.eq_ignore_ascii_case("http") => false,
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+        None => false,
     };
+
+    let scheme =
+        if extensions.get::<A2aHttpsExtension>().is_some() || uri_https || options.default_https {
+            "https"
+        } else {
+            "http"
+        };
 
     let mut host_values = headers.get_all(HOST).iter();
     let host_authority = match (host_values.next(), host_values.next()) {
@@ -184,12 +192,12 @@ fn resolve_base_url(
         (Some(_), Some(_)) => return Err(StatusCode::BAD_REQUEST),
         (Some(val), None) => {
             let raw = val.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-            Some(validate_authority(scheme, raw)?)
+            Some(validate_authority(raw)?)
         }
     };
 
     let uri_authority = match uri.authority() {
-        Some(auth) => Some(validate_authority(scheme, auth.as_str())?),
+        Some(auth) => Some(validate_authority(auth.as_str())?),
         None => None,
     };
 
@@ -208,13 +216,11 @@ fn resolve_base_url(
     Ok(Some(format!("{scheme}://{authority}")))
 }
 
-fn validate_authority(scheme: &str, raw: &str) -> Result<String, StatusCode> {
+fn validate_authority(raw: &str) -> Result<String, StatusCode> {
     if raw.is_empty()
-        || !raw.is_ascii()
-        || raw.chars().any(|c| {
-            c.is_ascii_whitespace()
-                || c.is_ascii_control()
-                || matches!(c, '/' | '?' | '#' | '@' | '\\')
+        || raw.ends_with(':')
+        || raw.bytes().any(|b| {
+            b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\' | b'%')
         })
     {
         return Err(StatusCode::BAD_REQUEST);
@@ -223,18 +229,17 @@ fn validate_authority(scheme: &str, raw: &str) -> Result<String, StatusCode> {
     let auth = raw
         .parse::<Authority>()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if auth.host().is_empty() {
+    if auth.host().is_empty() || !auth.as_str().eq_ignore_ascii_case(raw) {
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let parsed =
-        url::Url::parse(&format!("{scheme}://{raw}")).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let parsed = url::Url::parse(&format!("http://{raw}")).map_err(|_| StatusCode::BAD_REQUEST)?;
     if parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
         || parsed.path() != "/"
         || parsed.query().is_some()
         || parsed.fragment().is_some()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -585,6 +590,8 @@ mod tests {
             "user@evil.local",
             "evil.local\\path",
             "evil.local#frag",
+            "gateway.local:",
+            "%67ateway.local",
             "",
         ] {
             let resp = app
@@ -624,6 +631,7 @@ mod tests {
 
         // Mismatched Host header vs URI authority -> 400 Bad Request
         let resp = app
+            .clone()
             .oneshot(
                 axum::http::Request::builder()
                     .uri("http://gateway.local:8080/.well-known/a2a-agent-catalog.json")
@@ -635,6 +643,97 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let _ = resp.into_body().collect().await;
+
+        // HTTP/2 style :scheme + :authority in URI without Host header -> https://gw.example:8443
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("https://gw.example:8443/a2a/agents/ghg-emissions/resolve")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let resolved: A2aResolveResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            resolved.endpoint_url,
+            "https://gw.example:8443/a2a/agents/ghg-emissions"
+        );
+        assert_eq!(
+            resolved.card_url,
+            "https://gw.example:8443/a2a/agents/ghg-emissions/.well-known/agent-card.json"
+        );
+        assert_eq!(
+            resolved.card["url"],
+            "https://gw.example:8443/a2a/agents/ghg-emissions"
+        );
+
+        // Non-HTTP(S) URI scheme -> 400 Bad Request
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("ftp://gw.example:21/.well-known/a2a-agent-catalog.json")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = resp.into_body().collect().await;
+    }
+
+    #[tokio::test]
+    async fn rewrite_with_default_https_uses_https_without_extension() {
+        let registry = Arc::new(A2aRegistry::new());
+        register_sample(&registry);
+        let app = a2a_public_router_with_options(
+            registry,
+            A2aPublicOptions {
+                rewrite_urls: true,
+                public_base_url: None,
+                default_https: true,
+            },
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/a2a/agents/ghg-emissions/resolve")
+                    .header("host", "gateway.local:8443")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let resolved: A2aResolveResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            resolved.endpoint_url,
+            "https://gateway.local:8443/a2a/agents/ghg-emissions"
+        );
+
+        // Fallback without Host also uses https://localhost when default_https is true.
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/a2a/agents/ghg-emissions/resolve")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let resolved: A2aResolveResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            resolved.endpoint_url,
+            "https://localhost/a2a/agents/ghg-emissions"
+        );
     }
 
     #[tokio::test]

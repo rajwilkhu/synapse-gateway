@@ -13,6 +13,18 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+/// Returns `true` when `id` is a safe, non-empty A2A agent identifier
+/// (`1..=128` ASCII `[A-Za-z0-9._-]` bytes, excluding `.` and `..`).
+pub fn is_valid_agent_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Normalize an optional guardrail policy name: trims surrounding whitespace
 /// and collapses empty/whitespace-only strings to `None`.
 pub(crate) fn normalize_policy(policy: Option<String>) -> Option<String> {
@@ -75,8 +87,11 @@ impl A2aRegistry {
     }
 
     /// Insert-only registration. Returns `true` if inserted, `false` if `id`
-    /// already present (existing entry is left unchanged).
+    /// is invalid or already present (existing entry is left unchanged).
     pub fn try_register(&self, reg: A2aRegistration) -> bool {
+        if !is_valid_agent_id(&reg.id) {
+            return false;
+        }
         let mut guard = self.inner.write().unwrap();
         if guard.contains_key(&reg.id) {
             return false;
@@ -277,5 +292,39 @@ mod tests {
         assert_eq!(r.list_at(now + Duration::from_secs(5)).len(), 1);
         assert_eq!(r.list_at(now + Duration::from_secs(20)).len(), 0);
         assert!(!r.inner.read().unwrap().contains_key("alpha"));
+    }
+
+    #[test]
+    fn try_register_rejects_unsafe_agent_ids() {
+        let r = A2aRegistry::new();
+        for bad_id in [
+            "",
+            ".",
+            "..",
+            "../v1/chat/completions",
+            "ghg?x=1",
+            "ghg#frag",
+            "ghg agent",
+            "ghg/sub",
+            &"a".repeat(129),
+        ] {
+            assert!(!is_valid_agent_id(bad_id), "expected invalid id {bad_id:?}");
+            assert!(!r.try_register(A2aRegistration {
+                id: bad_id.into(),
+                name: "bad".into(),
+                description: "d".into(),
+                endpoint_url: "http://p/a2a".into(),
+                card_url: "http://p/card.json".into(),
+                tags: vec![],
+                card: serde_json::json!({}),
+                ttl: None,
+                policy: None,
+            }));
+        }
+        assert!(r.list().is_empty());
+
+        for good_id in ["ghg-emissions", "agent_v1.2", &"a".repeat(128)] {
+            assert!(is_valid_agent_id(good_id), "expected valid id {good_id:?}");
+        }
     }
 }

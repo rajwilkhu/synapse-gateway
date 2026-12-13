@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
-use crate::registry::{normalize_policy, A2aRegistration, A2aRegistry};
+use crate::registry::{is_valid_agent_id, normalize_policy, A2aRegistration, A2aRegistry};
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct A2aSeedFile {
@@ -38,7 +38,13 @@ pub struct A2aSeedAgent {
 }
 
 pub fn parse_seed_toml(raw: &str) -> Result<A2aSeedFile> {
-    toml::from_str(raw).context("parsing a2a seed TOML")
+    let file: A2aSeedFile = toml::from_str(raw).context("parsing a2a seed TOML")?;
+    for agent in &file.a2a_agents {
+        if !is_valid_agent_id(&agent.id) {
+            anyhow::bail!("invalid a2a seed agent id {:?}", agent.id);
+        }
+    }
+    Ok(file)
 }
 
 fn retryable_status(status: StatusCode) -> bool {
@@ -115,6 +121,13 @@ pub async fn seed_agents(
     client: &reqwest::Client,
 ) -> Result<()> {
     for agent in agents {
+        if !is_valid_agent_id(&agent.id) {
+            warn!(
+                id = %agent.id,
+                "skipping a2a seed agent: invalid agent id"
+            );
+            continue;
+        }
         let card = match fetch_card(client, &agent.card_url).await {
             Ok(card) => card,
             Err(error) => {
@@ -411,5 +424,59 @@ policy = "   "
             .unwrap();
         assert!(registry.resolve("missing").is_none());
         assert!(registry.resolve("ghg-emissions").is_some());
+    }
+
+    #[tokio::test]
+    async fn parse_and_seed_reject_unsafe_agent_ids() {
+        for bad_id in [
+            "",
+            ".",
+            "..",
+            "../v1/chat/completions",
+            "ghg?x=1",
+            "ghg#frag",
+        ] {
+            let raw = format!(
+                r#"
+[[a2a_agents]]
+id = {bad_id:?}
+name = "Bad"
+description = "d"
+endpoint_url = "http://ploutonion/a2a"
+card_url = "http://ploutonion/card.json"
+"#
+            );
+            assert!(
+                parse_seed_toml(&raw).is_err(),
+                "expected parse_seed_toml to reject id {bad_id:?}"
+            );
+        }
+
+        // Direct Rust struct construction in seed_agents also skips invalid IDs without fetching.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/card.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sample_card()))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let registry = A2aRegistry::new();
+        let bad = A2aSeedAgent {
+            id: "../v1/chat/completions".into(),
+            name: "Bad".into(),
+            description: "d".into(),
+            endpoint_url: "http://p/a2a".into(),
+            card_url: format!("{}/card.json", server.uri()),
+            tags: vec![],
+            ttl_seconds: None,
+            policy: None,
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        seed_agents(&registry, &[bad], &client).await.unwrap();
+        assert!(registry.list().is_empty());
     }
 }
