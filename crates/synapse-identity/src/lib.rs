@@ -1,0 +1,9 @@
+//! Workload identity, DPoP proof-of-possession, and OAuth token exchange primitives for Synapse.
+
+pub mod error;
+pub mod spiffe;
+
+pub use error::IdentityError;
+pub use spiffe::{
+    extract_spiffe_id_from_der, PeerSpiffeId, SpiffeCredentials, SpiffeId, SpiffeSourceConfig,
+};
