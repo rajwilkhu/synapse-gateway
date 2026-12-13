@@ -482,8 +482,13 @@ fn is_thought_part(p: &Value) -> bool {
 }
 
 /// Attach `thoughtSignature` to a Vertex part as a SIBLING of `functionCall`
-/// (not nested inside it — confirmed by this file's own stream fixture,
-/// `{"text":"","thoughtSignature":"abc"}`), but only when `signature` is
+/// (not nested inside it). Part-level placement is confirmed by this file's
+/// own stream fixture, `{"text":"","thoughtSignature":"abc"}` — that fixture
+/// has no `functionCall`, so it proves the field is part-level, not that it
+/// co-locates with `functionCall`. Co-location with `functionCall`
+/// specifically is established by `genai 0.6.0-beta.19`'s own Gemini adapter
+/// (`adapter_impl.rs:653`), which writes `thoughtSignature` into the same
+/// part object as `functionCall`. This attaches only when `signature` is
 /// `Some` and non-empty. Absent-vs-empty matters the same way it does for
 /// `with_thought_signature` in `routing::stream`: a replayed tool call with
 /// no signature must produce a byte-identical part to today, so a missing or
@@ -551,18 +556,64 @@ fn map_vertex_finish(s: &str) -> FinishReason {
     }
 }
 
+/// A `thoughtSignature` was present on a part but could not be attached to a
+/// tool call. Logs the JSON shape and the part's position only — never the
+/// value, which is opaque data of unknown sensitivity (the same posture this
+/// crate already takes with matched guard text).
+fn warn_signature_not_consumed(part_index: usize, part_shape: &'static str, is_non_string: bool) {
+    match is_non_string {
+        true => tracing::warn!(
+            part.index = part_index,
+            part.shape = part_shape,
+            signature.kind = "non_string",
+            "thoughtSignature present but not a string; dropped"
+        ),
+        false => tracing::warn!(
+            part.index = part_index,
+            part.shape = part_shape,
+            signature.kind = "string",
+            "thoughtSignature present but this part has no functionCall to attach it to; dropped"
+        ),
+    }
+}
+
 /// Convert one Vertex stream chunk into zero or more `StreamItem`s.
 /// `tool_index` is a running counter the caller threads across the whole stream
 /// so synthesized ids (`call_{n}`) and indices stay stable and unique.
 pub fn vertex_chunk_to_items(chunk: &Value, tool_index: &mut u32) -> Vec<StreamItem> {
     let mut out = Vec::new();
     if let Some(parts) = chunk["candidates"][0]["content"]["parts"].as_array() {
-        for p in parts {
+        for (part_index, p) in parts.iter().enumerate() {
+            // `thoughtSignature` sits on the PART, a sibling of `text` —
+            // confirmed by this file's own stream fixture
+            // (`{"text":"","thoughtSignature":"abc"}`, see
+            // `stream_generate_parses_crlf_terminated_events`). That it also
+            // accompanies a `functionCall` is established by `genai`'s own
+            // Gemini adapter (`adapter_impl.rs:653`), which writes it into
+            // the same part object as `functionCall`.
+            //
+            // Read once, for every part shape, before any text/functionCall/
+            // thought dispatch below — so a signature co-located with any
+            // shape can be seen. Only the `functionCall` arm can actually
+            // carry it forward (there is no tool call to attach it to
+            // otherwise); every other arm that sees one logs it as dropped
+            // rather than losing it silently.
+            let raw_signature = p.get("thoughtSignature");
+            let signature_is_non_string = raw_signature.is_some_and(|v| !v.is_string());
+            let signature = raw_signature
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
             if is_thought_part(p) {
                 if let Some(text) = p["text"].as_str() {
                     if !text.trim().is_empty() {
                         out.push(StreamItem::Reasoning(text.to_string()));
                     }
+                }
+                if signature_is_non_string || signature.is_some() {
+                    warn_signature_not_consumed(part_index, "thought", signature_is_non_string);
                 }
                 continue;
             }
@@ -570,17 +621,15 @@ pub fn vertex_chunk_to_items(chunk: &Value, tool_index: &mut u32) -> Vec<StreamI
                 if !text.is_empty() {
                     out.push(StreamItem::Delta(text.to_string()));
                 }
+                if signature_is_non_string || signature.is_some() {
+                    warn_signature_not_consumed(part_index, "text", signature_is_non_string);
+                }
             } else if let Some(fc) = p.get("functionCall") {
                 let name = fc["name"].as_str().unwrap_or_default().to_string();
                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                // `thoughtSignature` sits on the PART, a sibling of
-                // `functionCall`, not a member inside it — confirmed by this
-                // file's own stream fixture (`{"text":"","thoughtSignature":
-                // "abc"}`, see `stream_generate_parses_crlf_terminated_events`).
-                let signature = p
-                    .get("thoughtSignature")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                if signature_is_non_string {
+                    warn_signature_not_consumed(part_index, "functionCall", true);
+                }
                 let i = *tool_index;
                 *tool_index += 1;
                 out.push(StreamItem::ToolCallDelta {
@@ -590,6 +639,8 @@ pub fn vertex_chunk_to_items(chunk: &Value, tool_index: &mut u32) -> Vec<StreamI
                     signature,
                     args_fragment: args.to_string(),
                 });
+            } else if signature_is_non_string || signature.is_some() {
+                warn_signature_not_consumed(part_index, "bare", signature_is_non_string);
             }
         }
     }
@@ -1269,6 +1320,87 @@ mod tests {
         };
         assert_eq!(signature, None);
         assert_ne!(signature, Some(String::new()));
+    }
+
+    #[test]
+    fn an_empty_vertex_signature_leaves_it_none() {
+        // CT-3: `with_part_thought_signature` (the write side) gates on
+        // `.trim()`; the read site must do the same, or an empty
+        // `thoughtSignature` from Vertex produces exactly the
+        // `Some(String::new())` the `ToolCallOut` doc comment says must
+        // never happen.
+        let mut idx = 0u32;
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"name": "get_weather", "args": {"c": "SF"}}, "thoughtSignature": ""}
+            ]}}]
+        });
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        let signature = match &items[0] {
+            StreamItem::ToolCallDelta { signature, .. } => signature.clone(),
+            other => panic!("expected ToolCallDelta, got {other:?}"),
+        };
+        assert_eq!(signature, None);
+        assert_ne!(signature, Some(String::new()));
+    }
+
+    #[test]
+    fn a_signed_part_with_empty_text_does_not_crash_or_leak_into_content() {
+        // CT-2: the repo's one fixture documented as mirroring a real
+        // gemini-3 response (`stream_generate_parses_crlf_terminated_events`)
+        // is exactly this shape: `{"text":"","thoughtSignature":"abc"}`. It
+        // carries no `functionCall`, so there is no tool call to attach the
+        // signature to; the part must still be handled without panicking,
+        // emit no `Delta`, and never let the signature reach `content`.
+        crate::guard::classifier::tests::capture_logs();
+        let mut idx = 0u32;
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": "", "thoughtSignature": "sig-orphan"}
+            ]}}]
+        });
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        assert!(
+            items.is_empty(),
+            "empty text with no functionCall emits no item: {items:?}"
+        );
+        let logs = crate::guard::classifier::tests::take_logs();
+        assert!(
+            logs.contains("part.shape=\"text\"") && logs.contains("signature.kind=\"string\""),
+            "expected a dropped-signature warning, got:\n{logs}"
+        );
+    }
+
+    #[test]
+    fn a_signed_thought_part_does_not_leak_into_content() {
+        // CT-1: `genai`'s Gemini adapter takes `thoughtSignature` in
+        // preference to `thought`, so a `thought: true` part carrying a
+        // signature is a shape it expects. Synapse has no tool call to
+        // attach the signature to here, but reasoning extraction must stay
+        // exactly as it was, and the signature must never land in `content`
+        // (and is now at least logged rather than silently dropped).
+        crate::guard::classifier::tests::capture_logs();
+        let mut idx = 0u32;
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"thought": true, "text": "pondering", "thoughtSignature": "sig-thought"}
+            ]}}]
+        });
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        assert_eq!(items, vec![StreamItem::Reasoning("pondering".into())]);
+        for item in &items {
+            match item {
+                StreamItem::Delta(t) | StreamItem::Reasoning(t) => {
+                    assert!(!t.contains("sig-thought"));
+                }
+                _ => {}
+            }
+        }
+        let logs = crate::guard::classifier::tests::take_logs();
+        assert!(
+            logs.contains("part.shape=\"thought\"") && logs.contains("signature.kind=\"string\""),
+            "expected a dropped-signature warning, got:\n{logs}"
+        );
     }
 
     #[test]
