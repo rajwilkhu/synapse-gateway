@@ -340,6 +340,14 @@ where
                         index,
                         id: if first { Some(call.call_id) } else { None },
                         name: if first { Some(call.fn_name) } else { None },
+                        // The standard genai lane is out of scope for thought
+                        // signatures (route `planning` is native Vertex; see
+                        // the design doc's non-goals) — `None` here matches
+                        // today's behavior. `call.thought_signatures` exists
+                        // on the genai type but is plural and always `None`
+                        // in practice today (hardcoded at `openai_tool_call_to_genai`
+                        // above); threading it is future work, not this task.
+                        signature: None,
                         args_fragment: args,
                     }));
                 }

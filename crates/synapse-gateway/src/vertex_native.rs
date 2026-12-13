@@ -554,6 +554,11 @@ pub fn vertex_chunk_to_items(chunk: &Value, tool_index: &mut u32) -> Vec<StreamI
                     index: i,
                     id: Some(format!("call_{i}")),
                     name: Some(name),
+                    // Vertex carries `thoughtSignature` as a part-level
+                    // sibling of `functionCall`, not read here — that is a
+                    // separate change to this exact site. This task only
+                    // threads the field through the lane-agnostic shapes.
+                    signature: None,
                     args_fragment: args.to_string(),
                 });
             }
@@ -874,6 +879,7 @@ mod tests {
                 index: 0,
                 id: Some("call_0".into()),
                 name: Some("get_weather".into()),
+                signature: None,
                 args_fragment: "{\"c\":\"SF\"}".into(),
             }]
         );

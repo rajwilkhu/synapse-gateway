@@ -31,6 +31,14 @@ pub struct ToolCallOut {
     pub name: String,
     /// JSON arguments as a STRING (OpenAI wire shape), reassembled from fragments.
     pub arguments: String,
+    /// Gemini 3+'s per-call "thought signature", carried opaquely end to
+    /// end — Synapse never validates, interprets or synthesises it. `None`
+    /// means absent; it must never become `Some(String::new())` (see
+    /// `with_thought_signature`, which gates on `.trim()`). Shaped on the
+    /// wire as `thought_signature`: Synapse's own addition to the wire
+    /// contract, not an OpenAI field — the same posture `reasoning_content`
+    /// already takes.
+    pub signature: Option<String>,
 }
 
 /// One lane-agnostic streaming item. Both lanes normalize their upstream
@@ -41,11 +49,15 @@ pub enum StreamItem {
     Delta(String),
     /// A tool-call delta. `index` is the stable position within the (possibly
     /// parallel) tool-call set. `id`/`name` appear on the first delta for an
-    /// index; later deltas carry only `args_fragment`.
+    /// index; later deltas carry only `args_fragment`. `signature` is
+    /// Gemini 3+'s thought signature for this call — which delta carries it
+    /// is provider-defined, so any delta may carry `Some` and the
+    /// accumulator folds it in whenever it appears (see `Accumulator::push`).
     ToolCallDelta {
         index: u32,
         id: Option<String>,
         name: Option<String>,
+        signature: Option<String>,
         args_fragment: String,
     },
     /// Terminal item: usage + finish reason. Exactly one per successful stream.
@@ -100,6 +112,7 @@ impl Accumulator {
                 index,
                 id,
                 name,
+                signature,
                 args_fragment,
             } => {
                 let i = index as usize;
@@ -110,6 +123,10 @@ impl Accumulator {
                             id: String::new(),
                             name: String::new(),
                             arguments: String::new(),
+                            // Absent by default, same as `id`/`name` default
+                            // to empty — a slot created to hold a *later*
+                            // index's fragments has seen no signature yet.
+                            signature: None,
                         },
                     );
                 }
@@ -119,6 +136,15 @@ impl Accumulator {
                 }
                 if let Some(name) = name {
                     slot.name = name;
+                }
+                // Unlike `id`/`name`, which the first fragment for an index
+                // always carries, which fragment carries the signature is
+                // provider-defined. Fold it in like `id`/`name`: a later
+                // `Some` overwrites, a later `None` leaves whatever is
+                // already there untouched — so one fragment carrying it and
+                // a sibling not carrying it never regresses to absent.
+                if let Some(signature) = signature {
+                    slot.signature = Some(signature);
                 }
                 slot.arguments.push_str(&args_fragment);
             }
@@ -147,11 +173,11 @@ impl Accumulator {
                 json!({
                     "role": "assistant",
                     "content": Value::Null,
-                    "tool_calls": self.tool_calls.iter().map(|c| json!({
+                    "tool_calls": self.tool_calls.iter().map(|c| with_thought_signature(json!({
                         "id": c.id,
                         "type": "function",
                         "function": { "name": c.name, "arguments": c.arguments },
-                    })).collect::<Vec<_>>(),
+                    }), &c.signature)).collect::<Vec<_>>(),
                 })
             } else {
                 json!({ "role": "assistant", "content": self.content })
@@ -188,6 +214,26 @@ fn with_reasoning_content(mut message: Value, reasoning: &str) -> Value {
     message
 }
 
+/// Attach `thought_signature` to an OpenAI `tool_call` object (sibling of
+/// `id`/`type`/`function`, not nested inside `function`), but only when
+/// `signature` is `Some` and non-empty after `.trim()`. `thought_signature`
+/// is Synapse's own addition to the wire contract — not an OpenAI field, the
+/// same posture `reasoning_content` takes above — so do not "correct" the
+/// name to a spec field; there isn't one. Absent-vs-empty matters the same
+/// way it does for `reasoning_content`: a tool call with no signature must
+/// emit byte-identical JSON to today, so a missing or whitespace-only
+/// signature emits no key at all.
+fn with_thought_signature(mut call: Value, signature: &Option<String>) -> Value {
+    if let Some(sig) = signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        call["thought_signature"] = json!(sig);
+    }
+    call
+}
+
 /// Render one `StreamItem` as an OpenAI `chat.completion.chunk` object.
 /// Tool-call deltas omit `id`/`function.name` when absent (continuation fragments).
 pub fn stream_item_to_sse_json(item: &StreamItem, id: &str, model: &str) -> Value {
@@ -217,6 +263,7 @@ pub fn stream_item_to_sse_json(item: &StreamItem, id: &str, model: &str) -> Valu
             index,
             id: cid,
             name,
+            signature,
             args_fragment,
         } => {
             let mut func = json!({ "arguments": args_fragment });
@@ -227,6 +274,7 @@ pub fn stream_item_to_sse_json(item: &StreamItem, id: &str, model: &str) -> Valu
             if let Some(cid) = cid {
                 call["id"] = json!(cid);
             }
+            let call = with_thought_signature(call, signature);
             base(json!({ "tool_calls": [call] }), Value::Null)
         }
         StreamItem::Done { finish_reason, .. } => base(json!({}), json!(finish_reason.as_str())),
@@ -279,18 +327,21 @@ mod tests {
             index: 0,
             id: Some("call_a".into()),
             name: Some("f".into()),
+            signature: None,
             args_fragment: "{\"x\":".into(),
         });
         acc.push(StreamItem::ToolCallDelta {
             index: 1,
             id: Some("call_b".into()),
             name: Some("g".into()),
+            signature: None,
             args_fragment: "{\"y\":2}".into(),
         });
         acc.push(StreamItem::ToolCallDelta {
             index: 0,
             id: None,
             name: None,
+            signature: None,
             args_fragment: "1}".into(),
         });
         acc.push(StreamItem::Done {
@@ -304,7 +355,8 @@ mod tests {
             ToolCallOut {
                 id: "call_a".into(),
                 name: "f".into(),
-                arguments: "{\"x\":1}".into()
+                arguments: "{\"x\":1}".into(),
+                signature: None,
             }
         );
         assert_eq!(
@@ -312,7 +364,8 @@ mod tests {
             ToolCallOut {
                 id: "call_b".into(),
                 name: "g".into(),
-                arguments: "{\"y\":2}".into()
+                arguments: "{\"y\":2}".into(),
+                signature: None,
             }
         );
         assert_eq!(acc.finish_reason, FinishReason::ToolCalls);
@@ -342,6 +395,7 @@ mod tests {
             index: 0,
             id: Some("call_0".into()),
             name: Some("f".into()),
+            signature: None,
             args_fragment: "{}".into(),
         });
         acc.push(StreamItem::Done {
@@ -373,6 +427,7 @@ mod tests {
             index: 2,
             id: Some("call_2".into()),
             name: Some("f".into()),
+            signature: None,
             args_fragment: "{\"a\":1}".into(),
         };
         let v = stream_item_to_sse_json(&item, "abc", "m");
@@ -382,6 +437,7 @@ mod tests {
         assert_eq!(tc["type"], "function");
         assert_eq!(tc["function"]["name"], "f");
         assert_eq!(tc["function"]["arguments"], "{\"a\":1}");
+        assert!(tc.get("thought_signature").is_none());
     }
 
     #[test]
@@ -508,5 +564,179 @@ mod tests {
         assert_eq!(message["reasoning_content"], "let me think");
         assert_eq!(message["content"], "");
         assert!(!message["content"].is_null());
+    }
+
+    #[test]
+    fn accumulator_keeps_a_tool_call_signature() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::ToolCallDelta {
+            index: 0,
+            id: Some("call_0".into()),
+            name: Some("f".into()),
+            signature: Some("sig-abc".into()),
+            args_fragment: "{}".into(),
+        });
+        assert_eq!(acc.tool_calls[0].signature, Some("sig-abc".to_string()));
+    }
+
+    #[test]
+    fn accumulator_leaves_signature_none_when_absent() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::ToolCallDelta {
+            index: 0,
+            id: Some("call_0".into()),
+            name: Some("f".into()),
+            signature: None,
+            args_fragment: "{}".into(),
+        });
+        assert_eq!(acc.tool_calls[0].signature, None);
+        // The default must be absent, not an empty-string sentinel.
+        assert_ne!(acc.tool_calls[0].signature, Some(String::new()));
+    }
+
+    #[test]
+    fn a_later_fragment_without_a_signature_does_not_erase_an_earlier_one() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::ToolCallDelta {
+            index: 0,
+            id: Some("call_0".into()),
+            name: Some("f".into()),
+            signature: Some("sig-first".into()),
+            args_fragment: "{\"x\":".into(),
+        });
+        acc.push(StreamItem::ToolCallDelta {
+            index: 0,
+            id: None,
+            name: None,
+            signature: None,
+            args_fragment: "1}".into(),
+        });
+        assert_eq!(acc.tool_calls[0].signature, Some("sig-first".to_string()));
+        assert_eq!(acc.tool_calls[0].arguments, "{\"x\":1}");
+    }
+
+    #[test]
+    fn response_carries_thought_signature_on_the_tool_call() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::ToolCallDelta {
+            index: 0,
+            id: Some("call_0".into()),
+            name: Some("f".into()),
+            signature: Some("sig-xyz".into()),
+            args_fragment: "{}".into(),
+        });
+        acc.push(StreamItem::Done {
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: FinishReason::ToolCalls,
+        });
+        let v = acc.to_openai_response("abc", "m");
+        assert_eq!(
+            v["choices"][0]["message"]["tool_calls"][0]["thought_signature"],
+            "sig-xyz"
+        );
+    }
+
+    #[test]
+    fn response_without_signature_has_no_thought_signature_key() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::ToolCallDelta {
+            index: 0,
+            id: Some("call_0".into()),
+            name: Some("f".into()),
+            signature: None,
+            args_fragment: "{}".into(),
+        });
+        acc.push(StreamItem::Done {
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: FinishReason::ToolCalls,
+        });
+        let v = acc.to_openai_response("abc", "m");
+        assert!(v["choices"][0]["message"]["tool_calls"][0]
+            .get("thought_signature")
+            .is_none());
+    }
+
+    #[test]
+    fn empty_signature_is_not_emitted() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::ToolCallDelta {
+            index: 0,
+            id: Some("call_0".into()),
+            name: Some("f".into()),
+            signature: Some("".into()),
+            args_fragment: "{}".into(),
+        });
+        acc.push(StreamItem::Done {
+            input_tokens: 1,
+            output_tokens: 1,
+            finish_reason: FinishReason::ToolCalls,
+        });
+        let v = acc.to_openai_response("abc", "m");
+        assert!(v["choices"][0]["message"]["tool_calls"][0]
+            .get("thought_signature")
+            .is_none());
+    }
+
+    #[test]
+    fn sse_tool_call_delta_carries_the_signature() {
+        let with_sig = StreamItem::ToolCallDelta {
+            index: 0,
+            id: Some("call_0".into()),
+            name: Some("f".into()),
+            signature: Some("sig-123".into()),
+            args_fragment: "{}".into(),
+        };
+        let v = stream_item_to_sse_json(&with_sig, "abc", "m");
+        assert_eq!(
+            v["choices"][0]["delta"]["tool_calls"][0]["thought_signature"],
+            "sig-123"
+        );
+
+        let without_sig = StreamItem::ToolCallDelta {
+            index: 0,
+            id: Some("call_0".into()),
+            name: Some("f".into()),
+            signature: None,
+            args_fragment: "{}".into(),
+        };
+        let v = stream_item_to_sse_json(&without_sig, "abc", "m");
+        assert!(v["choices"][0]["delta"]["tool_calls"][0]
+            .get("thought_signature")
+            .is_none());
+    }
+
+    /// The installed base's only proof: a tool call with no signature must
+    /// emit byte-identical JSON to today's code, literally spelled out.
+    #[test]
+    fn a_tool_call_without_a_signature_is_byte_identical_to_today() {
+        let mut acc = Accumulator::default();
+        acc.push(StreamItem::ToolCallDelta {
+            index: 0,
+            id: Some("call_0".into()),
+            name: Some("f".into()),
+            signature: None,
+            args_fragment: "{}".into(),
+        });
+        acc.push(StreamItem::Done {
+            input_tokens: 4,
+            output_tokens: 2,
+            finish_reason: FinishReason::ToolCalls,
+        });
+        let v = acc.to_openai_response("abc", "m");
+        let message = &v["choices"][0]["message"];
+        assert_eq!(
+            message,
+            &json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{
+                    "id": "call_0",
+                    "type": "function",
+                    "function": { "name": "f", "arguments": "{}" },
+                }],
+            })
+        );
     }
 }

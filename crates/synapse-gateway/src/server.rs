@@ -909,6 +909,7 @@ fn openai_json(c: &crate::routing::executor::Completion, request_id: &str) -> se
                 index: i as u32,
                 id: Some(tc.id.clone()),
                 name: Some(tc.name.clone()),
+                signature: tc.signature.clone(),
                 args_fragment: tc.arguments.clone(),
             });
         }
