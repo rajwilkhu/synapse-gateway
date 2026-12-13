@@ -1176,7 +1176,7 @@ async fn jsonrpc_envelope_validation_unknown_agent_rpc_error_and_upstream_failur
         &format!("{}/http-500", upstream.uri()),
         None,
     );
-    // Reserve anclosed ephemeral port so connecting is guaranteed ECONNREFUSED.
+    // Reserve a closed ephemeral port so connecting is guaranteed ECONNREFUSED.
     let dead_port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()

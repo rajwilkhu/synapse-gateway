@@ -26,6 +26,7 @@ use crate::auth::AuthenticatedCtx;
 use crate::error::GatewayError;
 use crate::gateway::{Gateway, RequestCtx};
 use crate::guard::leaves::{a2a_request_leaves, a2a_result_leaves};
+use crate::guard::output::worse_outcome;
 use crate::guard::{GuardDecision, GuardLane};
 use crate::ledger::UsageEntry;
 use crate::server::stamped_ctx;
@@ -196,6 +197,16 @@ async fn proxy_a2a_agent(
 
     let policy = agent.policy.as_deref().unwrap_or("default");
     let route = format!("a2a:{id}");
+    let telemetry = A2aTelemetryCtx {
+        gateway: &state.gateway,
+        ctx: &ctx,
+        tenant: &tenant,
+        agent_id: &id,
+        route: &route,
+        method: &method,
+        request_id: &request_id,
+        started,
+    };
 
     let guard_decision = {
         let mut null_params = Value::Null;
@@ -225,22 +236,7 @@ async fn proxy_a2a_agent(
             scanners,
             patterns,
         }) => {
-            state.gateway.metrics.a2a_request(
-                &id,
-                &method,
-                initial_mode,
-                "blocked",
-                started.elapsed().as_secs_f64(),
-            );
-            enqueue_a2a_usage(
-                &state.gateway,
-                &ctx,
-                &tenant,
-                &id,
-                &route,
-                &request_id,
-                "blocked",
-            );
+            telemetry.record(initial_mode, "blocked", "blocked");
             return jsonrpc_error_response(
                 StatusCode::BAD_REQUEST,
                 &request_id,
@@ -257,22 +253,7 @@ async fn proxy_a2a_agent(
             );
         }
         Err(GatewayError::GuardUnavailable { policy }) => {
-            state.gateway.metrics.a2a_request(
-                &id,
-                &method,
-                initial_mode,
-                "blocked",
-                started.elapsed().as_secs_f64(),
-            );
-            enqueue_a2a_usage(
-                &state.gateway,
-                &ctx,
-                &tenant,
-                &id,
-                &route,
-                &request_id,
-                "error",
-            );
+            telemetry.record(initial_mode, "blocked", "error");
             return jsonrpc_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &request_id,
@@ -284,22 +265,7 @@ async fn proxy_a2a_agent(
             );
         }
         Err(_) => {
-            state.gateway.metrics.a2a_request(
-                &id,
-                &method,
-                initial_mode,
-                "blocked",
-                started.elapsed().as_secs_f64(),
-            );
-            enqueue_a2a_usage(
-                &state.gateway,
-                &ctx,
-                &tenant,
-                &id,
-                &route,
-                &request_id,
-                "error",
-            );
+            telemetry.record(initial_mode, "blocked", "error");
             return jsonrpc_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &request_id,
@@ -335,22 +301,7 @@ async fn proxy_a2a_agent(
             u
         }
         _ => {
-            state.gateway.metrics.a2a_request(
-                &id,
-                &method,
-                initial_mode,
-                "upstream_error",
-                started.elapsed().as_secs_f64(),
-            );
-            enqueue_a2a_usage(
-                &state.gateway,
-                &ctx,
-                &tenant,
-                &id,
-                &route,
-                &request_id,
-                "error",
-            );
+            telemetry.record(initial_mode, "upstream_error", "error");
             return jsonrpc_error_response(
                 StatusCode::BAD_GATEWAY,
                 &request_id,
@@ -375,22 +326,7 @@ async fn proxy_a2a_agent(
                 error = %err,
                 "HTTP client initialization failed"
             );
-            state.gateway.metrics.a2a_request(
-                &id,
-                &method,
-                initial_mode,
-                "upstream_error",
-                started.elapsed().as_secs_f64(),
-            );
-            enqueue_a2a_usage(
-                &state.gateway,
-                &ctx,
-                &tenant,
-                &id,
-                &route,
-                &request_id,
-                "error",
-            );
+            telemetry.record(initial_mode, "upstream_error", "error");
             return jsonrpc_error_response(
                 StatusCode::BAD_GATEWAY,
                 &request_id,
@@ -434,22 +370,7 @@ async fn proxy_a2a_agent(
                 error = %err,
                 "upstream A2A request failed"
             );
-            state.gateway.metrics.a2a_request(
-                &id,
-                &method,
-                initial_mode,
-                "upstream_error",
-                started.elapsed().as_secs_f64(),
-            );
-            enqueue_a2a_usage(
-                &state.gateway,
-                &ctx,
-                &tenant,
-                &id,
-                &route,
-                &request_id,
-                "error",
-            );
+            telemetry.record(initial_mode, "upstream_error", "error");
             return jsonrpc_error_response(
                 StatusCode::BAD_GATEWAY,
                 &request_id,
@@ -515,57 +436,35 @@ async fn proxy_a2a_agent(
     }
 
     handle_unary_response(
-        &state.gateway,
+        &telemetry,
         resp,
         status,
         &content_type_raw,
-        &ctx,
-        &tenant,
-        &id,
-        &route,
-        &method,
         policy,
-        &request_id,
         rpc_id,
         input_masked,
-        started,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_unary_response(
-    gateway: &Arc<Gateway>,
+    telemetry: &A2aTelemetryCtx<'_>,
     mut resp: reqwest::Response,
     status: reqwest::StatusCode,
     content_type_raw: &str,
-    ctx: &RequestCtx,
-    tenant: &str,
-    agent_id: &str,
-    route: &str,
-    method: &str,
     policy: &str,
-    request_id: &str,
     rpc_id: Value,
     input_masked: bool,
-    started: Instant,
 ) -> Response {
     let mut buf = Vec::new();
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
                 if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
-                    gateway.metrics.a2a_request(
-                        agent_id,
-                        method,
-                        "unary",
-                        "upstream_error",
-                        started.elapsed().as_secs_f64(),
-                    );
-                    enqueue_a2a_usage(gateway, ctx, tenant, agent_id, route, request_id, "error");
+                    telemetry.record("unary", "upstream_error", "error");
                     return jsonrpc_error_response(
                         StatusCode::BAD_GATEWAY,
-                        request_id,
+                        telemetry.request_id,
                         rpc_id,
                         -32003,
                         "Upstream response exceeds 16 MiB limit",
@@ -579,22 +478,15 @@ async fn handle_unary_response(
             Err(err) => {
                 tracing::warn!(
                     target: "synapse::a2a",
-                    agent = %agent_id,
-                    method = %method,
+                    agent = %telemetry.agent_id,
+                    method = %telemetry.method,
                     error = %err,
                     "reading upstream A2A unary response failed"
                 );
-                gateway.metrics.a2a_request(
-                    agent_id,
-                    method,
-                    "unary",
-                    "upstream_error",
-                    started.elapsed().as_secs_f64(),
-                );
-                enqueue_a2a_usage(gateway, ctx, tenant, agent_id, route, request_id, "error");
+                telemetry.record("unary", "upstream_error", "error");
                 return jsonrpc_error_response(
                     StatusCode::BAD_GATEWAY,
-                    request_id,
+                    telemetry.request_id,
                     rpc_id,
                     -32003,
                     "Upstream agent unreachable",
@@ -611,15 +503,15 @@ async fn handle_unary_response(
         match serde_json::from_slice::<Value>(&final_bytes) {
             Ok(Value::Object(mut resp_obj)) => {
                 let has_rpc_error = resp_obj.get("error").is_some_and(|e| !e.is_null());
-                if gateway.guard.has_output(policy) {
+                if telemetry.gateway.guard.has_output(policy) {
                     if let Some(result_mut) = resp_obj.get_mut("result") {
                         let scan_started = Instant::now();
-                        let scan = gateway.guard.screen_output_segments(
+                        let scan = telemetry.gateway.guard.screen_output_segments(
                             policy,
                             GuardLane::A2a,
                             a2a_result_leaves(result_mut),
                         );
-                        gateway.guard.record_lane_output_scan(
+                        telemetry.gateway.guard.record_lane_output_scan(
                             policy,
                             GuardLane::A2a,
                             scan.outcome,
@@ -627,19 +519,10 @@ async fn handle_unary_response(
                             &scan.matched,
                         );
                         if !scan.blockers.is_empty() {
-                            gateway.metrics.a2a_request(
-                                agent_id,
-                                method,
-                                "unary",
-                                "blocked",
-                                started.elapsed().as_secs_f64(),
-                            );
-                            enqueue_a2a_usage(
-                                gateway, ctx, tenant, agent_id, route, request_id, "blocked",
-                            );
+                            telemetry.record("unary", "blocked", "blocked");
                             return jsonrpc_error_response(
                                 StatusCode::OK,
-                                request_id,
+                                telemetry.request_id,
                                 rpc_id,
                                 -32001,
                                 &format!("Response blocked by content policy '{policy}'"),
@@ -671,29 +554,14 @@ async fn handle_unary_response(
         ("upstream_error", "error")
     };
 
-    gateway.metrics.a2a_request(
-        agent_id,
-        method,
-        "unary",
-        outcome,
-        started.elapsed().as_secs_f64(),
-    );
-    enqueue_a2a_usage(
-        gateway,
-        ctx,
-        tenant,
-        agent_id,
-        route,
-        request_id,
-        ledger_status,
-    );
+    telemetry.record("unary", outcome, ledger_status);
 
     let axum_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut http_resp = (axum_status, Bytes::from(final_bytes)).into_response();
     let ct_hv = HeaderValue::from_str(content_type_raw)
         .unwrap_or_else(|_| HeaderValue::from_static("application/json"));
     http_resp.headers_mut().insert(header::CONTENT_TYPE, ct_hv);
-    if let Ok(hv) = HeaderValue::from_str(request_id) {
+    if let Ok(hv) = HeaderValue::from_str(telemetry.request_id) {
         http_resp.headers_mut().insert("x-request-id", hv);
     }
     if input_masked || output_masked {
@@ -833,6 +701,38 @@ fn insert_verified_header(
     }
 }
 
+struct A2aTelemetryCtx<'a> {
+    gateway: &'a Gateway,
+    ctx: &'a RequestCtx,
+    tenant: &'a str,
+    agent_id: &'a str,
+    route: &'a str,
+    method: &'a str,
+    request_id: &'a str,
+    started: Instant,
+}
+
+impl A2aTelemetryCtx<'_> {
+    fn record(&self, mode: &'static str, outcome: &'static str, ledger_status: &'static str) {
+        self.gateway.metrics.a2a_request(
+            self.agent_id,
+            self.method,
+            mode,
+            outcome,
+            self.started.elapsed().as_secs_f64(),
+        );
+        enqueue_a2a_usage(
+            self.gateway,
+            self.ctx,
+            self.tenant,
+            self.agent_id,
+            self.route,
+            self.request_id,
+            ledger_status,
+        );
+    }
+}
+
 fn enqueue_a2a_usage(
     gateway: &Gateway,
     ctx: &RequestCtx,
@@ -869,37 +769,22 @@ fn enqueue_a2a_usage(
     });
 }
 
-fn outcome_rank(outcome: &str) -> u8 {
-    match outcome {
-        "block" => 4,
-        "masked" => 3,
-        "observe" => 2,
-        "flag" => 1,
-        _ => 0,
-    }
-}
-
-fn worse_outcome(a: &'static str, b: &'static str) -> &'static str {
-    if outcome_rank(b) > outcome_rank(a) {
-        b
-    } else {
-        a
-    }
-}
-
-/// Find the earliest SSE blank-line boundary (`\r\n\r\n` or `\n\n`), returning
-/// `(frame_end_index, delimiter_len)`.
-fn find_sse_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
-    let len = buf.len();
-    let mut i = 0;
-    while i < len {
-        if buf[i] == b'\r' && buf.get(i + 1..i + 4) == Some(b"\n\r\n") {
-            return Some((i, 4));
+/// Find the earliest SSE blank-line boundary (`\r\n\r\n` or `\n\n`) in `window`
+/// starting at `search_from`, returning `(frame_end_index, delimiter_len)`.
+///
+/// Callers pass `search_from = prev_unconsumed_len.saturating_sub(3)` so
+/// multi-chunk partial frames are scanned incrementally in `O(N)` total time.
+fn find_sse_frame_boundary(window: &[u8], search_from: usize) -> Option<(usize, usize)> {
+    let mut pos = search_from.min(window.len());
+    while let Some(rel) = window[pos..].iter().position(|&b| b == b'\n') {
+        let nl = pos + rel;
+        if nl >= 1 && window[nl - 1] == b'\r' && window.get(nl + 1..nl + 3) == Some(b"\r\n") {
+            return Some((nl - 1, 4));
         }
-        if buf[i] == b'\n' && buf.get(i + 1) == Some(&b'\n') {
-            return Some((i, 2));
+        if window.get(nl + 1) == Some(&b'\n') {
+            return Some((nl, 2));
         }
-        i += 1;
+        pos = nl + 1;
     }
     None
 }
@@ -956,73 +841,19 @@ impl A2aStreamFinalizer {
             ledger_status,
         );
     }
-}
 
-impl Drop for A2aStreamFinalizer {
-    fn drop(&mut self) {
-        if !self.finalized {
-            let (outcome, status) = if self.saw_rpc_error {
-                ("rpc_error", "error")
-            } else {
-                ("ok", "ok")
-            };
-            self.finalize(outcome, status);
-        }
-    }
-}
+    fn inspect_frame(
+        &mut self,
+        rpc_id: &Value,
+        raw_frame_with_delim: Option<&[u8]>,
+        frame_bytes: &[u8],
+        delimiter: &[u8],
+    ) -> FrameVerdict {
+        let forward_untouched = || match raw_frame_with_delim {
+            Some(slice) => FrameVerdict::Forward(Bytes::copy_from_slice(slice)),
+            None => FrameVerdict::Forward(concat_frame(frame_bytes, delimiter)),
+        };
 
-enum FrameVerdict {
-    Forward(Bytes),
-    Block(Bytes),
-}
-
-struct A2aSseStream<S> {
-    upstream: Option<S>,
-    raw_buf: Vec<u8>,
-    pending_out: VecDeque<Bytes>,
-    rpc_id: Value,
-    done: bool,
-    finalizer: A2aStreamFinalizer,
-}
-
-impl<S> A2aSseStream<S> {
-    fn new(upstream: S, rpc_id: Value, finalizer: A2aStreamFinalizer) -> Self {
-        Self {
-            upstream: Some(upstream),
-            raw_buf: Vec::new(),
-            pending_out: VecDeque::new(),
-            rpc_id,
-            done: false,
-            finalizer,
-        }
-    }
-
-    fn terminal_error_event(&self, code: i64, message: &str, data: Option<Value>) -> Bytes {
-        let mut err_obj = json!({
-            "code": code,
-            "message": message,
-        });
-        if let Some(d) = data {
-            err_obj["data"] = d;
-        }
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": self.rpc_id,
-            "error": err_obj,
-        });
-        Bytes::from(format!("data: {payload}\n\n"))
-    }
-
-    fn abort_with_upstream_error(&mut self, message: &str) {
-        self.raw_buf.clear();
-        self.upstream = None;
-        self.done = true;
-        self.finalizer.finalize("upstream_error", "error");
-        let ev = self.terminal_error_event(-32003, message, None);
-        self.pending_out.push_back(ev);
-    }
-
-    fn inspect_frame(&mut self, frame_bytes: &[u8], delimiter: &[u8]) -> FrameVerdict {
         let frame_text = String::from_utf8_lossy(frame_bytes);
         let mut preserved_lines: Vec<&str> = Vec::new();
         let mut data_lines: Vec<&str> = Vec::new();
@@ -1040,42 +871,39 @@ impl<S> A2aSseStream<S> {
         }
 
         if data_lines.is_empty() {
-            return FrameVerdict::Forward(concat_frame(frame_bytes, delimiter));
+            return forward_untouched();
         }
 
         let joined_data = data_lines.join("\n");
         let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(joined_data.trim()) else {
-            return FrameVerdict::Forward(concat_frame(frame_bytes, delimiter));
+            return forward_untouched();
         };
 
         if obj.get("error").is_some_and(|e| !e.is_null()) {
-            self.finalizer.saw_rpc_error = true;
+            self.saw_rpc_error = true;
         }
 
-        if self.finalizer.has_output {
+        if self.has_output {
             if let Some(result_mut) = obj.get_mut("result") {
                 let scan_started = Instant::now();
-                let scan = self.finalizer.gateway.guard.screen_output_segments(
-                    &self.finalizer.policy,
+                let scan = self.gateway.guard.screen_output_segments(
+                    &self.policy,
                     GuardLane::A2a,
                     a2a_result_leaves(result_mut),
                 );
-                self.finalizer.total_scan_secs += scan_started.elapsed().as_secs_f64();
-                self.finalizer.matched_scanners.extend(scan.matched);
-                self.finalizer.agg_outcome =
-                    worse_outcome(self.finalizer.agg_outcome, scan.outcome);
+                self.total_scan_secs += scan_started.elapsed().as_secs_f64();
+                self.matched_scanners.extend(scan.matched);
+                self.agg_outcome = worse_outcome(self.agg_outcome, scan.outcome);
 
                 if !scan.blockers.is_empty() {
-                    let msg = format!(
-                        "Response blocked by content policy '{}'",
-                        self.finalizer.policy
-                    );
+                    let msg = format!("Response blocked by content policy '{}'", self.policy);
                     let data = json!({
                         "type": "content_policy_violation",
-                        "policy": self.finalizer.policy,
+                        "policy": self.policy,
                         "scanners": scan.blockers,
                     });
-                    return FrameVerdict::Block(self.terminal_error_event(
+                    return FrameVerdict::Block(format_terminal_error_event(
+                        rpc_id,
                         -32001,
                         &msg,
                         Some(data),
@@ -1104,7 +932,77 @@ impl<S> A2aSseStream<S> {
             }
         }
 
-        FrameVerdict::Forward(concat_frame(frame_bytes, delimiter))
+        forward_untouched()
+    }
+}
+
+impl Drop for A2aStreamFinalizer {
+    fn drop(&mut self) {
+        if !self.finalized {
+            let (outcome, status) = if self.saw_rpc_error {
+                ("rpc_error", "error")
+            } else {
+                ("ok", "ok")
+            };
+            self.finalize(outcome, status);
+        }
+    }
+}
+
+enum FrameVerdict {
+    Forward(Bytes),
+    Block(Bytes),
+}
+
+fn format_terminal_error_event(
+    rpc_id: &Value,
+    code: i64,
+    message: &str,
+    data: Option<Value>,
+) -> Bytes {
+    let mut err_obj = json!({
+        "code": code,
+        "message": message,
+    });
+    if let Some(d) = data {
+        err_obj["data"] = d;
+    }
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "error": err_obj,
+    });
+    Bytes::from(format!("data: {payload}\n\n"))
+}
+
+struct A2aSseStream<S> {
+    upstream: Option<S>,
+    raw_buf: Vec<u8>,
+    pending_out: VecDeque<Bytes>,
+    rpc_id: Value,
+    done: bool,
+    finalizer: A2aStreamFinalizer,
+}
+
+impl<S> A2aSseStream<S> {
+    fn new(upstream: S, rpc_id: Value, finalizer: A2aStreamFinalizer) -> Self {
+        Self {
+            upstream: Some(upstream),
+            raw_buf: Vec::new(),
+            pending_out: VecDeque::new(),
+            rpc_id,
+            done: false,
+            finalizer,
+        }
+    }
+
+    fn abort_with_upstream_error(&mut self, message: &str) {
+        self.raw_buf.clear();
+        self.upstream = None;
+        self.done = true;
+        self.finalizer.finalize("upstream_error", "error");
+        let ev = format_terminal_error_event(&self.rpc_id, -32003, message, None);
+        self.pending_out.push_back(ev);
     }
 
     fn feed_chunk(&mut self, chunk: &[u8]) {
@@ -1112,20 +1010,36 @@ impl<S> A2aSseStream<S> {
             if self.done {
                 return;
             }
+            let prev_len = self.raw_buf.len();
             self.raw_buf.extend_from_slice(slice);
 
-            while let Some((frame_end, delim_len)) = find_sse_frame_boundary(&self.raw_buf) {
-                let drained: Vec<u8> = self.raw_buf.drain(..frame_end + delim_len).collect();
-                let frame_bytes = &drained[..frame_end];
-                let delimiter = &drained[frame_end..];
+            let mut consumed = 0usize;
+            let mut search_from = prev_len.saturating_sub(3);
 
-                if frame_bytes.len() > MAX_SSE_FRAME_BYTES {
+            while let Some((frame_end, delim_len)) =
+                find_sse_frame_boundary(&self.raw_buf[consumed..], search_from)
+            {
+                if frame_end > MAX_SSE_FRAME_BYTES {
                     self.abort_with_upstream_error("Upstream SSE frame exceeds 4 MiB limit");
                     return;
                 }
 
-                match self.inspect_frame(frame_bytes, delimiter) {
-                    FrameVerdict::Forward(bytes) => self.pending_out.push_back(bytes),
+                let raw_total = frame_end + delim_len;
+                let raw_slice = &self.raw_buf[consumed..consumed + raw_total];
+                let frame_bytes = &raw_slice[..frame_end];
+                let delimiter = &raw_slice[frame_end..];
+
+                match self.finalizer.inspect_frame(
+                    &self.rpc_id,
+                    Some(raw_slice),
+                    frame_bytes,
+                    delimiter,
+                ) {
+                    FrameVerdict::Forward(bytes) => {
+                        self.pending_out.push_back(bytes);
+                        consumed += raw_total;
+                        search_from = 0;
+                    }
                     FrameVerdict::Block(err_frame) => {
                         self.raw_buf.clear();
                         self.upstream = None;
@@ -1135,6 +1049,10 @@ impl<S> A2aSseStream<S> {
                         return;
                     }
                 }
+            }
+
+            if consumed > 0 {
+                self.raw_buf.drain(..consumed);
             }
 
             if self.raw_buf.len() > MAX_SSE_FRAME_BYTES {
@@ -1155,7 +1073,10 @@ impl<S> A2aSseStream<S> {
                 self.abort_with_upstream_error("Upstream SSE frame exceeds 4 MiB limit");
                 return;
             }
-            match self.inspect_frame(trimmed, b"\n\n") {
+            match self
+                .finalizer
+                .inspect_frame(&self.rpc_id, None, trimmed, b"\n\n")
+            {
                 FrameVerdict::Forward(bytes) => self.pending_out.push_back(bytes),
                 FrameVerdict::Block(err_frame) => {
                     self.finalizer.finalize("blocked", "blocked");
@@ -1286,14 +1207,97 @@ mod tests {
     #[test]
     fn find_sse_frame_boundary_picks_earliest_mixed_crlf_or_lf_boundary() {
         assert_eq!(
-            find_sse_frame_boundary(b"data: 1\n\ndata: 2\r\n\r\n"),
+            find_sse_frame_boundary(b"data: 1\n\ndata: 2\r\n\r\n", 0),
             Some((7, 2))
         );
         assert_eq!(
-            find_sse_frame_boundary(b"data: 1\r\n\r\ndata: 2\n\n"),
+            find_sse_frame_boundary(b"data: 1\r\n\r\ndata: 2\n\n", 0),
             Some((7, 4))
         );
-        assert_eq!(find_sse_frame_boundary(b"data: partial\r\n\r"), None);
+        assert_eq!(find_sse_frame_boundary(b"data: partial\r\n\r", 0), None);
+        // Incremental boundary detection across split \r\n\r\n
+        let buf = b"data: hello\r\n\r\n";
+        let prev_len = buf.len() - 1;
+        assert_eq!(
+            find_sse_frame_boundary(buf, prev_len.saturating_sub(3)),
+            Some((11, 4))
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_trickled_64b_slices_scan_in_linear_time_and_parse_multi_frame_chunks() {
+        let (gw, _store, _exporter) = build_test_gateway(None);
+
+        // 1. Multi-frame single chunk with trailing partial frame:
+        let multi_finalizer = A2aStreamFinalizer {
+            gateway: gw.clone(),
+            ctx: RequestCtx::default(),
+            tenant: "acme".into(),
+            agent_id: "multi-agent".into(),
+            route: "a2a:multi-agent".into(),
+            method: "message/stream".into(),
+            request_id: "req-multi".into(),
+            policy: "default".into(),
+            has_output: false,
+            started: Instant::now(),
+            agg_outcome: "pass",
+            total_scan_secs: 0.0,
+            matched_scanners: Vec::new(),
+            saw_rpc_error: false,
+            finalized: true,
+        };
+        let mut multi_sse = A2aSseStream::new(
+            futures::stream::empty::<Result<Bytes, std::io::Error>>(),
+            json!(1),
+            multi_finalizer,
+        );
+        multi_sse.feed_chunk(
+            b"event: a\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\ndata: partial",
+        );
+        assert_eq!(multi_sse.pending_out.len(), 2);
+        assert_eq!(multi_sse.raw_buf, b"data: partial");
+        multi_sse.feed_chunk(b"_rest\r\n\r\n");
+        assert_eq!(multi_sse.pending_out.len(), 3);
+        assert!(multi_sse.raw_buf.is_empty());
+
+        // 2. Trickled 64-byte chunks up to MAX_SSE_FRAME_BYTES + 1 complete in linear time (<50ms):
+        let trickle_finalizer = A2aStreamFinalizer {
+            gateway: gw,
+            ctx: RequestCtx::default(),
+            tenant: "acme".into(),
+            agent_id: "trickle-agent".into(),
+            route: "a2a:trickle-agent".into(),
+            method: "message/stream".into(),
+            request_id: "req-trickle".into(),
+            policy: "default".into(),
+            has_output: false,
+            started: Instant::now(),
+            agg_outcome: "pass",
+            total_scan_secs: 0.0,
+            matched_scanners: Vec::new(),
+            saw_rpc_error: false,
+            finalized: false,
+        };
+        let mut trickle_sse = A2aSseStream::new(
+            futures::stream::empty::<Result<Bytes, std::io::Error>>(),
+            json!(99),
+            trickle_finalizer,
+        );
+        let slice_64 = [b'x'; 64];
+        let total_slices = (MAX_SSE_FRAME_BYTES / 64) + 1;
+        let bench_start = Instant::now();
+        for _ in 0..total_slices {
+            trickle_sse.feed_chunk(&slice_64);
+        }
+        let elapsed = bench_start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected linear-time SSE scan < 50ms, took {elapsed:?}"
+        );
+        assert!(trickle_sse.done);
+        assert_eq!(trickle_sse.pending_out.len(), 1);
+        let term = std::str::from_utf8(&trickle_sse.pending_out[0]).unwrap();
+        assert!(term.contains(r#""code":-32003"#), "{term}");
     }
 
     #[tokio::test]

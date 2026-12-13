@@ -74,7 +74,7 @@ impl OutputGuard {
             .engine
             .release_output(&self.policy, &mut self.held, window_cut);
         self.scan_secs += started.elapsed().as_secs_f64();
-        self.worst = worse(self.worst, scan.outcome);
+        self.worst = worse_outcome(self.worst, scan.outcome);
         self.matched.extend(scan.matched);
         if scan.blockers.is_empty() {
             return Release::Text(released);
@@ -115,7 +115,7 @@ fn rank(outcome: &str) -> u8 {
     }
 }
 
-fn worse(a: &'static str, b: &'static str) -> &'static str {
+pub(crate) fn worse_outcome(a: &'static str, b: &'static str) -> &'static str {
     if rank(b) > rank(a) {
         b
     } else {
