@@ -909,6 +909,7 @@ fn openai_json(c: &crate::routing::executor::Completion, request_id: &str) -> se
                 index: i as u32,
                 id: Some(tc.id.clone()),
                 name: Some(tc.name.clone()),
+                signature: tc.signature.clone(),
                 args_fragment: tc.arguments.clone(),
             });
         }
@@ -1023,6 +1024,57 @@ mod tests {
         let v = openai_json(&c, "req-1");
         assert!(v["choices"][0]["message"]
             .get("reasoning_content")
+            .is_none());
+    }
+
+    #[test]
+    fn openai_json_carries_a_tool_call_signature_from_a_completion() {
+        // Pins the one path where a signature already on a `Completion`
+        // (the shape Task 2's Vertex reader will populate) reaches a
+        // client through the buffered shaper, rather than being dropped
+        // when `openai_json` rebuilds an `Accumulator` from it.
+        let c = crate::routing::executor::Completion {
+            provider: "vertex".into(),
+            model: "gemini-3-pro".into(),
+            content: String::new(),
+            reasoning: None,
+            tool_calls: vec![crate::routing::stream::ToolCallOut {
+                id: "call_0".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+                signature: Some("sig-xyz".into()),
+            }],
+            finish_reason: crate::routing::stream::FinishReason::ToolCalls,
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        let v = openai_json(&c, "req-1");
+        assert_eq!(
+            v["choices"][0]["message"]["tool_calls"][0]["thought_signature"],
+            "sig-xyz"
+        );
+    }
+
+    #[test]
+    fn openai_json_without_a_signature_emits_no_key() {
+        let c = crate::routing::executor::Completion {
+            provider: "vertex".into(),
+            model: "gemini-3-pro".into(),
+            content: String::new(),
+            reasoning: None,
+            tool_calls: vec![crate::routing::stream::ToolCallOut {
+                id: "call_0".into(),
+                name: "f".into(),
+                arguments: "{}".into(),
+                signature: None,
+            }],
+            finish_reason: crate::routing::stream::FinishReason::ToolCalls,
+            input_tokens: 1,
+            output_tokens: 1,
+        };
+        let v = openai_json(&c, "req-1");
+        assert!(v["choices"][0]["message"]["tool_calls"][0]
+            .get("thought_signature")
             .is_none());
     }
 

@@ -2063,6 +2063,7 @@ mod tests {
             index: 0,
             id: Some("c1".into()),
             name: Some("f".into()),
+            signature: None,
             args_fragment: "{}".into(),
         }
     }
