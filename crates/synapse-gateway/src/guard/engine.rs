@@ -28,6 +28,7 @@ pub enum GuardLane {
     Embeddings,
     Jev,
     Write,
+    A2a,
 }
 
 impl GuardLane {
@@ -38,6 +39,7 @@ impl GuardLane {
             GuardLane::Embeddings => "embeddings",
             GuardLane::Jev => "jev",
             GuardLane::Write => "write",
+            GuardLane::A2a => "a2a",
         }
     }
 }
@@ -409,6 +411,60 @@ impl GuardEngine {
         (scan, released)
     }
 
+    /// Screen output segments under the policy's output scanners, masking
+    /// leaves in place when nothing in a segment blocks and the policy
+    /// enforces. Does not record the scan; the caller records one per
+    /// response or stream via `record_lane_output_scan`.
+    pub fn screen_output_segments(
+        &self,
+        policy_name: &str,
+        lane: GuardLane,
+        mut segments: Vec<Segment<'_>>,
+    ) -> OutputScan {
+        let Some((policy, scanners)) = self
+            .policies
+            .get(policy_name)
+            .and_then(|p| p.output.as_ref().map(|o| (p, o)))
+        else {
+            return OutputScan {
+                outcome: "pass",
+                ..OutputScan::default()
+            };
+        };
+        let v = segments
+            .iter_mut()
+            .map(|leaves| {
+                self.scan_segment(
+                    policy_name,
+                    lane,
+                    "output",
+                    scanners,
+                    policy.mode,
+                    leaves,
+                    usize::MAX,
+                )
+            })
+            .fold(SegmentVerdict::default(), SegmentVerdict::merge);
+        OutputScan {
+            outcome: outcome_label(&v.wanted, &v.effects),
+            blockers: sorted_dedup(v.blockers),
+            matched: sorted_dedup(v.matched),
+        }
+    }
+
+    pub fn record_lane_output_scan(
+        &self,
+        policy: &str,
+        lane: GuardLane,
+        outcome: &'static str,
+        secs: f64,
+        scanners: &[String],
+    ) {
+        self.metrics
+            .guard_scan(policy, lane.label(), "output", outcome, secs);
+        log_guard_outcome(policy, lane.label(), "output", outcome, scanners);
+    }
+
     pub fn record_output_scan(&self, policy: &str, outcome: &'static str, secs: f64) {
         self.record_output_scan_with_scanners(policy, outcome, secs, &[]);
     }
@@ -420,9 +476,7 @@ impl GuardEngine {
         secs: f64,
         scanners: &[String],
     ) {
-        self.metrics
-            .guard_scan(policy, GuardLane::Chat.label(), "output", outcome, secs);
-        log_guard_outcome(policy, GuardLane::Chat.label(), "output", outcome, scanners);
+        self.record_lane_output_scan(policy, GuardLane::Chat, outcome, secs, scanners);
     }
 
     /// Scan one segment's joined text. Blocking matches anywhere are recorded
@@ -899,6 +953,114 @@ mod tests {
     #[test]
     fn write_lane_label_is_write() {
         assert_eq!(GuardLane::Write.label(), "write");
+    }
+
+    #[test]
+    fn a2a_lane_label_is_a2a() {
+        assert_eq!(GuardLane::A2a.label(), "a2a");
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn screen_output_segments_masks_blocks_and_records_a2a_lane_metrics() {
+        use crate::guard::leaves::a2a_result_leaves;
+
+        let (m, exporter) = crate::telemetry::test_metrics();
+        let e = engine(
+            r#"[guardrails.a2a_pol]
+            scanners = []
+            output_scanners = [{ type = "secrets", action = "mask" },
+                               { type = "ban_substrings", substrings = ["halt_now"] }]
+            [guardrails.input_only]
+            scanners = ["secrets"]"#,
+        )
+        .with_metrics(m);
+
+        // Policy without output_scanners passes without touching leaves.
+        let mut untouched = serde_json::json!({
+            "kind": "message",
+            "role": "agent",
+            "parts": [{ "text": format!("token {SECRET}") }]
+        });
+        let pass = e.screen_output_segments(
+            "input_only",
+            GuardLane::A2a,
+            a2a_result_leaves(&mut untouched),
+        );
+        assert_eq!(pass.outcome, "pass");
+        assert!(pass.blockers.is_empty());
+        assert_eq!(untouched["parts"][0]["text"], format!("token {SECRET}"));
+
+        // Masking rewrites A2A result JSON in place while leaving user history untouched.
+        let mut masked_task = serde_json::json!({
+            "kind": "task",
+            "status": { "message": { "role": "agent", "parts": [{ "text": format!("leak {SECRET}") }] } },
+            "artifacts": [{ "parts": [{ "text": "clean artifact" }] }],
+            "history": [{ "role": "user", "parts": [{ "text": format!("user sent {SECRET}") }] }]
+        });
+        let scan = e.screen_output_segments(
+            "a2a_pol",
+            GuardLane::A2a,
+            a2a_result_leaves(&mut masked_task),
+        );
+        assert_eq!(scan.outcome, "masked");
+        assert!(scan.blockers.is_empty());
+        assert_eq!(scan.matched, vec!["secrets".to_string()]);
+        assert_eq!(
+            masked_task["status"]["message"]["parts"][0]["text"],
+            "leak [REDACTED:secrets]"
+        );
+        assert_eq!(
+            masked_task["history"][0]["parts"][0]["text"],
+            format!("user sent {SECRET}"),
+            "user history must not be scanned or masked as output"
+        );
+        e.record_lane_output_scan(
+            "a2a_pol",
+            GuardLane::A2a,
+            scan.outcome,
+            0.002,
+            &scan.matched,
+        );
+
+        // Blocking output match reports blockers and does not apply masks.
+        let mut blocked_ev = serde_json::json!({
+            "artifactUpdate": {
+                "artifact": { "parts": [{ "text": format!("{SECRET} and halt_now") }] }
+            }
+        });
+        let blocked = e.screen_output_segments(
+            "a2a_pol",
+            GuardLane::A2a,
+            a2a_result_leaves(&mut blocked_ev),
+        );
+        assert_eq!(blocked.outcome, "block");
+        assert_eq!(blocked.blockers, vec!["ban_substrings".to_string()]);
+        assert_eq!(
+            blocked_ev["artifactUpdate"]["artifact"]["parts"][0]["text"],
+            format!("{SECRET} and halt_now")
+        );
+        e.record_lane_output_scan(
+            "a2a_pol",
+            GuardLane::A2a,
+            blocked.outcome,
+            0.003,
+            &blocked.matched,
+        );
+
+        let text = crate::telemetry::scrape(&exporter);
+        for line in [
+            r#"synapse_guard_scans_total{direction="output",lane="a2a",outcome="masked",policy="a2a_pol"} 1"#,
+            r#"synapse_guard_scans_total{direction="output",lane="a2a",outcome="block",policy="a2a_pol"} 1"#,
+            r#"synapse_guard_matches_total{direction="output",lane="a2a",policy="a2a_pol",scanner="secrets",severity="block"} 2"#,
+            r#"synapse_guard_matches_total{direction="output",lane="a2a",policy="a2a_pol",scanner="ban_substrings",severity="block"} 1"#,
+            r#"synapse_guard_scan_duration_seconds_count{direction="output",lane="a2a",policy="a2a_pol"} 2"#,
+        ] {
+            assert!(
+                text.lines().any(|l| l == line),
+                "missing `{line}` in:\n{text}"
+            );
+        }
     }
 
     #[tokio::test]
