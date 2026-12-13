@@ -7,7 +7,7 @@ use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::digest::{digest, SHA256};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
-    EcdsaKeyPair, KeyPair, ParsedPublicKey, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
+    EcdsaKeyPair, KeyPair, ParsedPublicKey, ECDSA_P256_SHA256_FIXED,
     ECDSA_P256_SHA256_FIXED_SIGNING,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -79,9 +79,7 @@ pub fn compute_ec_jkt(jwk: &Value) -> Result<String, IdentityError> {
     Ok(jkt)
 }
 
-fn parse_ec_p256_jwk(
-    jwk: &Value,
-) -> Result<(String, [u8; EC_P256_UNCOMPRESSED_LEN]), IdentityError> {
+fn parse_ec_p256_jwk(jwk: &Value) -> Result<(String, ParsedPublicKey), IdentityError> {
     let obj = jwk
         .as_object()
         .ok_or_else(|| IdentityError::InvalidDpop("DPoP JWK must be a JSON object".into()))?;
@@ -136,15 +134,18 @@ fn parse_ec_p256_jwk(
     uncompressed[33..65].copy_from_slice(&y_bytes);
 
     // Validate that `0x04 || x || y` is a valid affine point on NIST P-256.
-    ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, uncompressed).map_err(|_| {
-        IdentityError::InvalidDpop("DPoP JWK coordinates are not a valid P-256 curve point".into())
-    })?;
+    let parsed_pub_key =
+        ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, uncompressed).map_err(|_| {
+            IdentityError::InvalidDpop(
+                "DPoP JWK coordinates are not a valid P-256 curve point".into(),
+            )
+        })?;
 
     // RFC 7638 §3.1 lexicographical canonical JSON representation for EC keys.
     let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x_b64}","y":"{y_b64}"}}"#);
     let jkt = sha256_b64url(canonical.as_bytes());
 
-    Ok((jkt, uncompressed))
+    Ok((jkt, parsed_pub_key))
 }
 
 fn decode_b64url_strict(input: &str, field: &str) -> Result<Vec<u8>, IdentityError> {
@@ -359,6 +360,8 @@ pub struct VerifiedDpopProof {
     pub htu: String,
 }
 
+type ReplayKey = (String, String);
+
 #[derive(Debug)]
 struct ReplayCache {
     max_entries: usize,
@@ -369,8 +372,8 @@ struct ReplayCache {
 #[derive(Debug, Default)]
 struct ReplayState {
     next_seq: u64,
-    entries: HashMap<String, (i64, u64)>,
-    by_expiry: BTreeSet<(i64, u64, String)>,
+    entries: HashMap<ReplayKey, (i64, u64)>,
+    by_expiry: BTreeSet<(i64, u64, ReplayKey)>,
 }
 
 impl ReplayCache {
@@ -382,44 +385,47 @@ impl ReplayCache {
         }
     }
 
-    fn check_and_insert(&self, jti: &str, now: i64) -> Result<(), IdentityError> {
+    fn check_and_insert(&self, jkt: &str, jti: &str, now: i64) -> Result<(), IdentityError> {
         let mut state = self.state.lock();
 
         // 1. Evict all expired entries (`expires_at <= now`).
-        while let Some((expires_at, _, _)) = state.by_expiry.first() {
-            if *expires_at > now {
-                break;
+        while state
+            .by_expiry
+            .first()
+            .is_some_and(|(expires_at, _, _)| *expires_at <= now)
+        {
+            if let Some((_, _, expired_key)) = state.by_expiry.pop_first() {
+                state.entries.remove(&expired_key);
             }
-            let (_, _, expired_jti) = state.by_expiry.pop_first().expect("non-empty set");
-            state.entries.remove(&expired_jti);
         }
 
-        // 2. Reject replayed `jti`.
-        if state.entries.contains_key(jti) {
+        // 2. Reject replayed `(jkt, jti)` pair (RFC 9449 §11.1).
+        let key = (jkt.to_owned(), jti.to_owned());
+        if state.entries.contains_key(&key) {
             return Err(IdentityError::ReplayDetected);
         }
 
         // 3. Enforce bounded capacity by evicting earliest-expiring entry first.
         while state.entries.len() >= self.max_entries {
-            if let Some((_, _, oldest_jti)) = state.by_expiry.pop_first() {
-                state.entries.remove(&oldest_jti);
+            if let Some((_, _, oldest_key)) = state.by_expiry.pop_first() {
+                state.entries.remove(&oldest_key);
             } else {
                 break;
             }
         }
 
-        // 4. Record `(jti, expires_at)`.
+        // 4. Record `((jkt, jti), expires_at)`.
         let seq = state.next_seq;
         state.next_seq = state.next_seq.wrapping_add(1);
         let expires_at = now.saturating_add(self.ttl_secs);
-        state.entries.insert(jti.to_owned(), (expires_at, seq));
-        state.by_expiry.insert((expires_at, seq, jti.to_owned()));
+        state.entries.insert(key.clone(), (expires_at, seq));
+        state.by_expiry.insert((expires_at, seq, key));
 
         Ok(())
     }
 }
 
-/// Stateful RFC 9449 DPoP proof verifier with bounded `jti` replay cache.
+/// Stateful RFC 9449 DPoP proof verifier with bounded `(jkt, jti)` replay cache.
 #[derive(Debug)]
 pub struct DpopVerifier {
     max_clock_skew_secs: i64,
@@ -436,7 +442,10 @@ impl DpopVerifier {
     /// Create a new DPoP verifier with the given clock-skew tolerance and replay cache capacity.
     pub fn new(max_clock_skew_secs: i64, max_replay_entries: usize) -> Self {
         let skew = max_clock_skew_secs.max(0);
-        let ttl_secs = 2_i64.saturating_mul(skew.max(1));
+        // `verify_proof_at` accepts `iat` in `[now - skew, now + skew]` (`2 * skew + 1` inclusive
+        // seconds), so a proof with `iat = t0 + skew` verified at `t0` remains within skew until
+        // `t0 + 2 * skew` inclusive and must stay cached until `t0 + 2 * skew + 1`.
+        let ttl_secs = skew.saturating_mul(2).saturating_add(1);
         Self {
             max_clock_skew_secs: skew,
             replay_cache: ReplayCache::new(max_replay_entries, ttl_secs),
@@ -543,13 +552,13 @@ impl DpopVerifier {
         let jwk = header_obj
             .get("jwk")
             .ok_or_else(|| IdentityError::InvalidDpop("DPoP header missing 'jwk'".into()))?;
-        let (jkt, pub_bytes) = parse_ec_p256_jwk(jwk)?;
+        let (jkt, parsed_pub_key) = parse_ec_p256_jwk(jwk)?;
 
         // 4. Verify cryptographic ES256 signature over `"{header_b64}.{payload_b64}"`.
         let signing_input_len = header_b64.len() + 1 + payload_b64.len();
         let signing_input = &proof_jwt.as_bytes()[..signing_input_len];
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &pub_bytes)
-            .verify(signing_input, &sig_bytes)
+        parsed_pub_key
+            .verify_sig(signing_input, &sig_bytes)
             .map_err(|_| IdentityError::InvalidDpop("DPoP signature verification failed".into()))?;
 
         // Check `expected_jkt` binding (`cnf.jkt`) in constant time.
@@ -598,6 +607,11 @@ impl DpopVerifier {
             .ok_or_else(|| {
                 IdentityError::InvalidDpop("DPoP payload missing string 'htu'".into())
             })?;
+        if htu_raw.contains(['?', '#']) {
+            return Err(IdentityError::InvalidDpop(
+                "DPoP 'htu' claim must not contain query or fragment components".into(),
+            ));
+        }
         let claim_htu = canonical_htu(htu_raw)?;
         if claim_htu != target_htu {
             return Err(IdentityError::InvalidDpop(format!(
@@ -652,7 +666,8 @@ impl DpopVerifier {
         }
 
         // 6. Replay check (performed last so unauthenticated/invalid proofs cannot pollute cache).
-        self.replay_cache.check_and_insert(jti, now_unix_secs)?;
+        self.replay_cache
+            .check_and_insert(&jkt, jti, now_unix_secs)?;
 
         Ok(VerifiedDpopProof {
             jkt,
@@ -938,7 +953,7 @@ mod tests {
     #[test]
     fn replay_detection_expiry_and_bounded_capacity_eviction() {
         let signer = DpopSigner::generate().unwrap();
-        // Skew = 30s -> replay TTL = 60s; max capacity = 3 entries
+        // Skew = 30s -> replay TTL = 2 * 30 + 1 = 61s; max capacity = 3 entries
         let verifier = DpopVerifier::new(30, 3);
         let now = 1_700_000_000_i64;
 
@@ -999,8 +1014,8 @@ mod tests {
             Err(IdentityError::ReplayDetected)
         ));
 
-        // After replay window expires (`expires_at = now + 60`), `jti-1` is evicted
-        let later = now + 60;
+        // After replay window expires (`expires_at = now + 61`), `jti-1` is evicted
+        let later = now + 61;
         let proof1_after_expiry = signer
             .sign_proof_at(
                 "POST",
@@ -1359,5 +1374,180 @@ mod tests {
             .unwrap();
         assert_eq!(verified.jti, shared_jti);
         assert_eq!(verified.jkt, legitimate.jkt());
+    }
+
+    #[test]
+    fn replay_ttl_covers_full_2_skew_plus_1_inclusive_window() {
+        let signer = DpopSigner::generate().unwrap();
+        let skew = 60_i64;
+        let verifier = DpopVerifier::new(skew, 64);
+        let t0 = 1_700_000_000_i64;
+        let htu = "https://gw.example.com/mcp";
+
+        // Proof signed at upper skew boundary `iat = t0 + skew` and verified at `t0`.
+        let future_edge_proof = signer
+            .sign_proof_at("POST", htu, Some("tok"), t0 + skew, "jti-skew-boundary")
+            .unwrap();
+        verifier
+            .verify_proof_at(
+                &future_edge_proof,
+                "POST",
+                htu,
+                Some("tok"),
+                Some(signer.jkt()),
+                t0,
+            )
+            .unwrap();
+
+        // At `now = t0 + 2 * skew`, `iat = t0 + skew == now - skew` is STILL within clock skew,
+        // so verbatim replay MUST be caught by the replay cache (`expires_at = t0 + 2 * skew + 1`).
+        assert!(matches!(
+            verifier.verify_proof_at(
+                &future_edge_proof,
+                "POST",
+                htu,
+                Some("tok"),
+                Some(signer.jkt()),
+                t0 + 2 * skew,
+            ),
+            Err(IdentityError::ReplayDetected)
+        ));
+
+        // At `now = t0 + 2 * skew + 1`, the original proof is outside `[now - skew, now + skew]`
+        // AND its replay entry is cleanly evicted so a fresh proof with that `jti` succeeds.
+        assert!(matches!(
+            verifier.verify_proof_at(
+                &future_edge_proof,
+                "POST",
+                htu,
+                Some("tok"),
+                Some(signer.jkt()),
+                t0 + 2 * skew + 1,
+            ),
+            Err(IdentityError::InvalidDpop(_))
+        ));
+        let fresh_after_eviction = signer
+            .sign_proof_at(
+                "POST",
+                htu,
+                Some("tok"),
+                t0 + 2 * skew + 1,
+                "jti-skew-boundary",
+            )
+            .unwrap();
+        verifier
+            .verify_proof_at(
+                &fresh_after_eviction,
+                "POST",
+                htu,
+                Some("tok"),
+                Some(signer.jkt()),
+                t0 + 2 * skew + 1,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn replay_cache_is_scoped_by_jkt_and_jti() {
+        let signer_a = DpopSigner::generate().unwrap();
+        let signer_b = DpopSigner::generate().unwrap();
+        assert_ne!(signer_a.jkt(), signer_b.jkt());
+
+        let verifier = DpopVerifier::new(60, 64);
+        let now = 1_700_000_000_i64;
+        let htu = "https://gw.example.com/mcp";
+        let shared_jti = "same-jti-across-independent-keys";
+
+        let proof_a = signer_a
+            .sign_proof_at("POST", htu, Some("tok-a"), now, shared_jti)
+            .unwrap();
+        let proof_b = signer_b
+            .sign_proof_at("POST", htu, Some("tok-b"), now, shared_jti)
+            .unwrap();
+
+        // Both independent keys succeed with the same `jti` (no cross-agent squatting).
+        verifier
+            .verify_proof_at(
+                &proof_a,
+                "POST",
+                htu,
+                Some("tok-a"),
+                Some(signer_a.jkt()),
+                now,
+            )
+            .unwrap();
+        verifier
+            .verify_proof_at(
+                &proof_b,
+                "POST",
+                htu,
+                Some("tok-b"),
+                Some(signer_b.jkt()),
+                now,
+            )
+            .unwrap();
+
+        // Replaying under either `(jkt_a, shared_jti)` or `(jkt_b, shared_jti)` is rejected.
+        assert!(matches!(
+            verifier.verify_proof_at(
+                &proof_a,
+                "POST",
+                htu,
+                Some("tok-a"),
+                Some(signer_a.jkt()),
+                now + 1,
+            ),
+            Err(IdentityError::ReplayDetected)
+        ));
+        assert!(matches!(
+            verifier.verify_proof_at(
+                &proof_b,
+                "POST",
+                htu,
+                Some("tok-b"),
+                Some(signer_b.jkt()),
+                now + 1,
+            ),
+            Err(IdentityError::ReplayDetected)
+        ));
+    }
+
+    #[test]
+    fn verifier_rejects_query_or_fragment_in_signed_htu_claim() {
+        let key_pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        let jwk = key_pair_to_jwk(&key_pair);
+        let verifier = DpopVerifier::new(60, 64);
+        let now = 1_700_000_000_i64;
+
+        for bad_claim_htu in [
+            "https://gw.example.com/mcp?foo=1",
+            "https://gw.example.com/mcp#frag",
+            "https://gw.example.com/mcp?foo=1#frag",
+        ] {
+            let jwt = make_custom_jwt(
+                &key_pair,
+                &json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": jwk}),
+                &json!({
+                    "jti": format!("jti-{bad_claim_htu}"),
+                    "htm": "POST",
+                    "htu": bad_claim_htu,
+                    "iat": now,
+                }),
+            );
+            assert!(
+                matches!(
+                    verifier.verify_proof_at(
+                        &jwt,
+                        "POST",
+                        "https://gw.example.com/mcp?foo=1#frag",
+                        None,
+                        None,
+                        now,
+                    ),
+                    Err(IdentityError::InvalidDpop(_))
+                ),
+                "expected signed htu claim {bad_claim_htu:?} to be rejected"
+            );
+        }
     }
 }
