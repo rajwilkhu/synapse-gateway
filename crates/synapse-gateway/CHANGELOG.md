@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.8] - 2026-12-13
+
 ### Added
 
 - **`thought_signature` on an OpenAI `tool_call`, carried opaquely to and from the native Vertex lane** — Gemini 3+ returns a `thoughtSignature` as a part-level field on the Vertex part (a sibling of `text`, confirmed by this crate's own stream fixture) that, per `genai`'s own Gemini adapter, accompanies each `functionCall` as a sibling of `functionCall` within that part, and rejects a later turn that replays that call without echoing it back: `400 INVALID_ARGUMENT`, *"Function call is missing a thought_signature in functionCall parts"*, which fell back to the next routing leg on every multi-step `planning` run that replayed a tool call. Synapse now reads that part-level field into `thought_signature` on the `tool_call` object it emits — on the buffered message and on each SSE delta — and, when a client replays an assistant `tool_call` carrying `thought_signature`, writes it back onto the rebuilt Vertex part as a `thoughtSignature` sibling of `functionCall`. `thought_signature` is **Synapse's own addition to the wire contract, not an OpenAI field** — the same posture `reasoning_content` already takes — and is carried verbatim: Synapse never validates, interprets or synthesises it. A tool call with no signature, or an empty one, emits no key at all, so a client that neither reads nor replays `thought_signature` sees byte-identical behaviour on both sides.
