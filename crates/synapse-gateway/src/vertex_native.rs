@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tap::Pipe;
 
 use crate::providers::vertex_auth::VertexAuth;
 use crate::routing::executor::Completion;
@@ -378,7 +379,15 @@ fn build_payload(req: &ChatRequest, ext: &VertexExt) -> Value {
                         let name = f.get("name")?.as_str()?;
                         let raw = f.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
                         let args: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
-                        Some(json!({ "functionCall": { "name": name, "args": args } }))
+                        let signature = tc
+                            .get("thought_signature")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        Some(with_part_thought_signature(
+                            json!({ "functionCall": { "name": name, "args": args } }),
+                            signature,
+                        ))
                     })
                     .collect::<Vec<_>>();
                 contents.push(json!({ "role": "model", "parts": parts }));
@@ -472,6 +481,22 @@ fn is_thought_part(p: &Value) -> bool {
     p.get("thought").and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// Attach `thoughtSignature` to a Vertex part as a SIBLING of `functionCall`
+/// (not nested inside it — confirmed by this file's own stream fixture,
+/// `{"text":"","thoughtSignature":"abc"}`), but only when `signature` is
+/// `Some` and non-empty. Absent-vs-empty matters the same way it does for
+/// `with_thought_signature` in `routing::stream`: a replayed tool call with
+/// no signature must produce a byte-identical part to today, so a missing or
+/// empty signature emits no key at all.
+fn with_part_thought_signature(part: Value, signature: Option<&str>) -> Value {
+    part.pipe(|mut p| {
+        if let Some(sig) = signature {
+            p["thoughtSignature"] = json!(sig);
+        }
+        p
+    })
+}
+
 /// Map a Vertex response into the shared `Completion`, extracting usage.
 fn parse_response(
     provider: &str,
@@ -548,17 +573,21 @@ pub fn vertex_chunk_to_items(chunk: &Value, tool_index: &mut u32) -> Vec<StreamI
             } else if let Some(fc) = p.get("functionCall") {
                 let name = fc["name"].as_str().unwrap_or_default().to_string();
                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                // `thoughtSignature` sits on the PART, a sibling of
+                // `functionCall`, not a member inside it — confirmed by this
+                // file's own stream fixture (`{"text":"","thoughtSignature":
+                // "abc"}`, see `stream_generate_parses_crlf_terminated_events`).
+                let signature = p
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let i = *tool_index;
                 *tool_index += 1;
                 out.push(StreamItem::ToolCallDelta {
                     index: i,
                     id: Some(format!("call_{i}")),
                     name: Some(name),
-                    // Vertex carries `thoughtSignature` as a part-level
-                    // sibling of `functionCall`, not read here — that is a
-                    // separate change to this exact site. This task only
-                    // threads the field through the lane-agnostic shapes.
-                    signature: None,
+                    signature,
                     args_fragment: args.to_string(),
                 });
             }
@@ -1202,5 +1231,132 @@ mod tests {
             matches!(err, crate::error::GatewayError::BadRequest(_)),
             "expected BadRequest, got {err:?}"
         );
+    }
+
+    #[test]
+    fn chunk_reads_a_part_level_thought_signature() {
+        let mut idx = 0u32;
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"name": "get_weather", "args": {"c": "SF"}}, "thoughtSignature": "abc"}
+            ]}}]
+        });
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        assert_eq!(
+            items,
+            vec![StreamItem::ToolCallDelta {
+                index: 0,
+                id: Some("call_0".into()),
+                name: Some("get_weather".into()),
+                signature: Some("abc".into()),
+                args_fragment: "{\"c\":\"SF\"}".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn chunk_without_a_signature_leaves_it_none() {
+        let mut idx = 0u32;
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"functionCall": {"name": "get_weather", "args": {"c": "SF"}}}
+            ]}}]
+        });
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        let signature = match &items[0] {
+            StreamItem::ToolCallDelta { signature, .. } => signature.clone(),
+            other => panic!("expected ToolCallDelta, got {other:?}"),
+        };
+        assert_eq!(signature, None);
+        assert_ne!(signature, Some(String::new()));
+    }
+
+    #[test]
+    fn a_signature_never_reaches_content() {
+        // A chunk with a text part AND a signed functionCall: the signature
+        // must show up only on the tool call, never folded into the text
+        // delta or any other emitted item.
+        let mut idx = 0u32;
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": "hello"},
+                {"functionCall": {"name": "f", "args": {}}, "thoughtSignature": "sig-secret"}
+            ]}}]
+        });
+        let items = vertex_chunk_to_items(&chunk, &mut idx);
+        assert_eq!(items[0], StreamItem::Delta("hello".into()));
+        for item in &items {
+            match item {
+                StreamItem::Delta(t) | StreamItem::Reasoning(t) => {
+                    assert!(!t.contains("sig-secret"));
+                }
+                StreamItem::ToolCallDelta { signature, .. } => {
+                    assert_eq!(signature.as_deref(), Some("sig-secret"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_replayed_tool_call_carries_its_signature_back() {
+        let r: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model": "gemini-pro",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_0", "type": "function",
+                     "function": {"name": "get_weather", "arguments": "{\"c\":\"SF\"}"},
+                     "thought_signature": "sig-abc"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let body = build_payload(&r, &VertexExt::default());
+        let part = &body["contents"][0]["parts"][0];
+        assert_eq!(part["functionCall"]["name"], "get_weather");
+        assert_eq!(part["thoughtSignature"], "sig-abc");
+    }
+
+    #[test]
+    fn a_replayed_tool_call_without_one_is_byte_identical_to_today() {
+        let r: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model": "gemini-pro",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_0", "type": "function",
+                     "function": {"name": "get_weather", "arguments": "{\"c\":\"SF\"}"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let body = build_payload(&r, &VertexExt::default());
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "contents": [
+                    { "role": "model", "parts": [
+                        { "functionCall": { "name": "get_weather", "args": { "c": "SF" } } }
+                    ]}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_replayed_signature_is_not_sent() {
+        let r: ChatRequest = serde_json::from_value(serde_json::json!({
+            "model": "gemini-pro",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_0", "type": "function",
+                     "function": {"name": "get_weather", "arguments": "{\"c\":\"SF\"}"},
+                     "thought_signature": ""}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let body = build_payload(&r, &VertexExt::default());
+        let part = &body["contents"][0]["parts"][0];
+        assert!(part.get("thoughtSignature").is_none());
     }
 }
