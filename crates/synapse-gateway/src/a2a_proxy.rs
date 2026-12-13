@@ -1,0 +1,1437 @@
+//! Data-plane A2A JSON-RPC 2.0 and SSE proxy (`POST /a2a/agents/{id}`).
+//!
+//! Enforces JSON-RPC 2.0 single-request envelope validation, `GuardEngine`
+//! input/output screening (`GuardLane::A2a`), verified `x-synapse-*` identity
+//! header stamping, `synapse_a2a_*` metrics, and `a2a_call` ledger rows.
+
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::Router;
+use futures::{Stream, StreamExt};
+use serde_json::{json, Map, Value};
+use synapse_a2a::{is_valid_agent_id, A2aRegistry};
+
+use crate::auth::AuthenticatedCtx;
+use crate::error::GatewayError;
+use crate::gateway::{Gateway, RequestCtx};
+use crate::guard::leaves::{a2a_request_leaves, a2a_result_leaves};
+use crate::guard::{GuardDecision, GuardLane};
+use crate::ledger::UsageEntry;
+use crate::server::stamped_ctx;
+
+/// Maximum request and unary response body size (`16 MiB`).
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum buffered size of a single SSE frame (`4 MiB`).
+const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Slice granularity when feeding incoming network chunks into the SSE buffer.
+const SSE_FEED_SLICE_BYTES: usize = 64 * 1024;
+/// Total ceiling for long-lived A2A SSE streams (`3600s`).
+const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Maximum length of a JSON-RPC `method` name in bytes.
+const MAX_METHOD_LEN: usize = 128;
+
+/// JSON-RPC methods that open or resume an SSE event stream.
+const STREAMING_METHODS: &[&str] = &[
+    "message/stream",
+    "tasks/sendSubscribe",
+    "tasks/resubscribe",
+    "SendStreamingMessage",
+    "SubscribeToTask",
+];
+
+#[derive(Clone)]
+struct A2aProxyState {
+    gateway: Arc<Gateway>,
+    registry: Arc<A2aRegistry>,
+    unary_client: Result<reqwest::Client, String>,
+    stream_client: Result<reqwest::Client, String>,
+}
+
+/// Router mounting `POST /a2a/agents/{id}` with a `16 MiB` body limit.
+pub fn a2a_proxy_router(gateway: Arc<Gateway>, registry: Arc<A2aRegistry>) -> Router {
+    let connect_and_unary_timeout = gateway.timeouts.first_chunk;
+    let unary_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(connect_and_unary_timeout)
+        .build()
+        .map_err(|e| e.to_string());
+    let stream_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_and_unary_timeout)
+        .timeout(STREAM_TOTAL_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string());
+
+    Router::new()
+        .route(
+            "/a2a/agents/{id}",
+            post(proxy_a2a_agent).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .with_state(A2aProxyState {
+            gateway,
+            registry,
+            unary_client,
+            stream_client,
+        })
+}
+
+async fn proxy_a2a_agent(
+    State(state): State<A2aProxyState>,
+    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let started = Instant::now();
+    let (mut ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
+    let tenant = ctx
+        .tenant
+        .as_deref()
+        .unwrap_or(&state.gateway.default_tenant)
+        .to_string();
+
+    if !is_valid_agent_id(&id) {
+        return jsonrpc_error_response(
+            StatusCode::BAD_REQUEST,
+            &request_id,
+            Value::Null,
+            -32600,
+            "Invalid Request: malformed agent id",
+            None,
+            None,
+        );
+    }
+
+    let Some(agent) = state.registry.resolve(&id) else {
+        return jsonrpc_error_response(
+            StatusCode::NOT_FOUND,
+            &request_id,
+            Value::Null,
+            -32004,
+            &format!("Unknown A2A agent '{id}'"),
+            None,
+            None,
+        );
+    };
+
+    let raw_bytes = match body {
+        Ok(b) => b,
+        Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return jsonrpc_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &request_id,
+                Value::Null,
+                -32600,
+                "Invalid Request: body exceeds 16 MiB limit",
+                None,
+                None,
+            );
+        }
+        Err(_) => {
+            return jsonrpc_error_response(
+                StatusCode::BAD_REQUEST,
+                &request_id,
+                Value::Null,
+                -32700,
+                "Parse error",
+                None,
+                None,
+            );
+        }
+    };
+
+    let parsed: Value = match serde_json::from_slice(&raw_bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            return jsonrpc_error_response(
+                StatusCode::BAD_REQUEST,
+                &request_id,
+                Value::Null,
+                -32700,
+                "Parse error",
+                None,
+                None,
+            );
+        }
+    };
+
+    let ValidatedJsonRpc {
+        mut obj,
+        method,
+        rpc_id,
+    } = match validate_jsonrpc_request(parsed) {
+        Ok(valid) => valid,
+        Err(JsonRpcInvalid { rpc_id, message }) => {
+            return jsonrpc_error_response(
+                StatusCode::BAD_REQUEST,
+                &request_id,
+                rpc_id,
+                -32600,
+                message,
+                None,
+                None,
+            );
+        }
+    };
+
+    let accept_sse = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| s.to_ascii_lowercase().contains("text/event-stream"));
+    let wants_stream = accept_sse || STREAMING_METHODS.contains(&method.as_str());
+    let initial_mode = if wants_stream { "stream" } else { "unary" };
+
+    let policy = agent.policy.as_deref().unwrap_or("default");
+    let route = format!("a2a:{id}");
+
+    let guard_decision = {
+        let mut null_params = Value::Null;
+        let params_mut = obj.get_mut("params").unwrap_or(&mut null_params);
+        let segments = a2a_request_leaves(&method, params_mut);
+        if segments.is_empty() {
+            Ok(GuardDecision::default())
+        } else {
+            state
+                .gateway
+                .guard_lane(
+                    &route,
+                    Some(policy),
+                    GuardLane::A2a,
+                    segments,
+                    &ctx,
+                    &request_id,
+                )
+                .await
+        }
+    };
+
+    let input_masked = match guard_decision {
+        Ok(d) => d.masked,
+        Err(GatewayError::ContentBlocked {
+            policy,
+            scanners,
+            patterns,
+        }) => {
+            state.gateway.metrics.a2a_request(
+                &id,
+                &method,
+                initial_mode,
+                "blocked",
+                started.elapsed().as_secs_f64(),
+            );
+            enqueue_a2a_usage(
+                &state.gateway,
+                &ctx,
+                &tenant,
+                &id,
+                &route,
+                &request_id,
+                "blocked",
+            );
+            return jsonrpc_error_response(
+                StatusCode::BAD_REQUEST,
+                &request_id,
+                rpc_id,
+                -32001,
+                &format!("Request blocked by content policy '{policy}'"),
+                Some(json!({
+                    "type": "content_policy_violation",
+                    "policy": policy,
+                    "scanners": scanners,
+                    "patterns": patterns,
+                })),
+                Some("blocked"),
+            );
+        }
+        Err(GatewayError::GuardUnavailable { policy }) => {
+            state.gateway.metrics.a2a_request(
+                &id,
+                &method,
+                initial_mode,
+                "blocked",
+                started.elapsed().as_secs_f64(),
+            );
+            enqueue_a2a_usage(
+                &state.gateway,
+                &ctx,
+                &tenant,
+                &id,
+                &route,
+                &request_id,
+                "error",
+            );
+            return jsonrpc_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &request_id,
+                rpc_id,
+                -32002,
+                &format!("Guardrail policy '{policy}' unavailable"),
+                None,
+                None,
+            );
+        }
+        Err(_) => {
+            state.gateway.metrics.a2a_request(
+                &id,
+                &method,
+                initial_mode,
+                "blocked",
+                started.elapsed().as_secs_f64(),
+            );
+            enqueue_a2a_usage(
+                &state.gateway,
+                &ctx,
+                &tenant,
+                &id,
+                &route,
+                &request_id,
+                "error",
+            );
+            return jsonrpc_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &request_id,
+                rpc_id,
+                -32603,
+                "Internal guardrail error",
+                None,
+                None,
+            );
+        }
+    };
+
+    let outbound_bytes = match serde_json::to_vec(&Value::Object(obj)) {
+        Ok(b) => b,
+        Err(_) => {
+            return jsonrpc_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &request_id,
+                rpc_id,
+                -32603,
+                "Internal serialization error",
+                None,
+                None,
+            );
+        }
+    };
+
+    let upstream_url = match reqwest::Url::parse(&agent.endpoint_url) {
+        Ok(u)
+            if matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some_and(|h| !h.is_empty()) =>
+        {
+            u
+        }
+        _ => {
+            state.gateway.metrics.a2a_request(
+                &id,
+                &method,
+                initial_mode,
+                "upstream_error",
+                started.elapsed().as_secs_f64(),
+            );
+            enqueue_a2a_usage(
+                &state.gateway,
+                &ctx,
+                &tenant,
+                &id,
+                &route,
+                &request_id,
+                "error",
+            );
+            return jsonrpc_error_response(
+                StatusCode::BAD_GATEWAY,
+                &request_id,
+                rpc_id,
+                -32003,
+                "Invalid upstream agent endpoint URL",
+                None,
+                None,
+            );
+        }
+    };
+
+    let client = match if wants_stream {
+        &state.stream_client
+    } else {
+        &state.unary_client
+    } {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!(
+                target: "synapse::a2a",
+                error = %err,
+                "HTTP client initialization failed"
+            );
+            state.gateway.metrics.a2a_request(
+                &id,
+                &method,
+                initial_mode,
+                "upstream_error",
+                started.elapsed().as_secs_f64(),
+            );
+            enqueue_a2a_usage(
+                &state.gateway,
+                &ctx,
+                &tenant,
+                &id,
+                &route,
+                &request_id,
+                "error",
+            );
+            return jsonrpc_error_response(
+                StatusCode::BAD_GATEWAY,
+                &request_id,
+                rpc_id,
+                -32003,
+                "Upstream HTTP client unavailable",
+                None,
+                None,
+            );
+        }
+    };
+
+    let mut req_builder = client
+        .post(upstream_url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    req_builder = insert_verified_header(req_builder, "x-request-id", &request_id);
+    req_builder = insert_verified_header(req_builder, "x-synapse-tenant", &tenant);
+
+    for accept_val in headers.get_all(header::ACCEPT) {
+        if let Ok(hv) = reqwest::header::HeaderValue::from_bytes(accept_val.as_bytes()) {
+            req_builder = req_builder.header(reqwest::header::ACCEPT, hv);
+        }
+    }
+    if let Some(ws) = ctx.workspace.as_deref().filter(|s| !s.is_empty()) {
+        req_builder = insert_verified_header(req_builder, "x-synapse-workspace", ws);
+    }
+    if let Some(user) = ctx.user.as_deref().filter(|s| !s.is_empty()) {
+        req_builder = insert_verified_header(req_builder, "x-synapse-user", user);
+    }
+    if let Some(agent_id) = ctx.agent_id.as_deref().filter(|s| !s.is_empty()) {
+        req_builder = insert_verified_header(req_builder, "x-synapse-agent-id", agent_id);
+    }
+
+    let resp = match req_builder.body(outbound_bytes).send().await {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(
+                target: "synapse::a2a",
+                agent = %id,
+                method = %method,
+                error = %err,
+                "upstream A2A request failed"
+            );
+            state.gateway.metrics.a2a_request(
+                &id,
+                &method,
+                initial_mode,
+                "upstream_error",
+                started.elapsed().as_secs_f64(),
+            );
+            enqueue_a2a_usage(
+                &state.gateway,
+                &ctx,
+                &tenant,
+                &id,
+                &route,
+                &request_id,
+                "error",
+            );
+            return jsonrpc_error_response(
+                StatusCode::BAD_GATEWAY,
+                &request_id,
+                rpc_id,
+                -32003,
+                "Upstream agent unreachable",
+                None,
+                None,
+            );
+        }
+    };
+
+    let status = resp.status();
+    let content_type_raw = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let media_type = content_type_raw
+        .split(';')
+        .next()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if status.is_success() && media_type == "text/event-stream" {
+        let has_output = state.gateway.guard.has_output(policy);
+        let finalizer = A2aStreamFinalizer {
+            gateway: state.gateway.clone(),
+            ctx,
+            tenant,
+            agent_id: id,
+            route,
+            method,
+            request_id: request_id.clone(),
+            policy: policy.to_string(),
+            has_output,
+            started,
+            agg_outcome: "pass",
+            total_scan_secs: 0.0,
+            matched_scanners: Vec::new(),
+            saw_rpc_error: false,
+            finalized: false,
+        };
+        let sse_stream = A2aSseStream::new(resp.bytes_stream(), rpc_id, finalizer);
+        let mut http_resp = (StatusCode::OK, Body::from_stream(sse_stream)).into_response();
+        http_resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        http_resp
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        if let Ok(hv) = HeaderValue::from_str(&request_id) {
+            http_resp.headers_mut().insert("x-request-id", hv);
+        }
+        if input_masked {
+            http_resp
+                .headers_mut()
+                .insert("x-synapse-guard", HeaderValue::from_static("masked"));
+        }
+        return http_resp;
+    }
+
+    handle_unary_response(
+        &state.gateway,
+        resp,
+        status,
+        &content_type_raw,
+        &ctx,
+        &tenant,
+        &id,
+        &route,
+        &method,
+        policy,
+        &request_id,
+        rpc_id,
+        input_masked,
+        started,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_unary_response(
+    gateway: &Arc<Gateway>,
+    mut resp: reqwest::Response,
+    status: reqwest::StatusCode,
+    content_type_raw: &str,
+    ctx: &RequestCtx,
+    tenant: &str,
+    agent_id: &str,
+    route: &str,
+    method: &str,
+    policy: &str,
+    request_id: &str,
+    rpc_id: Value,
+    input_masked: bool,
+    started: Instant,
+) -> Response {
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+                    gateway.metrics.a2a_request(
+                        agent_id,
+                        method,
+                        "unary",
+                        "upstream_error",
+                        started.elapsed().as_secs_f64(),
+                    );
+                    enqueue_a2a_usage(gateway, ctx, tenant, agent_id, route, request_id, "error");
+                    return jsonrpc_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        request_id,
+                        rpc_id,
+                        -32003,
+                        "Upstream response exceeds 16 MiB limit",
+                        None,
+                        None,
+                    );
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                tracing::warn!(
+                    target: "synapse::a2a",
+                    agent = %agent_id,
+                    method = %method,
+                    error = %err,
+                    "reading upstream A2A unary response failed"
+                );
+                gateway.metrics.a2a_request(
+                    agent_id,
+                    method,
+                    "unary",
+                    "upstream_error",
+                    started.elapsed().as_secs_f64(),
+                );
+                enqueue_a2a_usage(gateway, ctx, tenant, agent_id, route, request_id, "error");
+                return jsonrpc_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    request_id,
+                    rpc_id,
+                    -32003,
+                    "Upstream agent unreachable",
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    let mut output_masked = false;
+    let mut final_bytes = buf;
+    let (outcome, ledger_status) = if status.is_success() {
+        match serde_json::from_slice::<Value>(&final_bytes) {
+            Ok(Value::Object(mut resp_obj)) => {
+                let has_rpc_error = resp_obj.get("error").is_some_and(|e| !e.is_null());
+                if gateway.guard.has_output(policy) {
+                    if let Some(result_mut) = resp_obj.get_mut("result") {
+                        let scan_started = Instant::now();
+                        let scan = gateway.guard.screen_output_segments(
+                            policy,
+                            GuardLane::A2a,
+                            a2a_result_leaves(result_mut),
+                        );
+                        gateway.guard.record_lane_output_scan(
+                            policy,
+                            GuardLane::A2a,
+                            scan.outcome,
+                            scan_started.elapsed().as_secs_f64(),
+                            &scan.matched,
+                        );
+                        if !scan.blockers.is_empty() {
+                            gateway.metrics.a2a_request(
+                                agent_id,
+                                method,
+                                "unary",
+                                "blocked",
+                                started.elapsed().as_secs_f64(),
+                            );
+                            enqueue_a2a_usage(
+                                gateway, ctx, tenant, agent_id, route, request_id, "blocked",
+                            );
+                            return jsonrpc_error_response(
+                                StatusCode::OK,
+                                request_id,
+                                rpc_id,
+                                -32001,
+                                &format!("Response blocked by content policy '{policy}'"),
+                                Some(json!({
+                                    "type": "content_policy_violation",
+                                    "policy": policy,
+                                    "scanners": scan.blockers,
+                                })),
+                                Some("blocked"),
+                            );
+                        }
+                        if scan.outcome == "masked" {
+                            output_masked = true;
+                            if let Ok(serialized) = serde_json::to_vec(&Value::Object(resp_obj)) {
+                                final_bytes = serialized;
+                            }
+                        }
+                    }
+                }
+                if has_rpc_error {
+                    ("rpc_error", "error")
+                } else {
+                    ("ok", "ok")
+                }
+            }
+            _ => ("ok", "ok"),
+        }
+    } else {
+        ("upstream_error", "error")
+    };
+
+    gateway.metrics.a2a_request(
+        agent_id,
+        method,
+        "unary",
+        outcome,
+        started.elapsed().as_secs_f64(),
+    );
+    enqueue_a2a_usage(
+        gateway,
+        ctx,
+        tenant,
+        agent_id,
+        route,
+        request_id,
+        ledger_status,
+    );
+
+    let axum_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut http_resp = (axum_status, Bytes::from(final_bytes)).into_response();
+    let ct_hv = HeaderValue::from_str(content_type_raw)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/json"));
+    http_resp.headers_mut().insert(header::CONTENT_TYPE, ct_hv);
+    if let Ok(hv) = HeaderValue::from_str(request_id) {
+        http_resp.headers_mut().insert("x-request-id", hv);
+    }
+    if input_masked || output_masked {
+        http_resp
+            .headers_mut()
+            .insert("x-synapse-guard", HeaderValue::from_static("masked"));
+    }
+    http_resp
+}
+
+struct ValidatedJsonRpc {
+    obj: Map<String, Value>,
+    method: String,
+    rpc_id: Value,
+}
+
+struct JsonRpcInvalid {
+    rpc_id: Value,
+    message: &'static str,
+}
+
+fn validate_jsonrpc_request(parsed: Value) -> Result<ValidatedJsonRpc, JsonRpcInvalid> {
+    let Value::Object(obj) = parsed else {
+        return Err(JsonRpcInvalid {
+            rpc_id: Value::Null,
+            message: "Invalid Request: expected single JSON-RPC 2.0 request object",
+        });
+    };
+
+    let rpc_id = match obj.get("id") {
+        None => Value::Null,
+        Some(v @ (Value::String(_) | Value::Number(_) | Value::Null)) => v.clone(),
+        Some(Value::Bool(_) | Value::Array(_) | Value::Object(_)) => {
+            return Err(JsonRpcInvalid {
+                rpc_id: Value::Null,
+                message: "Invalid Request: 'id' must be a string, number, or null",
+            });
+        }
+    };
+
+    if obj
+        .keys()
+        .any(|k| !matches!(k.as_str(), "jsonrpc" | "method" | "params" | "id"))
+    {
+        return Err(JsonRpcInvalid {
+            rpc_id,
+            message: "Invalid Request: unexpected top-level member",
+        });
+    }
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(JsonRpcInvalid {
+            rpc_id,
+            message: "Invalid Request: 'jsonrpc' must equal '2.0'",
+        });
+    }
+
+    let method = match obj.get("method").and_then(Value::as_str) {
+        Some(m)
+            if !m.is_empty() && m.len() <= MAX_METHOD_LEN && !m.chars().any(char::is_control) =>
+        {
+            m.to_string()
+        }
+        _ => {
+            return Err(JsonRpcInvalid {
+                rpc_id,
+                message: "Invalid Request: 'method' must be a non-empty string",
+            });
+        }
+    };
+
+    if let Some(params) = obj.get("params") {
+        if !matches!(params, Value::Object(_) | Value::Array(_) | Value::Null) {
+            return Err(JsonRpcInvalid {
+                rpc_id,
+                message: "Invalid Request: 'params' must be an object, array, or null",
+            });
+        }
+    }
+
+    Ok(ValidatedJsonRpc {
+        obj,
+        method,
+        rpc_id,
+    })
+}
+
+fn jsonrpc_error_response(
+    status: StatusCode,
+    request_id: &str,
+    rpc_id: Value,
+    code: i64,
+    message: &str,
+    data: Option<Value>,
+    guard_header: Option<&'static str>,
+) -> Response {
+    let mut err_obj = json!({
+        "code": code,
+        "message": message,
+    });
+    if let Some(d) = data {
+        err_obj["data"] = d;
+    }
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "error": err_obj,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| {
+        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}"#
+            .to_vec()
+    });
+
+    let mut resp = (status, Bytes::from(bytes)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(hv) = HeaderValue::from_str(request_id) {
+        resp.headers_mut().insert("x-request-id", hv);
+    }
+    if let Some(guard_val) = guard_header {
+        resp.headers_mut()
+            .insert("x-synapse-guard", HeaderValue::from_static(guard_val));
+    }
+    resp
+}
+
+fn insert_verified_header(
+    builder: reqwest::RequestBuilder,
+    name: &'static str,
+    value: &str,
+) -> reqwest::RequestBuilder {
+    match reqwest::header::HeaderValue::from_str(value) {
+        Ok(hv) => builder.header(name, hv),
+        Err(_) => builder,
+    }
+}
+
+fn enqueue_a2a_usage(
+    gateway: &Gateway,
+    ctx: &RequestCtx,
+    tenant: &str,
+    agent_id: &str,
+    route: &str,
+    request_id: &str,
+    status: &'static str,
+) {
+    let attr = gateway.attribution_of(ctx, route);
+    gateway.ledger.enqueue(UsageEntry {
+        ts: chrono::Utc::now(),
+        tenant: tenant.to_string(),
+        workspace: attr.workspace,
+        user: attr.user,
+        thread: attr.thread,
+        message: attr.message,
+        route: route.to_string(),
+        provider: "a2a".into(),
+        model: agent_id.to_string(),
+        lane: "a2a".into(),
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: 0.0,
+        request_id: request_id.to_string(),
+        status: status.into(),
+        op: "a2a_call".into(),
+        user_task_type: attr.user_task_type,
+        ai_task_type: attr.ai_task_type,
+        score: None,
+        confidence: None,
+        tier: None,
+        outcome: None,
+    });
+}
+
+fn outcome_rank(outcome: &str) -> u8 {
+    match outcome {
+        "block" => 4,
+        "masked" => 3,
+        "observe" => 2,
+        "flag" => 1,
+        _ => 0,
+    }
+}
+
+fn worse_outcome(a: &'static str, b: &'static str) -> &'static str {
+    if outcome_rank(b) > outcome_rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Find the earliest SSE blank-line boundary (`\r\n\r\n` or `\n\n`), returning
+/// `(frame_end_index, delimiter_len)`.
+fn find_sse_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let len = buf.len();
+    let mut i = 0;
+    while i < len {
+        if buf[i] == b'\r' && buf.get(i + 1..i + 4) == Some(b"\n\r\n") {
+            return Some((i, 4));
+        }
+        if buf[i] == b'\n' && buf.get(i + 1) == Some(&b'\n') {
+            return Some((i, 2));
+        }
+        i += 1;
+    }
+    None
+}
+
+struct A2aStreamFinalizer {
+    gateway: Arc<Gateway>,
+    ctx: RequestCtx,
+    tenant: String,
+    agent_id: String,
+    route: String,
+    method: String,
+    request_id: String,
+    policy: String,
+    has_output: bool,
+    started: Instant,
+    agg_outcome: &'static str,
+    total_scan_secs: f64,
+    matched_scanners: Vec<String>,
+    saw_rpc_error: bool,
+    finalized: bool,
+}
+
+impl A2aStreamFinalizer {
+    fn finalize(&mut self, outcome: &'static str, ledger_status: &'static str) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        if self.has_output {
+            self.matched_scanners.sort();
+            self.matched_scanners.dedup();
+            self.gateway.guard.record_lane_output_scan(
+                &self.policy,
+                GuardLane::A2a,
+                self.agg_outcome,
+                self.total_scan_secs,
+                &self.matched_scanners,
+            );
+        }
+        self.gateway.metrics.a2a_request(
+            &self.agent_id,
+            &self.method,
+            "stream",
+            outcome,
+            self.started.elapsed().as_secs_f64(),
+        );
+        enqueue_a2a_usage(
+            &self.gateway,
+            &self.ctx,
+            &self.tenant,
+            &self.agent_id,
+            &self.route,
+            &self.request_id,
+            ledger_status,
+        );
+    }
+}
+
+impl Drop for A2aStreamFinalizer {
+    fn drop(&mut self) {
+        if !self.finalized {
+            let (outcome, status) = if self.saw_rpc_error {
+                ("rpc_error", "error")
+            } else {
+                ("ok", "ok")
+            };
+            self.finalize(outcome, status);
+        }
+    }
+}
+
+enum FrameVerdict {
+    Forward(Bytes),
+    Block(Bytes),
+}
+
+struct A2aSseStream<S> {
+    upstream: Option<S>,
+    raw_buf: Vec<u8>,
+    pending_out: VecDeque<Bytes>,
+    rpc_id: Value,
+    done: bool,
+    finalizer: A2aStreamFinalizer,
+}
+
+impl<S> A2aSseStream<S> {
+    fn new(upstream: S, rpc_id: Value, finalizer: A2aStreamFinalizer) -> Self {
+        Self {
+            upstream: Some(upstream),
+            raw_buf: Vec::new(),
+            pending_out: VecDeque::new(),
+            rpc_id,
+            done: false,
+            finalizer,
+        }
+    }
+
+    fn terminal_error_event(&self, code: i64, message: &str, data: Option<Value>) -> Bytes {
+        let mut err_obj = json!({
+            "code": code,
+            "message": message,
+        });
+        if let Some(d) = data {
+            err_obj["data"] = d;
+        }
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": self.rpc_id,
+            "error": err_obj,
+        });
+        Bytes::from(format!("data: {payload}\n\n"))
+    }
+
+    fn abort_with_upstream_error(&mut self, message: &str) {
+        self.raw_buf.clear();
+        self.upstream = None;
+        self.done = true;
+        self.finalizer.finalize("upstream_error", "error");
+        let ev = self.terminal_error_event(-32003, message, None);
+        self.pending_out.push_back(ev);
+    }
+
+    fn inspect_frame(&mut self, frame_bytes: &[u8], delimiter: &[u8]) -> FrameVerdict {
+        let frame_text = String::from_utf8_lossy(frame_bytes);
+        let mut preserved_lines: Vec<&str> = Vec::new();
+        let mut data_lines: Vec<&str> = Vec::new();
+
+        for raw_line in frame_text.split('\n') {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if let Some(rest) = line.strip_prefix("data:") {
+                let payload = rest.strip_prefix(' ').unwrap_or(rest);
+                data_lines.push(payload);
+            } else if line == "data" {
+                data_lines.push("");
+            } else {
+                preserved_lines.push(line);
+            }
+        }
+
+        if data_lines.is_empty() {
+            return FrameVerdict::Forward(concat_frame(frame_bytes, delimiter));
+        }
+
+        let joined_data = data_lines.join("\n");
+        let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(joined_data.trim()) else {
+            return FrameVerdict::Forward(concat_frame(frame_bytes, delimiter));
+        };
+
+        if obj.get("error").is_some_and(|e| !e.is_null()) {
+            self.finalizer.saw_rpc_error = true;
+        }
+
+        if self.finalizer.has_output {
+            if let Some(result_mut) = obj.get_mut("result") {
+                let scan_started = Instant::now();
+                let scan = self.finalizer.gateway.guard.screen_output_segments(
+                    &self.finalizer.policy,
+                    GuardLane::A2a,
+                    a2a_result_leaves(result_mut),
+                );
+                self.finalizer.total_scan_secs += scan_started.elapsed().as_secs_f64();
+                self.finalizer.matched_scanners.extend(scan.matched);
+                self.finalizer.agg_outcome =
+                    worse_outcome(self.finalizer.agg_outcome, scan.outcome);
+
+                if !scan.blockers.is_empty() {
+                    let msg = format!(
+                        "Response blocked by content policy '{}'",
+                        self.finalizer.policy
+                    );
+                    let data = json!({
+                        "type": "content_policy_violation",
+                        "policy": self.finalizer.policy,
+                        "scanners": scan.blockers,
+                    });
+                    return FrameVerdict::Block(self.terminal_error_event(
+                        -32001,
+                        &msg,
+                        Some(data),
+                    ));
+                }
+
+                if scan.outcome == "masked" {
+                    if let Ok(masked_json) = serde_json::to_string(&Value::Object(obj)) {
+                        let line_sep = if delimiter.starts_with(b"\r\n") {
+                            "\r\n"
+                        } else {
+                            "\n"
+                        };
+                        let mut out = String::new();
+                        for l in preserved_lines {
+                            out.push_str(l);
+                            out.push_str(line_sep);
+                        }
+                        out.push_str("data: ");
+                        out.push_str(&masked_json);
+                        let mut bytes_out = out.into_bytes();
+                        bytes_out.extend_from_slice(delimiter);
+                        return FrameVerdict::Forward(Bytes::from(bytes_out));
+                    }
+                }
+            }
+        }
+
+        FrameVerdict::Forward(concat_frame(frame_bytes, delimiter))
+    }
+
+    fn feed_chunk(&mut self, chunk: &[u8]) {
+        for slice in chunk.chunks(SSE_FEED_SLICE_BYTES) {
+            if self.done {
+                return;
+            }
+            self.raw_buf.extend_from_slice(slice);
+
+            while let Some((frame_end, delim_len)) = find_sse_frame_boundary(&self.raw_buf) {
+                let drained: Vec<u8> = self.raw_buf.drain(..frame_end + delim_len).collect();
+                let frame_bytes = &drained[..frame_end];
+                let delimiter = &drained[frame_end..];
+
+                if frame_bytes.len() > MAX_SSE_FRAME_BYTES {
+                    self.abort_with_upstream_error("Upstream SSE frame exceeds 4 MiB limit");
+                    return;
+                }
+
+                match self.inspect_frame(frame_bytes, delimiter) {
+                    FrameVerdict::Forward(bytes) => self.pending_out.push_back(bytes),
+                    FrameVerdict::Block(err_frame) => {
+                        self.raw_buf.clear();
+                        self.upstream = None;
+                        self.done = true;
+                        self.finalizer.finalize("blocked", "blocked");
+                        self.pending_out.push_back(err_frame);
+                        return;
+                    }
+                }
+            }
+
+            if self.raw_buf.len() > MAX_SSE_FRAME_BYTES {
+                self.abort_with_upstream_error("Upstream SSE frame exceeds 4 MiB limit");
+                return;
+            }
+        }
+    }
+
+    fn handle_eof(&mut self) {
+        self.upstream = None;
+        self.done = true;
+
+        let trailing = std::mem::take(&mut self.raw_buf);
+        let trimmed = trim_trailing_crlf(&trailing);
+        if !trimmed.is_empty() {
+            if trimmed.len() > MAX_SSE_FRAME_BYTES {
+                self.abort_with_upstream_error("Upstream SSE frame exceeds 4 MiB limit");
+                return;
+            }
+            match self.inspect_frame(trimmed, b"\n\n") {
+                FrameVerdict::Forward(bytes) => self.pending_out.push_back(bytes),
+                FrameVerdict::Block(err_frame) => {
+                    self.finalizer.finalize("blocked", "blocked");
+                    self.pending_out.push_back(err_frame);
+                    return;
+                }
+            }
+        }
+
+        let (outcome, status) = if self.finalizer.saw_rpc_error {
+            ("rpc_error", "error")
+        } else {
+            ("ok", "ok")
+        };
+        self.finalizer.finalize(outcome, status);
+    }
+}
+
+fn concat_frame(frame_bytes: &[u8], delimiter: &[u8]) -> Bytes {
+    let mut v = Vec::with_capacity(frame_bytes.len() + delimiter.len());
+    v.extend_from_slice(frame_bytes);
+    v.extend_from_slice(delimiter);
+    Bytes::from(v)
+}
+
+fn trim_trailing_crlf(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last == b'\r' || last == b'\n' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+impl<S, E> Stream for A2aSseStream<S>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        loop {
+            if let Some(next_bytes) = this.pending_out.pop_front() {
+                return Poll::Ready(Some(Ok(next_bytes)));
+            }
+            if this.done {
+                return Poll::Ready(None);
+            }
+
+            let Some(ref mut upstream) = this.upstream else {
+                this.done = true;
+                return Poll::Ready(None);
+            };
+
+            match upstream.poll_next_unpin(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    this.feed_chunk(&chunk);
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    tracing::warn!(
+                        target: "synapse::a2a",
+                        agent = %this.finalizer.agent_id,
+                        method = %this.finalizer.method,
+                        error = %err,
+                        "upstream A2A SSE stream read failed"
+                    );
+                    this.abort_with_upstream_error("Upstream stream interrupted");
+                }
+                Poll::Ready(None) => {
+                    this.handle_eof();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    use crate::guard::GuardrailsConfig;
+    use crate::ledger::{InMemoryLedger, LedgerHandle, LedgerStore};
+    use crate::pricing::PricingTable;
+    use crate::providers::Catalog;
+    use crate::routing::table::RouteTable;
+    use crate::telemetry::{scrape, test_metrics};
+
+    fn build_test_gateway(
+        guardrails_toml: Option<&str>,
+    ) -> (
+        Arc<Gateway>,
+        Arc<InMemoryLedger>,
+        crate::telemetry::MetricsExporter,
+    ) {
+        let (metrics, exporter) = test_metrics();
+        let routes = RouteTable::from_toml_str("[routes.\"dummy\"]\nlegs = []").unwrap();
+        let catalog = Catalog::build(
+            &HashMap::new(),
+            &routes.referenced_providers(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let store = Arc::new(InMemoryLedger::default());
+        let ledger = LedgerHandle::spawn_with_metrics(
+            store.clone() as Arc<dyn LedgerStore>,
+            64,
+            metrics.clone(),
+        );
+        let mut builder = Gateway::builder()
+            .routes(routes)
+            .catalog(catalog)
+            .pricing(PricingTable::default())
+            .ledger(ledger)
+            .metrics(metrics);
+        if let Some(g) = guardrails_toml {
+            builder = builder.guardrails(GuardrailsConfig::from_toml_str(g).unwrap());
+        }
+        (Arc::new(builder.build().unwrap()), store, exporter)
+    }
+
+    #[test]
+    fn find_sse_frame_boundary_picks_earliest_mixed_crlf_or_lf_boundary() {
+        assert_eq!(
+            find_sse_frame_boundary(b"data: 1\n\ndata: 2\r\n\r\n"),
+            Some((7, 2))
+        );
+        assert_eq!(
+            find_sse_frame_boundary(b"data: 1\r\n\r\ndata: 2\n\n"),
+            Some((7, 4))
+        );
+        assert_eq!(find_sse_frame_boundary(b"data: partial\r\n\r"), None);
+    }
+
+    #[tokio::test]
+    async fn sse_frame_overflow_emits_terminal_32003_and_records_upstream_error() {
+        let (gw, store, exporter) = build_test_gateway(None);
+        let finalizer = A2aStreamFinalizer {
+            gateway: gw,
+            ctx: RequestCtx::default(),
+            tenant: "acme".into(),
+            agent_id: "overflow-agent".into(),
+            route: "a2a:overflow-agent".into(),
+            method: "message/stream".into(),
+            request_id: "req-ovf".into(),
+            policy: "default".into(),
+            has_output: false,
+            started: Instant::now(),
+            agg_outcome: "pass",
+            total_scan_secs: 0.0,
+            matched_scanners: Vec::new(),
+            saw_rpc_error: false,
+            finalized: false,
+        };
+
+        let huge = Bytes::from(vec![b'a'; MAX_SSE_FRAME_BYTES + 128]);
+        let upstream = futures::stream::iter(vec![Ok::<_, std::io::Error>(huge)]);
+        let mut sse = A2aSseStream::new(upstream, json!(42), finalizer);
+
+        let mut collected = Vec::new();
+        while let Some(Ok(chunk)) = sse.next().await {
+            collected.extend_from_slice(&chunk);
+        }
+        let text = std::str::from_utf8(&collected).unwrap();
+        assert!(text.contains(r#""code":-32003"#), "{text}");
+        assert!(text.contains(r#""id":42"#), "{text}");
+
+        for _ in 0..100 {
+            if !store.entries().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let entries = store.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, "error");
+
+        let prom = scrape(&exporter);
+        assert!(
+            prom.lines().any(|l| {
+                l == r#"synapse_a2a_requests_total{agent="overflow-agent",method="message/stream",mode="stream",outcome="upstream_error"} 1"#
+            }),
+            "{prom}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_trailing_frame_without_final_blank_line_is_screened_and_drop_finalizes_once() {
+        let guardrails = r#"
+            [guardrails.mask_out]
+            scanners = []
+            output_scanners = [{ type = "ban_substrings", substrings = ["SECRET_TAIL"], action = "mask" }]
+        "#;
+        let (gw, store, exporter) = build_test_gateway(Some(guardrails));
+
+        // 1. Trailing EOF frame without \n\n is masked and emitted.
+        let finalizer = A2aStreamFinalizer {
+            gateway: gw.clone(),
+            ctx: RequestCtx::default(),
+            tenant: "acme".into(),
+            agent_id: "tail-agent".into(),
+            route: "a2a:tail-agent".into(),
+            method: "message/stream".into(),
+            request_id: "req-tail".into(),
+            policy: "mask_out".into(),
+            has_output: true,
+            started: Instant::now(),
+            agg_outcome: "pass",
+            total_scan_secs: 0.0,
+            matched_scanners: Vec::new(),
+            saw_rpc_error: false,
+            finalized: false,
+        };
+        let tail_frame = format!(
+            "data: {}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "parts": [{ "text": "value=SECRET_TAIL" }] }
+            })
+        );
+        let upstream =
+            futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(tail_frame))]);
+        let mut sse = A2aSseStream::new(upstream, json!(1), finalizer);
+        let mut out = Vec::new();
+        while let Some(Ok(c)) = sse.next().await {
+            out.extend_from_slice(&c);
+        }
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.contains("[REDACTED:ban_substrings]"), "{text}");
+        assert!(text.ends_with("\n\n"), "{text}");
+
+        // 2. Client disconnect mid-stream (Drop before EOF) records metrics & ledger once.
+        {
+            let disconnect_finalizer = A2aStreamFinalizer {
+                gateway: gw,
+                ctx: RequestCtx::default(),
+                tenant: "acme".into(),
+                agent_id: "drop-agent".into(),
+                route: "a2a:drop-agent".into(),
+                method: "message/stream".into(),
+                request_id: "req-drop".into(),
+                policy: "mask_out".into(),
+                has_output: true,
+                started: Instant::now(),
+                agg_outcome: "pass",
+                total_scan_secs: 0.0,
+                matched_scanners: Vec::new(),
+                saw_rpc_error: false,
+                finalized: false,
+            };
+            let pending_upstream = futures::stream::pending::<Result<Bytes, std::io::Error>>();
+            let _dropped_stream =
+                A2aSseStream::new(pending_upstream, json!(2), disconnect_finalizer);
+        }
+
+        for _ in 0..100 {
+            if store.entries().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(store.entries().len(), 2);
+
+        let prom = scrape(&exporter);
+        assert!(
+            prom.lines().any(|l| {
+                l == r#"synapse_a2a_requests_total{agent="drop-agent",method="message/stream",mode="stream",outcome="ok"} 1"#
+            }),
+            "{prom}"
+        );
+    }
+}

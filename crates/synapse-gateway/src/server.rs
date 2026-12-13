@@ -115,10 +115,23 @@ pub fn apps_with_auth(
     shared_admin: bool,
     auth: GatewayAuth,
 ) -> (Router, Option<Router>) {
-    let a2a_public = synapse_a2a::a2a_public_router(registry.clone()).layer(
-        axum::middleware::from_fn_with_state(auth.clone(), auth_middleware),
-    );
-    let api = router_with_auth(gateway, auth.clone()).merge(a2a_public);
+    let a2a_surface = synapse_a2a::a2a_public_router_with_options(
+        registry.clone(),
+        synapse_a2a::A2aPublicOptions {
+            rewrite_urls: true,
+            public_base_url: auth.public_url().map(str::to_string),
+            default_https: false,
+        },
+    )
+    .merge(crate::a2a_proxy::a2a_proxy_router(
+        gateway.clone(),
+        registry.clone(),
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        auth.clone(),
+        auth_middleware,
+    ));
+    let api = router_with_auth(gateway, auth.clone()).merge(a2a_surface);
     let admin = synapse_a2a::a2a_admin_router(registry);
     if shared_admin {
         let protected_admin =
@@ -141,7 +154,7 @@ fn extract_ctx(
 
 /// `RequestCtx` with its request id resolved once (the caller's, else a
 /// fresh UUID), so the guard row and the lane's usage row share it.
-fn stamped_ctx(
+pub(crate) fn stamped_ctx(
     auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
     headers: &HeaderMap,
 ) -> (RequestCtx, String) {
