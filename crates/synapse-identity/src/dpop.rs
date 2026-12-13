@@ -30,7 +30,8 @@ const ECDSA_P256_FIXED_SIG_LEN: usize = 64;
 const DEFAULT_MAX_CLOCK_SKEW_SECS: i64 = 60;
 const DEFAULT_MAX_REPLAY_ENTRIES: usize = 65_536;
 
-const FORBIDDEN_PRIVATE_JWK_FIELDS: &[&str] = &["d", "k", "p", "q", "dp", "dq", "qi", "oth"];
+pub(crate) const FORBIDDEN_PRIVATE_JWK_FIELDS: &[&str] =
+    &["d", "k", "p", "q", "dp", "dq", "qi", "oth"];
 
 /// Canonicalize an HTTP target URI (`htu`) per RFC 9449 §4.2.
 ///
@@ -119,27 +120,8 @@ fn parse_ec_p256_jwk(jwk: &Value) -> Result<(String, ParsedPublicKey), IdentityE
         IdentityError::InvalidDpop("DPoP JWK missing string 'y' coordinate".into())
     })?;
 
-    let x_bytes = decode_b64url_strict(x_b64, "JWK 'x'")?;
-    let y_bytes = decode_b64url_strict(y_b64, "JWK 'y'")?;
-
-    if x_bytes.len() != EC_P256_COORD_LEN || y_bytes.len() != EC_P256_COORD_LEN {
-        return Err(IdentityError::InvalidDpop(format!(
-            "DPoP P-256 JWK coordinates must each be {EC_P256_COORD_LEN} bytes"
-        )));
-    }
-
-    let mut uncompressed = [0u8; EC_P256_UNCOMPRESSED_LEN];
-    uncompressed[0] = 0x04;
-    uncompressed[1..33].copy_from_slice(&x_bytes);
-    uncompressed[33..65].copy_from_slice(&y_bytes);
-
-    // Validate that `0x04 || x || y` is a valid affine point on NIST P-256.
     let parsed_pub_key =
-        ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, uncompressed).map_err(|_| {
-            IdentityError::InvalidDpop(
-                "DPoP JWK coordinates are not a valid P-256 curve point".into(),
-            )
-        })?;
+        parse_ec_p256_public_key_coords(x_b64, y_b64).map_err(IdentityError::InvalidDpop)?;
 
     // RFC 7638 §3.1 lexicographical canonical JSON representation for EC keys.
     let canonical = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x_b64}","y":"{y_b64}"}}"#);
@@ -148,21 +130,44 @@ fn parse_ec_p256_jwk(jwk: &Value) -> Result<(String, ParsedPublicKey), IdentityE
     Ok((jkt, parsed_pub_key))
 }
 
-fn decode_b64url_strict(input: &str, field: &str) -> Result<Vec<u8>, IdentityError> {
-    if input.is_empty() || input.contains('=') {
-        return Err(IdentityError::InvalidDpop(format!(
-            "invalid base64url encoding in {field}"
-        )));
+pub(crate) fn parse_ec_p256_public_key_coords(
+    x_b64: &str,
+    y_b64: &str,
+) -> Result<ParsedPublicKey, String> {
+    let x_bytes = decode_b64url_strict_raw(x_b64, "EC JWK 'x'")?;
+    let y_bytes = decode_b64url_strict_raw(y_b64, "EC JWK 'y'")?;
+
+    if x_bytes.len() != EC_P256_COORD_LEN || y_bytes.len() != EC_P256_COORD_LEN {
+        return Err(format!(
+            "P-256 JWK coordinates must each be {EC_P256_COORD_LEN} bytes"
+        ));
     }
-    let decoded = URL_SAFE_NO_PAD.decode(input).map_err(|_| {
-        IdentityError::InvalidDpop(format!("invalid base64url encoding in {field}"))
-    })?;
+
+    let mut uncompressed = [0u8; EC_P256_UNCOMPRESSED_LEN];
+    uncompressed[0] = 0x04;
+    uncompressed[1..33].copy_from_slice(&x_bytes);
+    uncompressed[33..65].copy_from_slice(&y_bytes);
+
+    // Validate that `0x04 || x || y` is a valid affine point on NIST P-256.
+    ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, uncompressed)
+        .map_err(|_| "JWK coordinates are not a valid P-256 curve point".to_owned())
+}
+
+pub(crate) fn decode_b64url_strict_raw(input: &str, field: &str) -> Result<Vec<u8>, String> {
+    if input.is_empty() || input.contains('=') {
+        return Err(format!("invalid base64url encoding in {field}"));
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(input)
+        .map_err(|_| format!("invalid base64url encoding in {field}"))?;
     if URL_SAFE_NO_PAD.encode(&decoded) != input {
-        return Err(IdentityError::InvalidDpop(format!(
-            "non-canonical base64url encoding in {field}"
-        )));
+        return Err(format!("non-canonical base64url encoding in {field}"));
     }
     Ok(decoded)
+}
+
+fn decode_b64url_strict(input: &str, field: &str) -> Result<Vec<u8>, IdentityError> {
+    decode_b64url_strict_raw(input, field).map_err(IdentityError::InvalidDpop)
 }
 
 fn sha256_b64url(data: &[u8]) -> String {

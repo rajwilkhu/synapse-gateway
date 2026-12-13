@@ -608,14 +608,16 @@ impl StsEngine {
                     Some(ref scope_str) => {
                         let requested: Vec<String> =
                             scope_str.split_whitespace().map(str::to_owned).collect();
-                        if !verified.scopes.is_empty()
-                            && !requested.iter().all(|s| verified.scopes.contains(s))
-                        {
+                        if !requested.iter().all(|s| verified.scopes.contains(s)) {
                             return Err(IdentityError::InvalidToken(
                                 "requested scope exceeds subject_token scopes".into(),
                             ));
                         }
-                        requested
+                        if requested.is_empty() {
+                            verified.scopes
+                        } else {
+                            requested
+                        }
                     }
                     None => verified.scopes,
                 };
@@ -1065,6 +1067,136 @@ mod tests {
                 )
                 .await,
             Err(IdentityError::UntrustedAgent(_))
+        ));
+
+        // 5. Explicit OBO scope & subject escalation checks:
+        //    (a) Downscoping `["read", "write"]` -> `["read"]` succeeds.
+        //    (b) Requesting `"admin"` against `["read"]` fails.
+        //    (c) Requesting `"admin"` against a zero-scope `subject_token` fails.
+        //    (d) Passing a conflicting `req.subject` against `subject_token` fails.
+        let (rw_jwt, _) = ext_idp
+            .mint_access_token_at(
+                &MintTokenParams {
+                    sub: "erin@enterprise.example".into(),
+                    aud: Some("synapse-sts".into()),
+                    tenant: Some("tenant-alpha".into()),
+                    scopes: vec!["read".into(), "write".into()],
+                    agent_id: None,
+                    cnf_jkt: None,
+                    ttl_secs: 600,
+                },
+                now,
+            )
+            .unwrap();
+        let proof_downscope = dpop
+            .sign_proof_at("POST", token_url, None, now, "obo-downscope-a")
+            .unwrap();
+        let downscoped = engine
+            .exchange_at(
+                Some(&caller),
+                Some(&proof_downscope),
+                &TokenExchangeRequest {
+                    grant_type: GRANT_TYPE_TOKEN_EXCHANGE.into(),
+                    subject_token: Some(rw_jwt.clone()),
+                    subject_token_type: Some(TOKEN_TYPE_ACCESS_TOKEN.into()),
+                    scope: Some("read".into()),
+                    ..TokenExchangeRequest::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(downscoped.scope.as_deref(), Some("read"));
+
+        let (read_only_jwt, _) = ext_idp
+            .mint_access_token_at(
+                &MintTokenParams {
+                    sub: "erin@enterprise.example".into(),
+                    aud: Some("synapse-sts".into()),
+                    tenant: Some("tenant-alpha".into()),
+                    scopes: vec!["read".into()],
+                    agent_id: None,
+                    cnf_jkt: None,
+                    ttl_secs: 600,
+                },
+                now,
+            )
+            .unwrap();
+        let proof_escalate_b = dpop
+            .sign_proof_at("POST", token_url, None, now, "obo-escalate-b")
+            .unwrap();
+        assert!(matches!(
+            engine
+                .exchange_at(
+                    Some(&caller),
+                    Some(&proof_escalate_b),
+                    &TokenExchangeRequest {
+                        grant_type: GRANT_TYPE_TOKEN_EXCHANGE.into(),
+                        subject_token: Some(read_only_jwt),
+                        subject_token_type: Some(TOKEN_TYPE_ACCESS_TOKEN.into()),
+                        scope: Some("admin".into()),
+                        ..TokenExchangeRequest::default()
+                    },
+                    now,
+                )
+                .await,
+            Err(IdentityError::InvalidToken(_))
+        ));
+
+        let (zero_scope_jwt, _) = ext_idp
+            .mint_access_token_at(
+                &MintTokenParams {
+                    sub: "erin@enterprise.example".into(),
+                    aud: Some("synapse-sts".into()),
+                    tenant: Some("tenant-alpha".into()),
+                    scopes: vec![],
+                    agent_id: None,
+                    cnf_jkt: None,
+                    ttl_secs: 600,
+                },
+                now,
+            )
+            .unwrap();
+        let proof_escalate_c = dpop
+            .sign_proof_at("POST", token_url, None, now, "obo-escalate-c")
+            .unwrap();
+        assert!(matches!(
+            engine
+                .exchange_at(
+                    Some(&caller),
+                    Some(&proof_escalate_c),
+                    &TokenExchangeRequest {
+                        grant_type: GRANT_TYPE_TOKEN_EXCHANGE.into(),
+                        subject_token: Some(zero_scope_jwt),
+                        subject_token_type: Some(TOKEN_TYPE_ID_TOKEN.into()),
+                        scope: Some("admin".into()),
+                        ..TokenExchangeRequest::default()
+                    },
+                    now,
+                )
+                .await,
+            Err(IdentityError::InvalidToken(_))
+        ));
+
+        let proof_subject_conflict_d = dpop
+            .sign_proof_at("POST", token_url, None, now, "obo-sub-conflict-d")
+            .unwrap();
+        assert!(matches!(
+            engine
+                .exchange_at(
+                    Some(&caller),
+                    Some(&proof_subject_conflict_d),
+                    &TokenExchangeRequest {
+                        grant_type: GRANT_TYPE_TOKEN_EXCHANGE.into(),
+                        subject_token: Some(rw_jwt),
+                        subject_token_type: Some(TOKEN_TYPE_ACCESS_TOKEN.into()),
+                        subject: Some("impersonated-admin@enterprise.example".into()),
+                        ..TokenExchangeRequest::default()
+                    },
+                    now,
+                )
+                .await,
+            Err(IdentityError::InvalidToken(_))
         ));
     }
 

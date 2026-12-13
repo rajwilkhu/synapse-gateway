@@ -3,11 +3,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use aws_lc_rs::signature::{
-    ParsedPublicKey, RsaPublicKeyComponents, ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256,
-};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
+use aws_lc_rs::signature::{ParsedPublicKey, RsaPublicKeyComponents, RSA_PKCS1_2048_8192_SHA256};
 use chrono::Utc;
 use parking_lot::RwLock;
 use serde_json::{Map, Value};
@@ -15,12 +11,13 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 use url::Url;
 
+use crate::dpop::{
+    decode_b64url_strict_raw, parse_ec_p256_public_key_coords, FORBIDDEN_PRIVATE_JWK_FIELDS,
+};
 use crate::error::IdentityError;
 
 const MAX_JWT_LEN: usize = 16_384;
 const MAX_JWKS_BODY_BYTES: usize = 256 * 1024;
-const EC_P256_COORD_LEN: usize = 32;
-const EC_P256_UNCOMPRESSED_LEN: usize = 65;
 const ECDSA_P256_FIXED_SIG_LEN: usize = 64;
 const MIN_RSA_MODULUS_BITS: usize = 2048;
 const MAX_RSA_MODULUS_BITS: usize = 8192;
@@ -31,8 +28,6 @@ const DEFAULT_LEEWAY_SECS: i64 = 60;
 const DEFAULT_CACHE_TTL_SECS: u64 = 300;
 const DEFAULT_MIN_REFRESH_SECS: u64 = 60;
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 10;
-
-const FORBIDDEN_PRIVATE_JWK_FIELDS: &[&str] = &["d", "k", "p", "q", "dp", "dq", "qi", "oth"];
 
 /// Supported asymmetric JWS algorithms for OIDC / OAuth 2.0 token verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -281,7 +276,11 @@ impl JwksVerifier {
                         .into(),
                 ));
             }
-            if !typ.eq_ignore_ascii_case("JWT") && !typ.eq_ignore_ascii_case("at+jwt") {
+            let accepted_typ = typ.eq_ignore_ascii_case("jwt")
+                || typ.eq_ignore_ascii_case("application/jwt")
+                || typ.eq_ignore_ascii_case("at+jwt")
+                || typ.eq_ignore_ascii_case("application/at+jwt");
+            if !accepted_typ {
                 return Err(IdentityError::InvalidToken(format!(
                     "unsupported JWT header 'typ': '{typ}'"
                 )));
@@ -363,88 +362,20 @@ impl JwksVerifier {
         };
 
         // Fast path: check in-memory remote cache under sync read lock (never held across `.await`).
-        {
-            let now = Instant::now();
-            let state = self.remote_state.read();
-            let is_fresh = state
-                .fetched_at
-                .is_some_and(|t| now.duration_since(t) < self.cache_ttl);
-
-            if is_fresh {
-                if let Ok(key) =
-                    match_in_local_and_remote(&self.local_keys, &state.keys, alg, header_kid)
-                {
-                    return Ok(key);
-                }
-
-                // Key/kid miss in fresh cache: check whether `min_refresh_interval` rate-limits a refresh.
-                if state
-                    .last_attempt
-                    .is_some_and(|t| now.duration_since(t) < self.min_refresh_interval)
-                {
-                    return Err(IdentityError::InvalidToken(
-                        "no matching signing key found in JWKS (refresh rate-limited)".into(),
-                    ));
-                }
-            } else if state
-                .last_attempt
-                .is_some_and(|t| now.duration_since(t) < self.min_refresh_interval)
-            {
-                // Previous fetch attempt failed recently; try stale keys if any before failing.
-                if state.fetched_at.is_some() {
-                    if let Ok(key) =
-                        match_in_local_and_remote(&self.local_keys, &state.keys, alg, header_kid)
-                    {
-                        return Ok(key);
-                    }
-                }
-                return Err(IdentityError::InvalidToken(
-                    "remote JWKS refresh rate-limited after recent attempt".into(),
-                ));
-            }
+        match self.lookup_remote_cache(alg, header_kid) {
+            RemoteCacheDecision::Hit(key) => return Ok(key),
+            RemoteCacheDecision::RateLimited(err) => return Err(err),
+            RemoteCacheDecision::NeedsRefresh => {}
         }
 
         // Slow path: serialize concurrent cache misses / refreshes via async mutex.
         let _refresh_guard = self.refresh_gate.lock().await;
 
         // Re-check state in case an earlier holder of `refresh_gate` already refreshed.
-        {
-            let now = Instant::now();
-            let state = self.remote_state.read();
-            let is_fresh = state
-                .fetched_at
-                .is_some_and(|t| now.duration_since(t) < self.cache_ttl);
-
-            if is_fresh {
-                if let Ok(key) =
-                    match_in_local_and_remote(&self.local_keys, &state.keys, alg, header_kid)
-                {
-                    return Ok(key);
-                }
-
-                if state
-                    .last_attempt
-                    .is_some_and(|t| now.duration_since(t) < self.min_refresh_interval)
-                {
-                    return Err(IdentityError::InvalidToken(
-                        "no matching signing key found in JWKS (refresh rate-limited)".into(),
-                    ));
-                }
-            } else if state
-                .last_attempt
-                .is_some_and(|t| now.duration_since(t) < self.min_refresh_interval)
-            {
-                if state.fetched_at.is_some() {
-                    if let Ok(key) =
-                        match_in_local_and_remote(&self.local_keys, &state.keys, alg, header_kid)
-                    {
-                        return Ok(key);
-                    }
-                }
-                return Err(IdentityError::InvalidToken(
-                    "remote JWKS refresh rate-limited after recent attempt".into(),
-                ));
-            }
+        match self.lookup_remote_cache(alg, header_kid) {
+            RemoteCacheDecision::Hit(key) => return Ok(key),
+            RemoteCacheDecision::RateLimited(err) => return Err(err),
+            RemoteCacheDecision::NeedsRefresh => {}
         }
 
         match self.fetch_remote_jwks(remote_url).await {
@@ -457,10 +388,60 @@ impl JwksVerifier {
                 match_in_local_and_remote(&self.local_keys, &state.keys, alg, header_kid)
             }
             Err(err) => {
-                self.remote_state.write().last_attempt = Some(Instant::now());
+                let mut state = self.remote_state.write();
+                state.last_attempt = Some(Instant::now());
+                // Graceful stale-key fallback when a TTL-triggered refresh encounters a transient IdP error.
+                if state.fetched_at.is_some() {
+                    if let Ok(key) =
+                        match_in_local_and_remote(&self.local_keys, &state.keys, alg, header_kid)
+                    {
+                        return Ok(key);
+                    }
+                }
                 Err(err)
             }
         }
+    }
+
+    fn lookup_remote_cache(&self, alg: JwsAlg, header_kid: Option<&str>) -> RemoteCacheDecision {
+        let now = Instant::now();
+        let state = self.remote_state.read();
+        let is_fresh = state
+            .fetched_at
+            .is_some_and(|t| now.duration_since(t) < self.cache_ttl);
+
+        if is_fresh {
+            if let Ok(key) =
+                match_in_local_and_remote(&self.local_keys, &state.keys, alg, header_kid)
+            {
+                return RemoteCacheDecision::Hit(key);
+            }
+
+            if state
+                .last_attempt
+                .is_some_and(|t| now.duration_since(t) < self.min_refresh_interval)
+            {
+                return RemoteCacheDecision::RateLimited(IdentityError::InvalidToken(
+                    "no matching signing key found in JWKS (refresh rate-limited)".into(),
+                ));
+            }
+        } else if state
+            .last_attempt
+            .is_some_and(|t| now.duration_since(t) < self.min_refresh_interval)
+        {
+            if state.fetched_at.is_some() {
+                if let Ok(key) =
+                    match_in_local_and_remote(&self.local_keys, &state.keys, alg, header_kid)
+                {
+                    return RemoteCacheDecision::Hit(key);
+                }
+            }
+            return RemoteCacheDecision::RateLimited(IdentityError::InvalidToken(
+                "remote JWKS refresh rate-limited after recent attempt".into(),
+            ));
+        }
+
+        RemoteCacheDecision::NeedsRefresh
     }
 
     async fn fetch_remote_jwks(&self, url: &str) -> Result<Vec<ParsedJwk>, IdentityError> {
@@ -767,6 +748,12 @@ fn validate_jwks_url(raw_url: &str) -> Result<(), IdentityError> {
     Ok(())
 }
 
+enum RemoteCacheDecision {
+    Hit(ParsedPublicKey),
+    RateLimited(IdentityError),
+    NeedsRefresh,
+}
+
 fn parse_jwks_document(jwks: &Value) -> Result<Vec<ParsedJwk>, IdentityError> {
     let obj = jwks
         .as_object()
@@ -780,22 +767,29 @@ fn parse_jwks_document(jwks: &Value) -> Result<Vec<ParsedJwk>, IdentityError> {
     let mut seen_kids: HashSet<(JwsAlg, String)> = HashSet::new();
 
     for jwk_val in keys_arr {
-        let parsed = parse_single_jwk(jwk_val)?;
-        if let Some(ref kid) = parsed.kid {
-            if !seen_kids.insert((parsed.alg, kid.clone())) {
-                return Err(IdentityError::InvalidToken(format!(
-                    "duplicate JWK kid '{kid}' for {:?}",
-                    parsed.alg
-                )));
+        if let Some(parsed) = parse_single_jwk(jwk_val)? {
+            if let Some(ref kid) = parsed.kid {
+                if !seen_kids.insert((parsed.alg, kid.clone())) {
+                    return Err(IdentityError::InvalidToken(format!(
+                        "duplicate JWK kid '{kid}' for {:?}",
+                        parsed.alg
+                    )));
+                }
             }
+            parsed_keys.push(parsed);
         }
-        parsed_keys.push(parsed);
+    }
+
+    if parsed_keys.is_empty() {
+        return Err(IdentityError::InvalidToken(
+            "JWKS document contains no usable ES256 or RS256 signature verification keys".into(),
+        ));
     }
 
     Ok(parsed_keys)
 }
 
-fn parse_single_jwk(jwk: &Value) -> Result<ParsedJwk, IdentityError> {
+fn parse_single_jwk(jwk: &Value) -> Result<Option<ParsedJwk>, IdentityError> {
     let obj = jwk
         .as_object()
         .ok_or_else(|| IdentityError::InvalidToken("JWK entry must be a JSON object".into()))?;
@@ -803,21 +797,25 @@ fn parse_single_jwk(jwk: &Value) -> Result<ParsedJwk, IdentityError> {
     for &field in FORBIDDEN_PRIVATE_JWK_FIELDS {
         if obj.contains_key(field) {
             return Err(IdentityError::InvalidToken(format!(
-                "JWK must not contain private key parameter '{field}'"
+                "JWK must not contain private or symmetric key parameter '{field}'"
             )));
         }
     }
 
-    if let Some(use_val) = obj.get("use") {
-        let key_use = use_val
-            .as_str()
-            .ok_or_else(|| IdentityError::InvalidToken("JWK 'use' must be a string".into()))?;
-        if key_use != "sig" {
-            return Err(IdentityError::InvalidToken(format!(
-                "JWK 'use' must be 'sig', got '{key_use}'"
-            )));
+    let key_use = match obj.get("use") {
+        Some(use_val) => {
+            let s = use_val
+                .as_str()
+                .ok_or_else(|| IdentityError::InvalidToken("JWK 'use' must be a string".into()))?;
+            if s.is_empty() {
+                return Err(IdentityError::InvalidToken(
+                    "JWK 'use' must not be empty".into(),
+                ));
+            }
+            Some(s)
         }
-    }
+        None => None,
+    };
 
     let kid = match obj.get("kid") {
         Some(kid_val) => {
@@ -834,43 +832,53 @@ fn parse_single_jwk(jwk: &Value) -> Result<ParsedJwk, IdentityError> {
         None => None,
     };
 
+    let alg_opt = match obj.get("alg") {
+        Some(alg_val) => {
+            let s = alg_val
+                .as_str()
+                .ok_or_else(|| IdentityError::InvalidToken("JWK 'alg' must be a string".into()))?;
+            if s.is_empty() || s.eq_ignore_ascii_case("none") {
+                return Err(IdentityError::InvalidToken(format!(
+                    "invalid JWK 'alg': '{s}'"
+                )));
+            }
+            Some(s)
+        }
+        None => None,
+    };
+
     let kty = obj
         .get("kty")
         .and_then(Value::as_str)
         .ok_or_else(|| IdentityError::InvalidToken("JWK missing string 'kty'".into()))?;
 
     match kty {
-        "EC" => parse_ec_p256_jwk_entry(obj, kid),
-        "RSA" => parse_rsa_rs256_jwk_entry(obj, kid),
+        "EC" => parse_ec_jwk_entry(obj, kid, key_use, alg_opt),
+        "RSA" => parse_rsa_jwk_entry(obj, kid, key_use, alg_opt),
+        "OKP" => parse_okp_jwk_entry(obj, alg_opt),
+        "oct" => Err(IdentityError::InvalidToken(
+            "symmetric 'oct' JWK is forbidden".into(),
+        )),
         other => Err(IdentityError::InvalidToken(format!(
             "unsupported JWK 'kty': '{other}'"
         ))),
     }
 }
 
-fn parse_ec_p256_jwk_entry(
+fn parse_ec_jwk_entry(
     obj: &Map<String, Value>,
     kid: Option<String>,
-) -> Result<ParsedJwk, IdentityError> {
-    if let Some(alg_val) = obj.get("alg") {
-        let alg = alg_val
-            .as_str()
-            .ok_or_else(|| IdentityError::InvalidToken("JWK 'alg' must be a string".into()))?;
-        if alg != "ES256" {
-            return Err(IdentityError::InvalidToken(format!(
-                "EC P-256 JWK 'alg' must be 'ES256', got '{alg}'"
-            )));
-        }
-    }
-
+    key_use: Option<&str>,
+    alg_opt: Option<&str>,
+) -> Result<Option<ParsedJwk>, IdentityError> {
     let crv = obj
         .get("crv")
         .and_then(Value::as_str)
         .ok_or_else(|| IdentityError::InvalidToken("EC JWK missing string 'crv'".into()))?;
-    if crv != "P-256" {
-        return Err(IdentityError::InvalidToken(format!(
-            "EC JWK 'crv' must be 'P-256', got '{crv}'"
-        )));
+    if crv.is_empty() {
+        return Err(IdentityError::InvalidToken(
+            "EC JWK 'crv' must not be empty".into(),
+        ));
     }
 
     let x_b64 = obj
@@ -882,45 +890,113 @@ fn parse_ec_p256_jwk_entry(
         .and_then(Value::as_str)
         .ok_or_else(|| IdentityError::InvalidToken("EC JWK missing string 'y'".into()))?;
 
-    let x_bytes = decode_b64url_strict(x_b64, "EC JWK 'x'")?;
-    let y_bytes = decode_b64url_strict(y_b64, "EC JWK 'y'")?;
-
-    if x_bytes.len() != EC_P256_COORD_LEN || y_bytes.len() != EC_P256_COORD_LEN {
-        return Err(IdentityError::InvalidToken(format!(
-            "EC P-256 JWK coordinates must each be {EC_P256_COORD_LEN} bytes"
-        )));
+    // Reject cross-family kty/alg contradictions (e.g. EC key claiming RS256/PS256/EdDSA/HS256).
+    if let Some(alg) = alg_opt {
+        let valid_ec_alg =
+            matches!(alg, "ES256" | "ES384" | "ES512" | "ES256K") || alg.starts_with("ECDH-ES");
+        if !valid_ec_alg {
+            return Err(IdentityError::InvalidToken(format!(
+                "EC JWK has incompatible 'alg': '{alg}'"
+            )));
+        }
+        if key_use == Some("sig") && alg.starts_with("ECDH-ES") {
+            return Err(IdentityError::InvalidToken(format!(
+                "EC JWK with 'use: sig' has incompatible key-agreement 'alg': '{alg}'"
+            )));
+        }
     }
 
-    let mut uncompressed = [0u8; EC_P256_UNCOMPRESSED_LEN];
-    uncompressed[0] = 0x04;
-    uncompressed[1..33].copy_from_slice(&x_bytes);
-    uncompressed[33..65].copy_from_slice(&y_bytes);
+    match crv {
+        "P-256" => {
+            if let Some(alg) = alg_opt {
+                if alg != "ES256" && !alg.starts_with("ECDH-ES") {
+                    return Err(IdentityError::InvalidToken(format!(
+                        "EC P-256 JWK has incompatible 'alg': '{alg}'"
+                    )));
+                }
+            }
 
-    let public_key =
-        ParsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, uncompressed).map_err(|_| {
-            IdentityError::InvalidToken(
-                "EC JWK coordinates are not a valid P-256 curve point".into(),
-            )
-        })?;
+            // Always validate P-256 curve point so malformed/off-curve coordinates never slip through.
+            let public_key = parse_ec_p256_public_key_coords(x_b64, y_b64)
+                .map_err(IdentityError::InvalidToken)?;
 
-    Ok(ParsedJwk {
-        alg: JwsAlg::Es256,
-        kid,
-        public_key,
-    })
+            if key_use.is_some_and(|u| u != "sig")
+                || alg_opt.is_some_and(|a| a.starts_with("ECDH-ES"))
+            {
+                return Ok(None);
+            }
+
+            Ok(Some(ParsedJwk {
+                alg: JwsAlg::Es256,
+                kid,
+                public_key,
+            }))
+        }
+        "P-384" => {
+            if let Some(alg) = alg_opt {
+                if alg != "ES384" && !alg.starts_with("ECDH-ES") {
+                    return Err(IdentityError::InvalidToken(format!(
+                        "EC P-384 JWK has incompatible 'alg': '{alg}'"
+                    )));
+                }
+            }
+            decode_b64url_strict(x_b64, "EC JWK 'x'")?;
+            decode_b64url_strict(y_b64, "EC JWK 'y'")?;
+            Ok(None)
+        }
+        "P-521" => {
+            if let Some(alg) = alg_opt {
+                if alg != "ES512" && !alg.starts_with("ECDH-ES") {
+                    return Err(IdentityError::InvalidToken(format!(
+                        "EC P-521 JWK has incompatible 'alg': '{alg}'"
+                    )));
+                }
+            }
+            decode_b64url_strict(x_b64, "EC JWK 'x'")?;
+            decode_b64url_strict(y_b64, "EC JWK 'y'")?;
+            Ok(None)
+        }
+        "secp256k1" => {
+            if let Some(alg) = alg_opt {
+                if alg != "ES256K" {
+                    return Err(IdentityError::InvalidToken(format!(
+                        "EC secp256k1 JWK has incompatible 'alg': '{alg}'"
+                    )));
+                }
+            }
+            decode_b64url_strict(x_b64, "EC JWK 'x'")?;
+            decode_b64url_strict(y_b64, "EC JWK 'y'")?;
+            Ok(None)
+        }
+        other => Err(IdentityError::InvalidToken(format!(
+            "unsupported EC JWK 'crv': '{other}'"
+        ))),
+    }
 }
 
-fn parse_rsa_rs256_jwk_entry(
+fn parse_rsa_jwk_entry(
     obj: &Map<String, Value>,
     kid: Option<String>,
-) -> Result<ParsedJwk, IdentityError> {
-    if let Some(alg_val) = obj.get("alg") {
-        let alg = alg_val
-            .as_str()
-            .ok_or_else(|| IdentityError::InvalidToken("JWK 'alg' must be a string".into()))?;
-        if alg != "RS256" {
+    key_use: Option<&str>,
+    alg_opt: Option<&str>,
+) -> Result<Option<ParsedJwk>, IdentityError> {
+    if let Some(alg) = alg_opt {
+        let is_rsa_sig_alg = matches!(
+            alg,
+            "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512"
+        );
+        let is_rsa_enc_alg = matches!(
+            alg,
+            "RSA-OAEP" | "RSA-OAEP-256" | "RSA-OAEP-384" | "RSA-OAEP-512" | "RSA1_5"
+        );
+        if !is_rsa_sig_alg && !is_rsa_enc_alg {
             return Err(IdentityError::InvalidToken(format!(
-                "RSA JWK 'alg' must be 'RS256', got '{alg}'"
+                "RSA JWK has incompatible 'alg': '{alg}'"
+            )));
+        }
+        if key_use == Some("sig") && is_rsa_enc_alg {
+            return Err(IdentityError::InvalidToken(format!(
+                "RSA JWK with 'use: sig' has incompatible encryption 'alg': '{alg}'"
             )));
         }
     }
@@ -975,28 +1051,55 @@ fn parse_rsa_rs256_jwk_entry(
         .to_parsed_public_key(&RSA_PKCS1_2048_8192_SHA256)
         .map_err(|_| IdentityError::InvalidToken("invalid RSA public key components".into()))?;
 
-    Ok(ParsedJwk {
-        alg: JwsAlg::Rs256,
-        kid,
-        public_key,
-    })
+    if key_use.is_some_and(|u| u != "sig") {
+        return Ok(None);
+    }
+
+    match alg_opt {
+        None | Some("RS256") => Ok(Some(ParsedJwk {
+            alg: JwsAlg::Rs256,
+            kid,
+            public_key,
+        })),
+        Some(_) => Ok(None),
+    }
 }
 
-pub(crate) fn decode_b64url_strict(input: &str, field: &str) -> Result<Vec<u8>, IdentityError> {
-    if input.is_empty() || input.contains('=') {
+fn parse_okp_jwk_entry(
+    obj: &Map<String, Value>,
+    alg_opt: Option<&str>,
+) -> Result<Option<ParsedJwk>, IdentityError> {
+    let crv = obj
+        .get("crv")
+        .and_then(Value::as_str)
+        .ok_or_else(|| IdentityError::InvalidToken("OKP JWK missing string 'crv'".into()))?;
+    if !matches!(crv, "Ed25519" | "Ed448" | "X25519" | "X448") {
         return Err(IdentityError::InvalidToken(format!(
-            "invalid base64url encoding in {field}"
+            "unsupported OKP JWK 'crv': '{crv}'"
         )));
     }
-    let decoded = URL_SAFE_NO_PAD.decode(input).map_err(|_| {
-        IdentityError::InvalidToken(format!("invalid base64url encoding in {field}"))
-    })?;
-    if URL_SAFE_NO_PAD.encode(&decoded) != input {
-        return Err(IdentityError::InvalidToken(format!(
-            "non-canonical base64url encoding in {field}"
-        )));
+
+    let x_b64 = obj
+        .get("x")
+        .and_then(Value::as_str)
+        .ok_or_else(|| IdentityError::InvalidToken("OKP JWK missing string 'x'".into()))?;
+    decode_b64url_strict(x_b64, "OKP JWK 'x'")?;
+
+    if let Some(alg) = alg_opt {
+        let valid_okp_alg =
+            matches!(alg, "EdDSA" | "Ed25519" | "Ed448") || alg.starts_with("ECDH-ES");
+        if !valid_okp_alg {
+            return Err(IdentityError::InvalidToken(format!(
+                "OKP JWK has incompatible 'alg': '{alg}'"
+            )));
+        }
     }
-    Ok(decoded)
+
+    Ok(None)
+}
+
+fn decode_b64url_strict(input: &str, field: &str) -> Result<Vec<u8>, IdentityError> {
+    decode_b64url_strict_raw(input, field).map_err(IdentityError::InvalidToken)
 }
 
 #[cfg(test)]
@@ -1007,6 +1110,8 @@ mod tests {
     use aws_lc_rs::rand::SystemRandom;
     use aws_lc_rs::rsa::{KeyPair as RsaKeyPair, KeySize};
     use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
     use serde_json::json;
     use std::sync::Arc;
     use wiremock::matchers::{method, path};
@@ -1115,6 +1220,28 @@ mod tests {
                 exp: now + 300,
             }
         );
+
+        // RFC 7515 / RFC 9068 media-type prefixed `typ` headers (`application/jwt`, `application/at+jwt`) are accepted.
+        for accepted_typ in [
+            "application/jwt",
+            "application/at+jwt",
+            "APPLICATION/AT+JWT",
+        ] {
+            let media_tok = sign_rs256_jwt(
+                &rsa_key,
+                &json!({"alg": "RS256", "typ": accepted_typ, "kid": "rsa-2048-1"}),
+                &json!({
+                    "iss": "https://idp.example.com",
+                    "sub": "user-42",
+                    "aud": "synapse-gateway",
+                    "exp": now + 300,
+                }),
+            );
+            assert_eq!(
+                verifier.verify_at(&media_tok, now).await.unwrap().sub,
+                "user-42"
+            );
+        }
 
         // Tampered payload with original signature must fail verification.
         let parts: Vec<&str> = token.split('.').collect();
@@ -1327,6 +1454,12 @@ mod tests {
         ));
     }
 
+    async fn advance_clock(duration: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    }
+
     #[tokio::test]
     async fn remote_jwks_wiremock_caching_rotation_and_rate_limiting() {
         let server = MockServer::start().await;
@@ -1346,7 +1479,7 @@ mod tests {
                 allowed_issuers: vec!["https://idp.synapse.local".into()],
                 required_audience: Some("synapse-gateway".into()),
                 cache_ttl: Duration::from_secs(300),
-                min_refresh_interval: Duration::from_millis(120),
+                min_refresh_interval: Duration::from_secs(60),
                 ..JwksVerifierConfig::default()
             })
             .unwrap(),
@@ -1375,8 +1508,8 @@ mod tests {
         }
         assert_eq!(mock_v1.received_requests().await.len(), 1);
 
-        // Rapid unknown-`kid` spam within `min_refresh_interval` MUST NOT hit wiremock at all
-        // because we just fetched < 120ms ago!
+        // Rapid unknown-`kid` spam within `min_refresh_interval` (e.g. +30s < 60s) MUST NOT hit wiremock!
+        advance_clock(Duration::from_secs(30)).await;
         let (tok_unknown, _) = signer_unknown
             .mint_access_token_at(
                 &MintTokenParams {
@@ -1396,17 +1529,29 @@ mod tests {
         }
         assert_eq!(mock_v1.received_requests().await.len(), 1);
 
-        // Swap remote IdP JWKS to rotated `signer_v2`.
+        // Simulate a transient IdP HTTP 503 after `cache_ttl` (300s) expires: the first request
+        // attempts a refresh, observes 503, and MUST gracefully fall back to cached `signer_v1`!
         drop(mock_v1);
+        let mock_503 = Mock::given(method("GET"))
+            .and(path("/.well-known/jwks.json"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount_as_scoped(&server)
+            .await;
+        advance_clock(Duration::from_secs(280)).await; // total +310s >= 300s cache_ttl
+        assert_eq!(verifier.verify_at(&tok_v1, now).await.unwrap().sub, "alice");
+        assert_eq!(mock_503.received_requests().await.len(), 1);
+
+        // Swap remote IdP JWKS to rotated `signer_v2`.
+        drop(mock_503);
         let mock_v2 = Mock::given(method("GET"))
             .and(path("/.well-known/jwks.json"))
             .respond_with(ResponseTemplate::new(200).set_body_json(signer_v2.jwks_json()))
             .mount_as_scoped(&server)
             .await;
 
-        // Wait for `min_refresh_interval` to elapse, then fire 8 concurrent verifications with
-        // rotated key `tok_v2` — coalescing gate MUST perform exactly 1 HTTP fetch!
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Advance past `min_refresh_interval` (61s >= 60s), then fire 8 concurrent verifications
+        // with rotated key `tok_v2` — coalescing gate MUST perform exactly 1 HTTP fetch!
+        advance_clock(Duration::from_secs(61)).await;
 
         let (tok_v2, _) = signer_v2
             .mint_access_token_at(
@@ -1509,13 +1654,18 @@ mod tests {
             Err(IdentityError::InvalidToken(_))
         ));
 
-        // Private key parameter `"d"` or `"use": "enc"` or mismatched `"alg"` MUST be rejected!
+        // Private key parameter `"d"` / `"k"`, zero-usable-key `"use": "enc"`-only JWKS, or
+        // `kty`/`alg` contradictions MUST be rejected!
         for bad_jwk in [
             json!({
                 "kty": "RSA",
                 "n": URL_SAFE_NO_PAD.encode(&n1),
                 "e": URL_SAFE_NO_PAD.encode(&e1),
                 "d": "secret",
+            }),
+            json!({
+                "kty": "oct",
+                "k": URL_SAFE_NO_PAD.encode([7u8; 32]),
             }),
             json!({
                 "kty": "RSA",
@@ -1529,6 +1679,13 @@ mod tests {
                 "n": URL_SAFE_NO_PAD.encode(&n1),
                 "e": URL_SAFE_NO_PAD.encode(&e1),
             }),
+            json!({
+                "kty": "EC",
+                "crv": "P-256",
+                "alg": "RS256",
+                "x": "l8tFrhx-34tV3hRICRDY9zCkDlpBhF42UQUfWVAWBFs",
+                "y": "9VE4jf_Ok_o64zbTTlcuNJajHmt6v9TDVrU0CdvGRDA",
+            }),
         ] {
             assert!(matches!(
                 JwksVerifier::new(JwksVerifierConfig {
@@ -1539,6 +1696,97 @@ mod tests {
                 Err(IdentityError::InvalidToken(_))
             ));
         }
+
+        // Mixed real-world OIDC JWKS (`use: "enc"` + `ES384` + `RS384` + `OKP`/`EdDSA` + valid
+        // `RS256` and `ES256` `"use": "sig"` keys) MUST succeed and verify both RS256 and ES256!
+        let es256_signer = StsSigner::ephemeral("https://idp.example.com").unwrap();
+        let es256_jwk = es256_signer.jwks_json()["keys"][0].clone();
+        let mixed_jwks = json!({
+            "keys": [
+                {
+                    "kty": "RSA",
+                    "use": "enc",
+                    "alg": "RSA-OAEP-256",
+                    "kid": "rsa-enc-1",
+                    "n": URL_SAFE_NO_PAD.encode(&n2),
+                    "e": URL_SAFE_NO_PAD.encode(&e2),
+                },
+                {
+                    "kty": "EC",
+                    "use": "sig",
+                    "crv": "P-384",
+                    "alg": "ES384",
+                    "kid": "ec-384-1",
+                    "x": URL_SAFE_NO_PAD.encode([1u8; 48]),
+                    "y": URL_SAFE_NO_PAD.encode([2u8; 48]),
+                },
+                {
+                    "kty": "RSA",
+                    "use": "sig",
+                    "alg": "RS384",
+                    "kid": "rsa-384-1",
+                    "n": URL_SAFE_NO_PAD.encode(&n2),
+                    "e": URL_SAFE_NO_PAD.encode(&e2),
+                },
+                {
+                    "kty": "OKP",
+                    "use": "sig",
+                    "crv": "Ed25519",
+                    "alg": "EdDSA",
+                    "kid": "ed25519-1",
+                    "x": URL_SAFE_NO_PAD.encode([3u8; 32]),
+                },
+                {
+                    "kty": "RSA",
+                    "use": "sig",
+                    "alg": "RS256",
+                    "kid": "rsa-sig-1",
+                    "n": URL_SAFE_NO_PAD.encode(&n1),
+                    "e": URL_SAFE_NO_PAD.encode(&e1),
+                },
+                es256_jwk,
+            ]
+        });
+
+        let mixed_verifier = JwksVerifier::new(JwksVerifierConfig {
+            local_jwks: Some(mixed_jwks),
+            allowed_issuers: vec!["https://idp.example.com".into()],
+            ..JwksVerifierConfig::default()
+        })
+        .unwrap();
+
+        let rs256_tok = sign_rs256_jwt(
+            &rsa_key_1,
+            &json!({"alg": "RS256", "typ": "JWT", "kid": "rsa-sig-1"}),
+            &json!({
+                "iss": "https://idp.example.com",
+                "sub": "rsa-user",
+                "exp": now + 300,
+            }),
+        );
+        assert_eq!(
+            mixed_verifier.verify_at(&rs256_tok, now).await.unwrap().sub,
+            "rsa-user"
+        );
+
+        let (es256_tok, _) = es256_signer
+            .mint_access_token_at(
+                &MintTokenParams {
+                    sub: "ec-user".into(),
+                    aud: None,
+                    tenant: None,
+                    scopes: vec![],
+                    agent_id: None,
+                    cnf_jkt: None,
+                    ttl_secs: 300,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            mixed_verifier.verify_at(&es256_tok, now).await.unwrap().sub,
+            "ec-user"
+        );
 
         // Oversized (> 256 KiB) remote JWKS response MUST be rejected!
         let server = MockServer::start().await;
