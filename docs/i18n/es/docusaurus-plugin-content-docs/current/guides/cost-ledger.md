@@ -26,6 +26,7 @@ como una factura exacta: lee [Precisión](#accuracy) antes de facturar a cliente
 | Una llamada passthrough de Jev | `passthrough` | `typesafe` y el modelo llamado. |
 | Un bloqueo de escáner de guardrail de entrada (`op = "guard_input"`) | `guard` | `guard` y el nombre del escáner activado (por ejemplo `prompt_injection`); 0 tokens y coste `$0`. |
 | Una comprobación del clasificador Jev de guardrails (`op = "guard_classifier"`) | `guard` | `typesafe` y `classifier.model`. |
+| Una llamada A2A mediante proxy (`POST /a2a/agents/{id}`, `op = "a2a_call"`) | `a2a` | `a2a` y `<id>` (`route = "a2a:<id>"`); 0 tokens y coste `$0`. |
 
 Las peticiones de chat y de embeddings fallidas no escriben ninguna fila: una petición sin
 streaming que falla, una petición con streaming que falla antes de su primer fragmento o una
@@ -47,9 +48,9 @@ El gateway crea la tabla `usage_events` al arrancar, en SQLite y en Postgres:
 | `id` | Id de la fila. |
 | `ts` | Cuándo terminó la petición, en UTC. SQLite lo guarda como texto RFC 3339. |
 | `tenant`, `workspace`, `user_id`, `thread_id`, `message_id` | Atribución a partir de los encabezados de la petición; consulta [Atribución por tenant](tenant-attribution.md). |
-| `route` | La ruta o el alias de embeddings al que llamó el cliente. |
-| `provider`, `model` | El tramo que sirvió la petición, o `guard` / `typesafe` para las filas de guardrails. |
-| `lane` | `standard`, `native`, `jev`, `embedding`, `passthrough` o `guard`. |
+| `route` | La ruta o el alias de embeddings al que llamó el cliente, o `a2a:<id>` en llamadas A2A mediante proxy. |
+| `provider`, `model` | El tramo que sirvió la petición, `a2a` / `<id>` para llamadas A2A, o `guard` / `typesafe` para las filas de guardrails. |
+| `lane` | `standard`, `native`, `jev`, `embedding`, `passthrough`, `a2a` o `guard`. |
 | `input_tokens`, `output_tokens` | Número de tokens informado por el proveedor. |
 | `cost_usd` | Coste calculado a partir de `pricing.toml`. Consulta [Precios](../configuration/pricing.md#how-cost-is-computed). |
 | `request_id` | El id de la petición, compartido por todas las filas que escribe una misma petición. |
@@ -122,8 +123,9 @@ Los destinos Pub/Sub y SNS publican un evento JSON por fila, en camelCase, con e
 valor. `op` indica qué produjo el evento: `chat` para un chat completion o una llamada
 passthrough de Gemini, `embedding`, `route_decision` para una decisión del router Jev,
 `guard_input` para un bloqueo de escáner de guardrail de entrada, `guard_classifier` para una
-comprobación del clasificador Jev de guardrails, o `systemone` para una llamada passthrough de
-Jev. Las tablas de la base de datos no tienen columna `op`.
+comprobación del clasificador Jev de guardrails, `systemone` para una llamada passthrough de
+Jev, o `a2a_call` para una llamada A2A mediante proxy. Las tablas de la base de datos no tienen
+columna `op`.
 
 Cada mensaje lleva también atributos para filtros de suscripción: `EventType`
 (`Ledger.LLMTokensConsumed`), `namespace`, `requestId`, `type`, `provider` y `status`. Los

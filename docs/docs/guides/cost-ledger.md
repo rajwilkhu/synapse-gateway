@@ -24,6 +24,7 @@ exact invoice: read [Accuracy](#accuracy) before billing customers from it.
 | A Jev passthrough call | `passthrough` | `typesafe` and the model called. |
 | An input guardrail scanner block (`op = "guard_input"`) | `guard` | `guard` and the triggered scanner name (e.g. `prompt_injection`); 0 tokens and `$0` cost. |
 | A Jev guardrail classifier check (`op = "guard_classifier"`) | `guard` | `typesafe` and `classifier.model`. |
+| A proxied A2A call (`POST /a2a/agents/{id}`, `op = "a2a_call"`) | `a2a` | `a2a` and `<id>` (`route = "a2a:<id>"`); 0 tokens and `$0` cost. |
 
 Failed chat and embedding requests write no row: a non-streaming request that fails, a
 streaming request that fails before its first chunk, or a request rejected with `400`. Input
@@ -43,9 +44,9 @@ The gateway creates the `usage_events` table on startup, in SQLite and in Postgr
 | `id` | Row id. |
 | `ts` | When the request finished, in UTC. SQLite stores it as RFC 3339 text. |
 | `tenant`, `workspace`, `user_id`, `thread_id`, `message_id` | Attribution from the request headers; see [Tenant attribution](tenant-attribution.md). |
-| `route` | The route or embedding alias the client called. |
-| `provider`, `model` | The leg that served the request, or `guard` / `typesafe` for guardrail rows. |
-| `lane` | `standard`, `native`, `jev`, `embedding`, `passthrough` or `guard`. |
+| `route` | The route or embedding alias the client called, or `a2a:<id>` for proxied A2A calls. |
+| `provider`, `model` | The leg that served the request, `a2a` / `<id>` for A2A calls, or `guard` / `typesafe` for guardrail rows. |
+| `lane` | `standard`, `native`, `jev`, `embedding`, `passthrough`, `a2a` or `guard`. |
 | `input_tokens`, `output_tokens` | Token counts reported by the provider. |
 | `cost_usd` | Cost computed from `pricing.toml`. See [Pricing](../configuration/pricing.md#how-cost-is-computed). |
 | `request_id` | The request id, shared by every row one request writes. |
@@ -114,8 +115,9 @@ The Pub/Sub and SNS sinks publish one JSON event per row, in camelCase, with the
 `workspace`, `user`, `threadId`, `messageId` and `userTaskType` appear only when set. `op`
 says what produced the event: `chat` for a chat completion or a Gemini passthrough call,
 `embedding`, `route_decision` for a Jev router decision, `guard_input` for an input guardrail
-scanner block, `guard_classifier` for a Jev guardrail classifier check, or `systemone` for a
-Jev passthrough call. The database tables have no `op` column.
+scanner block, `guard_classifier` for a Jev guardrail classifier check, `systemone` for a Jev
+passthrough call, or `a2a_call` for a proxied A2A call. The database tables have no `op`
+column.
 
 Each message also carries attributes for subscription filters: `EventType`
 (`Ledger.LLMTokensConsumed`), `namespace`, `requestId`, `type`, `provider` and `status`.

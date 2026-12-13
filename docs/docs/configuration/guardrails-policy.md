@@ -174,7 +174,7 @@ scanners = ["prompt_injection", "secrets", "pii", "isolation_bypass"]
 | `mode` | No | `"block"` | `"block"` (enforce blocks and masks) or `"observe"` (dry-run: never block or mutate, only log and record metrics). See [Modes](#modes). |
 | `action` | No | scanner severity | On a scanner table or classifier question: `"block"`, `"mask"`, or `"log"`. Overrides the scanner's default severity. See [Actions and masking](#actions-and-masking). |
 | `classifier` | No | — | TypeSafe Jev `noul` questions that score the input after span scanners pass. See [Classifier](#classifier). |
-| `output_scanners` | No | `[]` | Ordered list of scanners applied to assistant replies on chat completions. See [Output scanning](#output-scanning). |
+| `output_scanners` | No | `[]` | Ordered list of scanners applied to assistant replies on chat completions and A2A responses on `POST /a2a/agents/{id}`. See [Output scanning](#output-scanning). |
 | `output_holdback_chars` | No | `256` | Number of trailing characters held back while scanning a streamed chat reply (minimum `1`). |
 
 ## Apply a policy to a route
@@ -217,6 +217,7 @@ exists, the lane is not scanned.
 | Gemini passthrough, every action except `countTokens` and `computeTokens` | a route alias: its `policy`; a model id: the `policy` of every route with a `vertex` leg for it; `default` for a route without one | `systemInstruction` text, and for every turn except `model` turns in `contents` (any case) their text parts and the string values of `functionResponse.response`; turns come from `contents` (generation) and `content` (`embedContent`), and each entry of a batch body's `requests` is read the same way; `contents` and `parts` may be arrays or single objects. These fields are read for `generateContent`, `streamGenerateContent`, `embedContent` and `batchEmbedContents`; any other action, such as `predict`, scans every string value in its body except values under `bytesBase64Encoded`, `gcsUri`, `inlineData` and `fileData` | `model` turns, `functionCall`, `inlineData`, `fileData`; the `countTokens` and `computeTokens` actions |
 | `POST /v1/embeddings` | embedding alias `policy`, else `default` | each `input` item on its own | — |
 | `POST /typesafe/v1/systemone` | `default` | the string values of `state` and `questions` | numbers, booleans, keys |
+| `POST /a2a/agents/{id}` | agent `policy`, else `default` | input `TextPart`, structured `DataPart`, `metadata`, and custom string leaves; output agent and artifact `TextPart` and `DataPart` leaves (unary and SSE) | read-only task-control methods (`tasks/get`, `tasks/cancel`, `tasks/resubscribe`, `tasks/pushNotificationConfig/{get,list,delete}`, `agent/authenticatedExtendedCard`), encoded media fields, echoed `user` turns in `result.history` |
 
 Chat scanning runs after the route is found and before a Jev routing decision or any
 provider call. Passthrough and embedding scanning runs before the first leg, once per
@@ -365,8 +366,8 @@ Rewritten leaves:[ "System prompt", "My key is [REDACTED:secrets] and email [RED
   the request leaves; the scan records `outcome = "observe"`.
 - **Response header**: Any request where at least one span was masked carries the response
   header `x-synapse-guard: masked` across chat (buffered and streaming), embeddings, Gemini
-  passthrough, and Jev passthrough. Non-content Gemini actions such as `countTokens` are not
-  scanned and never carry the header.
+  passthrough, Jev passthrough, and `POST /a2a/agents/{id}`. Non-content Gemini actions such as
+  `countTokens` are not scanned and never carry the header.
 - **Jev passthrough masking**: On `POST /typesafe/v1/systemone`, every string value inside
   `state` and `questions` is extracted as a mutable leaf, so `action = "mask"` can redact strings
   in both `state` and `questions`.
@@ -892,6 +893,7 @@ can query blocked requests and classifier spend per tenant:
 | Input scored by a Jev classifier (allowed) | `guard` | `guard_classifier` | `typesafe` / `<jev_model>` | `ok` | Jev's `input_tokens`, `output_tokens` |
 | Input blocked by a Jev classifier | `guard` | `guard_classifier` | `typesafe` / `<jev_model>` | `blocked` | Jev's `input_tokens`, `output_tokens` |
 | Output blocked on a chat completion | `standard` or `native` | `chat` | serving leg's `provider` / `model` | `blocked` | provider's reported tokens |
+| Output blocked on a proxied A2A call | `a2a` | `a2a_call` | `a2a` / `<id>` | `blocked` | `0` input, `0` output |
 
 ## Metrics
 
@@ -902,7 +904,7 @@ can query blocked requests and classifier spend per tenant:
 | `synapse_guard_scan_duration_seconds` | Histogram | `lane`, `direction`, `policy` | Time spent running the policy's scanners and classifier. |
 | `synapse_guard_classifier_score` | Histogram | `policy`, `question` | Every classifier score, from 0 to 1. |
 
-`lane` is `chat`, `passthrough`, `embeddings`, `jev` or `write`. The gateway never emits
+`lane` is `chat`, `passthrough`, `embeddings`, `jev`, `a2a` or `write`. The gateway never emits
 `write`; it is for library users who guard content being written to storage. `direction` is `input`, or `output`
 for [output scanning](#output-scanning), which records one scan per response with the worst
 outcome seen and the total scan time. A stream records it when the reply ends, when it is
