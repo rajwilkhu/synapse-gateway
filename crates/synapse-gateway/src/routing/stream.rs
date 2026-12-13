@@ -431,13 +431,22 @@ mod tests {
             args_fragment: "{\"a\":1}".into(),
         };
         let v = stream_item_to_sse_json(&item, "abc", "m");
-        let tc = &v["choices"][0]["delta"]["tool_calls"][0];
-        assert_eq!(tc["index"], 2);
-        assert_eq!(tc["id"], "call_2");
-        assert_eq!(tc["type"], "function");
-        assert_eq!(tc["function"]["name"], "f");
-        assert_eq!(tc["function"]["arguments"], "{\"a\":1}");
-        assert!(tc.get("thought_signature").is_none());
+        // Full-literal comparison (not per-field spot checks), matching the
+        // strength of the buffered shaper's
+        // `a_tool_call_without_a_signature_is_byte_identical_to_today`: this
+        // proves there is no stray `thought_signature` key, not merely that
+        // one particular lookup of it comes back empty.
+        assert_eq!(
+            v["choices"][0]["delta"],
+            json!({
+                "tool_calls": [{
+                    "index": 2,
+                    "id": "call_2",
+                    "type": "function",
+                    "function": { "name": "f", "arguments": "{\"a\":1}" },
+                }]
+            })
+        );
     }
 
     #[test]
@@ -675,6 +684,25 @@ mod tests {
         });
         let v = acc.to_openai_response("abc", "m");
         assert!(v["choices"][0]["message"]["tool_calls"][0]
+            .get("thought_signature")
+            .is_none());
+    }
+
+    #[test]
+    fn sse_empty_signature_is_not_emitted() {
+        // The SSE shaper's own proof, independent of the buffered shaper's
+        // test above — both happen to share `with_thought_signature`, but
+        // this asserts the SSE path's behavior directly rather than
+        // inferring it from the other shaper.
+        let item = StreamItem::ToolCallDelta {
+            index: 0,
+            id: Some("call_0".into()),
+            name: Some("f".into()),
+            signature: Some("".into()),
+            args_fragment: "{}".into(),
+        };
+        let v = stream_item_to_sse_json(&item, "abc", "m");
+        assert!(v["choices"][0]["delta"]["tool_calls"][0]
             .get("thought_signature")
             .is_none());
     }
