@@ -49,10 +49,26 @@ impl std::fmt::Debug for CompiledRoute {
 /// RAII guard that aborts the background SPIFFE X.509-SVID reload task on drop.
 pub struct SpiffeWatcherGuard(Option<tokio::task::JoinHandle<()>>);
 
+impl std::fmt::Debug for SpiffeWatcherGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpiffeWatcherGuard")
+            .field("active", &self.0.is_some())
+            .finish()
+    }
+}
+
 impl SpiffeWatcherGuard {
-    /// Spawn the periodic SPIFFE SVID reload watcher if SPIFFE mTLS is configured.
-    pub fn spawn(spiffe: Option<&(Arc<SpiffeCredentials>, Duration)>) -> Self {
-        Self(spiffe.map(|(creds, interval)| creds.spawn_watcher(*interval)))
+    /// Spawn the periodic SPIFFE SVID reload watcher if SPIFFE mTLS is configured
+    /// and a Tokio runtime is active (`Handle::try_current()`), returning `None`
+    /// without panicking when called from a synchronous context without a runtime.
+    pub fn spawn(spiffe: Option<&(Arc<SpiffeCredentials>, Duration)>) -> Option<Arc<Self>> {
+        let (creds, interval) = spiffe?;
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let creds = Arc::clone(creds);
+        let interval = *interval;
+        let _enter = handle.enter();
+        let join_handle = creds.spawn_watcher(interval);
+        Some(Arc::new(Self(Some(join_handle))))
     }
 }
 
@@ -178,6 +194,10 @@ impl ProxyBuilder {
 fn build_spiffe_client(
     cfg: &ProxySpiffeConfig,
 ) -> anyhow::Result<(Arc<SpiffeCredentials>, rustls::ClientConfig, Duration)> {
+    if cfg.refresh_secs == 0 {
+        anyhow::bail!("[identity.spiffe] refresh_secs must be >= 1");
+    }
+
     let src = match (&cfg.cert_path, &cfg.key_path, &cfg.bundle_path) {
         (Some(cert), Some(key), Some(bundle)) => SpiffeSourceConfig {
             cert_path: PathBuf::from(cert),
@@ -323,5 +343,21 @@ mod tests {
             err.to_string(),
             "route 'llm' sets auth = \"dpop\" but [identity.dpop] is not configured"
         );
+    }
+
+    #[test]
+    fn spiffe_zero_refresh_secs_fails_fast() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [identity.spiffe]
+            dir = "/var/run/secrets/spiffe.io"
+            refresh_secs = 0
+        "#,
+        )
+        .unwrap();
+        let err = ProxyBuilder::from_config(cfg).build().unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("[identity.spiffe] refresh_secs must be >= 1"));
     }
 }

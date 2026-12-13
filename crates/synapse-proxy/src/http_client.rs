@@ -27,6 +27,7 @@ pub fn build_http_client_with_tls(
         .unwrap_or(120);
 
     let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(connect_secs))
         .timeout(Duration::from_secs(request_secs));
 
@@ -44,6 +45,8 @@ pub fn build_http_client_with_tls(
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn builds_client_with_defaults() {
@@ -59,5 +62,33 @@ mod tests {
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         build_http_client_with_tls(Some(tls)).expect("rustls client");
+    }
+
+    #[tokio::test]
+    async fn does_not_follow_upstream_redirects() {
+        let srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/start"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/target", srv.uri())),
+            )
+            .expect(1)
+            .mount(&srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/target"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&srv)
+            .await;
+
+        let client = build_http_client().expect("client");
+        let resp = client
+            .get(format!("{}/start", srv.uri()))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
     }
 }

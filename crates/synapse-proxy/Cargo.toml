@@ -27,7 +27,7 @@ tower-http = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-tls-manual-roots-no-provider"] }
 rustls = { workspace = true }
 aws-lc-rs = "1"
-base64 = "0.22"
+parking_lot = "0.12"
 url = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }

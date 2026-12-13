@@ -11,7 +11,7 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
-use crate::builder::CompiledRoute;
+use crate::builder::{CompiledRoute, SpiffeWatcherGuard};
 use crate::config::RouteAuth;
 use crate::context::ContextStore;
 use crate::dpop_client::DpopTokenManager;
@@ -42,6 +42,7 @@ pub struct AppState {
     pub shutting_down: Arc<AtomicBool>,
     pub metrics: Arc<crate::metrics::Metrics>,
     pub dpop: Option<Arc<DpopTokenManager>>,
+    pub spiffe_watcher: Option<Arc<SpiffeWatcherGuard>>,
 }
 
 /// Longest `path_prefix` match, then narrow by `methods` (empty = any).
@@ -333,8 +334,8 @@ pub async fn handler(State(state): State<AppState>, req: Request) -> Response {
     };
 
     if resp.status() == StatusCode::UNAUTHORIZED {
-        if let Some((ref dpop_mgr, _)) = dpop_auth {
-            dpop_mgr.invalidate_token(&ctx).await;
+        if let Some((ref dpop_mgr, ref access_token)) = dpop_auth {
+            dpop_mgr.invalidate_token(&ctx, access_token).await;
         }
     }
 

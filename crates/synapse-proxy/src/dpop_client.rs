@@ -2,15 +2,18 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{digest, SHA256};
 use futures::StreamExt;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use synapse_identity::{
     canonical_htu, DpopSigner, IdentityError, TokenExchangeRequest, TokenExchangeResponse,
     GRANT_TYPE_TOKEN_EXCHANGE,
 };
+use url::Url;
 
 use crate::config::ProxyDpopConfig;
 use crate::context::ResolvedContext;
@@ -18,6 +21,7 @@ use crate::metrics::Metrics;
 
 const REFRESH_MARGIN_SECS: u64 = 30;
 const MAX_CACHE_ENTRIES: usize = 1024;
+const MAX_TOKEN_URL_LEN: usize = 4096;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_OAUTH_ERROR_CHARS: usize = 256;
 
@@ -152,6 +156,54 @@ impl TokenCache {
     fn remove(&mut self, key: &TokenCacheKey) {
         self.entries.remove(key);
     }
+
+    fn remove_if_matching(&mut self, key: &TokenCacheKey, rejected_token: &str) {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.access_token == rejected_token)
+        {
+            self.entries.remove(key);
+        }
+    }
+}
+
+type InflightMap = HashMap<TokenCacheKey, Arc<tokio::sync::Mutex<()>>>;
+
+/// RAII handle that removes a per-key `inflight` slot once the last waiter drops it.
+struct InflightSlotGuard<'a> {
+    inflight: &'a Mutex<InflightMap>,
+    key: TokenCacheKey,
+    slot: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<'a> InflightSlotGuard<'a> {
+    fn acquire_slot(inflight: &'a Mutex<InflightMap>, key: TokenCacheKey) -> Self {
+        let slot = {
+            let mut map = inflight.lock();
+            Arc::clone(
+                map.entry(key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        Self {
+            inflight,
+            key,
+            slot,
+        }
+    }
+}
+
+impl Drop for InflightSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.inflight.lock();
+        if let Some(existing) = map.get(&self.key) {
+            // `existing` in `map` (1) + `self.slot` (1) == 2 means no other task holds a clone.
+            if Arc::ptr_eq(existing, &self.slot) && Arc::strong_count(&self.slot) == 2 {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 struct ResolvedTokenParams {
@@ -170,11 +222,12 @@ struct OAuthErrorPayload {
 }
 
 /// Manages an ephemeral in-RAM `ES256` DPoP keypair, bounded sender-constrained
-/// access token cache, RFC 8693 token exchanges, and per-request DPoP proof signing.
+/// access token cache, per-key RFC 8693 token exchanges, and per-request DPoP proof signing.
 pub struct DpopTokenManager {
     signer: DpopSigner,
     config: ProxyDpopConfig,
-    cache: tokio::sync::Mutex<TokenCache>,
+    cache: Mutex<TokenCache>,
+    inflight: Mutex<InflightMap>,
 }
 
 impl fmt::Debug for DpopTokenManager {
@@ -188,15 +241,16 @@ impl fmt::Debug for DpopTokenManager {
 }
 
 impl DpopTokenManager {
-    /// Construct a new [`DpopTokenManager`], validating `config.token_url` with
-    /// [`canonical_htu`] and generating a fresh ephemeral P-256 keypair in RAM.
+    /// Construct a new [`DpopTokenManager`], validating `config.token_url` per
+    /// RFC 6749 §3.2 and RFC 9449 §4.2 and generating a fresh ephemeral P-256 keypair in RAM.
     pub fn new(mut config: ProxyDpopConfig) -> Result<Self, IdentityError> {
-        config.token_url = canonical_htu(&config.token_url)?;
+        config.token_url = validate_token_url(&config.token_url)?;
         let signer = DpopSigner::generate()?;
         Ok(Self {
             signer,
             config,
-            cache: tokio::sync::Mutex::new(TokenCache::default()),
+            cache: Mutex::new(TokenCache::default()),
+            inflight: Mutex::new(HashMap::new()),
         })
     }
 
@@ -205,8 +259,11 @@ impl DpopTokenManager {
         self.signer.jkt()
     }
 
-    /// Return a fresh or cached DPoP-bound access token for `ctx`, coalescing concurrent
-    /// token exchanges under an async mutex.
+    /// Return a fresh or cached DPoP-bound access token for `ctx`.
+    ///
+    /// Fast-path cache reads use a short-lived synchronous lock (never held across `.await`),
+    /// while cache misses coalesce per `TokenCacheKey` so a slow exchange for one tenant
+    /// never blocks other tenants.
     pub async fn get_or_exchange_token(
         &self,
         client: &reqwest::Client,
@@ -214,10 +271,18 @@ impl DpopTokenManager {
         metrics: &Metrics,
     ) -> Result<String, DpopClientError> {
         let resolved = self.resolve_params(ctx);
-        let mut cache = self.cache.lock().await;
 
-        let now = Instant::now();
-        if let Some(cached) = cache.get_fresh(&resolved.key, now) {
+        // 1. Lock-free-across-await fast path.
+        if let Some(cached) = self.cache.lock().get_fresh(&resolved.key, Instant::now()) {
+            return Ok(cached);
+        }
+
+        // 2. Per-key miss coalescing.
+        let slot_guard = InflightSlotGuard::acquire_slot(&self.inflight, resolved.key.clone());
+        let _per_key_lock = slot_guard.slot.lock().await;
+
+        // Re-check cache in case a sibling waiter completed the exchange while we waited.
+        if let Some(cached) = self.cache.lock().get_fresh(&resolved.key, Instant::now()) {
             return Ok(cached);
         }
 
@@ -227,6 +292,7 @@ impl DpopTokenManager {
                 let fetched_at = Instant::now();
                 let lifetime = compute_refresh_lifetime(expires_in);
                 let refresh_at = fetched_at.checked_add(lifetime).unwrap_or(fetched_at);
+                let mut cache = self.cache.lock();
                 if lifetime > Duration::ZERO {
                     cache.insert(
                         resolved.key,
@@ -247,11 +313,13 @@ impl DpopTokenManager {
         }
     }
 
-    /// Evict any cached token for `ctx` (e.g. when an upstream rejects a token with `401`).
-    pub async fn invalidate_token(&self, ctx: &ResolvedContext) {
+    /// Evict the cached token for `ctx` only if it matches `rejected_token` (compare-and-evict),
+    /// ensuring a late `401` from an older token never evicts a freshly minted replacement.
+    pub async fn invalidate_token(&self, ctx: &ResolvedContext, rejected_token: &str) {
         let resolved = self.resolve_params(ctx);
-        let mut cache = self.cache.lock().await;
-        cache.remove(&resolved.key);
+        self.cache
+            .lock()
+            .remove_if_matching(&resolved.key, rejected_token);
     }
 
     /// Sign a fresh single-use RFC 9449 DPoP proof (`htm`, `htu`, `ath`, fresh UUIDv4 `jti`)
@@ -289,6 +357,8 @@ impl DpopTokenManager {
         client: &reqwest::Client,
         resolved: &ResolvedTokenParams,
     ) -> Result<(String, u64), DpopClientError> {
+        // `sign_proof` runs `canonical_htu` internally (stripping any `?query` from `htu`
+        // per RFC 9449 §4.2), while `client.post(&self.config.token_url)` preserves `?query`.
         let proof = self
             .signer
             .sign_proof("POST", &self.config.token_url, None)?;
@@ -344,9 +414,14 @@ impl DpopTokenManager {
             )));
         }
 
-        if token_resp.access_token.trim().is_empty() {
+        if token_resp.access_token.is_empty()
+            || !token_resp
+                .access_token
+                .bytes()
+                .all(|b| b.is_ascii_graphic())
+        {
             return Err(DpopClientError::InvalidResponse(
-                "token endpoint returned empty access_token".into(),
+                "token endpoint returned empty or non-ASCII-graphic access_token".into(),
             ));
         }
 
@@ -358,6 +433,52 @@ impl DpopTokenManager {
 
         Ok((token_resp.access_token, token_resp.expires_in))
     }
+}
+
+/// Validate an OAuth 2.0 token endpoint URI per RFC 6749 §3.2 and RFC 9449 §4.2:
+/// - `http` or `https` scheme
+/// - non-empty host
+/// - no userinfo (`user:pass@`)
+/// - no `#fragment` (RFC 6749 §3.2)
+/// - preserves `?query` for the HTTP POST while ensuring `canonical_htu` succeeds
+fn validate_token_url(raw: &str) -> Result<String, IdentityError> {
+    if raw.is_empty() || raw.len() > MAX_TOKEN_URL_LEN {
+        return Err(IdentityError::InvalidDpop(format!(
+            "DPoP token_url length must be 1..={MAX_TOKEN_URL_LEN} bytes"
+        )));
+    }
+
+    let parsed = Url::parse(raw)
+        .map_err(|e| IdentityError::InvalidDpop(format!("invalid DPoP token_url: {e}")))?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(IdentityError::InvalidDpop(format!(
+            "DPoP token_url scheme must be 'http' or 'https', got '{}'",
+            parsed.scheme()
+        )));
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(IdentityError::InvalidDpop(
+            "DPoP token_url must not contain userinfo".into(),
+        ));
+    }
+
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(IdentityError::InvalidDpop(
+            "DPoP token_url must contain a host".into(),
+        ));
+    }
+
+    if parsed.fragment().is_some() {
+        return Err(IdentityError::InvalidDpop(
+            "DPoP token_url must not contain a URI fragment".into(),
+        ));
+    }
+
+    // Ensure `canonical_htu` also accepts the URI without query/fragment.
+    let _ = canonical_htu(parsed.as_str())?;
+    Ok(parsed.to_string())
 }
 
 fn compute_refresh_lifetime(expires_in: u64) -> Duration {
@@ -429,8 +550,10 @@ async fn read_capped_body(
 mod tests {
     use super::*;
     use crate::context::ContextStore;
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use synapse_identity::DpopVerifier;
+    use wiremock::matchers::{body_string_contains, method, path, query_param};
+    use wiremock::{Mock, MockServer, Request as WiremockRequest, Respond, ResponseTemplate};
 
     fn sample_config(token_url: String) -> ProxyDpopConfig {
         ProxyDpopConfig {
@@ -445,10 +568,66 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_token_url_at_construction() {
+    fn rejects_invalid_or_fragment_token_url_at_construction() {
         let err = DpopTokenManager::new(sample_config("ftp://bad-scheme/oauth/token".into()))
             .unwrap_err();
         assert!(err.to_string().contains("scheme"));
+
+        let err_frag =
+            DpopTokenManager::new(sample_config("https://sts.local/oauth/token#frag".into()))
+                .unwrap_err();
+        assert!(err_frag.to_string().contains("fragment"));
+    }
+
+    #[tokio::test]
+    async fn preserves_token_url_query_on_post_while_stripping_query_from_dpop_htu() {
+        let sts = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(query_param("version", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "at-query-ok",
+                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                "token_type": "DPoP",
+                "expires_in": 300
+            })))
+            .expect(1)
+            .mount(&sts)
+            .await;
+
+        let token_url = format!("{}/oauth/token?version=1", sts.uri());
+        let mgr = DpopTokenManager::new(sample_config(token_url)).unwrap();
+        let client = crate::http_client::build_http_client().unwrap();
+        let (metrics, _reg) = Metrics::new().unwrap();
+        let ctx = ContextStore::new(HashMap::from([("tenant".into(), "acme".into())])).resolve();
+
+        let tok = mgr
+            .get_or_exchange_token(&client, &ctx, &metrics)
+            .await
+            .unwrap();
+        assert_eq!(tok, "at-query-ok");
+
+        let received = sts.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let proof_hdr = received[0]
+            .headers
+            .get("dpop")
+            .expect("DPoP header")
+            .to_str()
+            .unwrap();
+
+        let verifier = DpopVerifier::default();
+        let expected_htu_without_query = format!("{}/oauth/token", sts.uri());
+        let verified = verifier
+            .verify_proof(
+                proof_hdr,
+                "POST",
+                &expected_htu_without_query,
+                None,
+                Some(mgr.jkt()),
+            )
+            .expect("valid RFC 9449 proof with query-stripped htu");
+        assert_eq!(verified.htu, expected_htu_without_query);
     }
 
     #[test]
@@ -490,7 +669,6 @@ mod tests {
         }
 
         assert_eq!(cache.entries.len(), 3);
-        // Earliest-refreshing entry (t-0) should have been evicted.
         assert!(cache
             .get_fresh(
                 &TokenCacheKey {
@@ -515,17 +693,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exchanges_caches_invalidates_and_enforces_response_guards() {
+    async fn compare_and_evict_invalidation_preserves_newer_token() {
+        let seq = Arc::new(AtomicUsize::new(0));
+        struct SeqResponder(Arc<AtomicUsize>);
+        impl Respond for SeqResponder {
+            fn respond(&self, _req: &WiremockRequest) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": format!("token_v{n}"),
+                    "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    "token_type": "DPoP",
+                    "expires_in": 300
+                }))
+            }
+        }
+
         let sts = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "at-1",
-                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
-                "token_type": "DPoP",
-                "expires_in": 300
-            })))
-            .expect(2)
+            .respond_with(SeqResponder(seq.clone()))
             .mount(&sts)
             .await;
 
@@ -533,34 +719,158 @@ mod tests {
             DpopTokenManager::new(sample_config(format!("{}/oauth/token", sts.uri()))).unwrap();
         let client = crate::http_client::build_http_client().unwrap();
         let (metrics, _reg) = Metrics::new().unwrap();
-        let store = ContextStore::new(HashMap::from([
+        let ctx = ContextStore::new(HashMap::from([
             ("tenant".into(), "acme".into()),
             ("user".into(), "alice".into()),
-        ]));
-        let ctx = store.resolve();
+        ]))
+        .resolve();
 
-        let t1 = mgr
+        let v1 = mgr
             .get_or_exchange_token(&client, &ctx, &metrics)
             .await
             .unwrap();
-        let t2 = mgr
-            .get_or_exchange_token(&client, &ctx, &metrics)
-            .await
-            .unwrap();
-        assert_eq!(t1, "at-1");
-        assert_eq!(t2, "at-1");
+        assert_eq!(v1, "token_v1");
 
-        // Invalidate forces a second call to the mock token endpoint.
-        mgr.invalidate_token(&ctx).await;
-        let t3 = mgr
+        // Matching invalidation evicts `token_v1`, causing the next lookup to mint `token_v2`.
+        mgr.invalidate_token(&ctx, "token_v1").await;
+        let v2 = mgr
             .get_or_exchange_token(&client, &ctx, &metrics)
             .await
             .unwrap();
-        assert_eq!(t3, "at-1");
+        assert_eq!(v2, "token_v2");
+        assert_eq!(seq.load(Ordering::SeqCst), 2);
+
+        // Stale invalidation for `token_v1` MUST NOT evict `token_v2`!
+        mgr.invalidate_token(&ctx, "token_v1").await;
+        let still_v2 = mgr
+            .get_or_exchange_token(&client, &ctx, &metrics)
+            .await
+            .unwrap();
+        assert_eq!(still_v2, "token_v2");
+        assert_eq!(seq.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
-    async fn rejects_oversized_or_non_dpop_token_response() {
+    async fn slow_exchange_for_tenant_b_does_not_block_tenant_a_and_coalesces_duplicate_misses() {
+        let b_calls = Arc::new(AtomicUsize::new(0));
+        struct SlowTenantB(Arc<AtomicUsize>);
+        impl Respond for SlowTenantB {
+            fn respond(&self, _req: &WiremockRequest) -> ResponseTemplate {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(350))
+                    .set_body_json(serde_json::json!({
+                        "access_token": "tok-tenant-b",
+                        "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                        "token_type": "DPoP",
+                        "expires_in": 300
+                    }))
+            }
+        }
+
+        let sts = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(body_string_contains("tenant=tenant-b"))
+            .respond_with(SlowTenantB(b_calls.clone()))
+            .mount(&sts)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(body_string_contains("tenant=tenant-a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok-tenant-a",
+                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                "token_type": "DPoP",
+                "expires_in": 300
+            })))
+            .expect(1)
+            .mount(&sts)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(body_string_contains("tenant=tenant-c"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok-tenant-c",
+                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                "token_type": "DPoP",
+                "expires_in": 300
+            })))
+            .expect(1)
+            .mount(&sts)
+            .await;
+
+        let mgr = Arc::new(
+            DpopTokenManager::new(sample_config(format!("{}/oauth/token", sts.uri()))).unwrap(),
+        );
+        let client = crate::http_client::build_http_client().unwrap();
+        let (metrics, _reg) = Metrics::new().unwrap();
+        let metrics = Arc::new(metrics);
+
+        let ctx_a =
+            ContextStore::new(HashMap::from([("tenant".into(), "tenant-a".into())])).resolve();
+        let ctx_b =
+            ContextStore::new(HashMap::from([("tenant".into(), "tenant-b".into())])).resolve();
+        let ctx_c =
+            ContextStore::new(HashMap::from([("tenant".into(), "tenant-c".into())])).resolve();
+
+        // Warm Tenant A cache first.
+        assert_eq!(
+            mgr.get_or_exchange_token(&client, &ctx_a, &metrics)
+                .await
+                .unwrap(),
+            "tok-tenant-a"
+        );
+
+        // Launch two concurrent misses for slow Tenant B (~350ms).
+        let (mgr_b1, client_b1, ctx_b1, m_b1) =
+            (mgr.clone(), client.clone(), ctx_b.clone(), metrics.clone());
+        let b1 = tokio::spawn(async move {
+            mgr_b1
+                .get_or_exchange_token(&client_b1, &ctx_b1, &m_b1)
+                .await
+        });
+        let (mgr_b2, client_b2, ctx_b2, m_b2) =
+            (mgr.clone(), client.clone(), ctx_b.clone(), metrics.clone());
+        let b2 = tokio::spawn(async move {
+            mgr_b2
+                .get_or_exchange_token(&client_b2, &ctx_b2, &m_b2)
+                .await
+        });
+
+        // Give Tenant B's exchange a moment to enter the slow HTTP call.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // While Tenant B is still in flight, Tenant A cached read and Tenant C cold exchange
+        // must both complete well under Tenant B's remaining ~310ms delay!
+        let start_fast = Instant::now();
+        let tok_a = mgr
+            .get_or_exchange_token(&client, &ctx_a, &metrics)
+            .await
+            .unwrap();
+        let tok_c = mgr
+            .get_or_exchange_token(&client, &ctx_c, &metrics)
+            .await
+            .unwrap();
+        assert_eq!(tok_a, "tok-tenant-a");
+        assert_eq!(tok_c, "tok-tenant-c");
+        assert!(
+            start_fast.elapsed() < Duration::from_millis(200),
+            "Tenant A/C blocked behind Tenant B: {:?}",
+            start_fast.elapsed()
+        );
+
+        // Both Tenant B tasks succeed and coalesced into a single HTTP exchange.
+        assert_eq!(b1.await.unwrap().unwrap(), "tok-tenant-b");
+        assert_eq!(b2.await.unwrap().unwrap(), "tok-tenant-b");
+        assert_eq!(b_calls.load(Ordering::SeqCst), 1);
+        assert!(mgr.inflight.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_non_dpop_or_non_ascii_graphic_access_tokens() {
         let sts = MockServer::start().await;
         let huge = "x".repeat(MAX_TOKEN_RESPONSE_BYTES + 1024);
         Mock::given(method("POST"))
@@ -578,6 +888,25 @@ mod tests {
             })))
             .mount(&sts)
             .await;
+
+        for (subpath, bad_tok) in [
+            ("/space", "tok with space"),
+            ("/newline", "tok\ninjected"),
+            ("/tab", "tok\twith\ttab"),
+            ("/nonascii", "tok-é-utf8"),
+            ("/empty", ""),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(subpath))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": bad_tok,
+                    "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    "token_type": "DPoP",
+                    "expires_in": 300
+                })))
+                .mount(&sts)
+                .await;
+        }
 
         let client = crate::http_client::build_http_client().unwrap();
         let (metrics, _reg) = Metrics::new().unwrap();
@@ -599,5 +928,19 @@ mod tests {
         assert!(err_bearer
             .to_string()
             .contains("expected token_type 'DPoP'"));
+
+        for subpath in ["/space", "/newline", "/tab", "/nonascii", "/empty"] {
+            let mgr_bad =
+                DpopTokenManager::new(sample_config(format!("{}{subpath}", sts.uri()))).unwrap();
+            let err_bad = mgr_bad
+                .get_or_exchange_token(&client, &ctx, &metrics)
+                .await
+                .unwrap_err();
+            assert!(
+                err_bad.to_string().contains("non-ASCII-graphic"),
+                "unexpected error for {subpath}: {err_bad}"
+            );
+            assert!(mgr_bad.cache.lock().entries.is_empty());
+        }
     }
 }

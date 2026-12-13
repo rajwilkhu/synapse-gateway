@@ -22,7 +22,7 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::load()?;
     let built = ProxyBuilder::from_config(config).build()?;
-    let _spiffe_watcher = SpiffeWatcherGuard::spawn(built.spiffe.as_ref());
+    let spiffe_watcher = SpiffeWatcherGuard::spawn(built.spiffe.as_ref());
     let (metrics, registry) = Metrics::new()?;
     let http_client = http_client::build_http_client_with_tls(built.client_tls)?;
 
@@ -34,6 +34,7 @@ async fn main() -> anyhow::Result<()> {
         shutting_down: shutting_down.clone(),
         metrics: Arc::new(metrics),
         dpop: built.dpop,
+        spiffe_watcher,
     };
 
     let data = build_router(state);

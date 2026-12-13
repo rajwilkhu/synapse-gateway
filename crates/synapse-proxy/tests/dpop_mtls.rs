@@ -282,7 +282,8 @@ async fn proxy_spiffe_mtls_dpop_token_exchange_and_context_rebind_e2e() {
     );
     let proxy_cfg = Config::from_toml_str(&proxy_toml).unwrap();
     let built = ProxyBuilder::from_config(proxy_cfg).build().unwrap();
-    let _spiffe_watcher = SpiffeWatcherGuard::spawn(built.spiffe.as_ref());
+    let spiffe_watcher = SpiffeWatcherGuard::spawn(built.spiffe.as_ref());
+    assert!(spiffe_watcher.is_some());
     let (metrics, registry) = Metrics::new().unwrap();
     let outbound_client = build_http_client_with_tls(built.client_tls).unwrap();
 
@@ -293,6 +294,7 @@ async fn proxy_spiffe_mtls_dpop_token_exchange_and_context_rebind_e2e() {
         shutting_down: Arc::new(AtomicBool::new(false)),
         metrics: Arc::new(metrics),
         dpop: built.dpop,
+        spiffe_watcher,
     };
 
     let data_app = build_router(state);
@@ -435,8 +437,9 @@ async fn build_router_from_config_works_with_spiffe_and_dpop_and_recovers_after_
     let db_path = tmp.path().join("rotation-ledger.db");
     let sqlite_dsn = format!("sqlite://{}?mode=rwc", db_path.display());
 
-    // Boot two independent Strict-mode gateway instances with distinct ephemeral STS signing keys.
-    let (gw_app_1, gw_tls_1, _) = build_strict_gateway_with_sqlite(
+    // Boot gateway 1 using HTTP/1.1 ALPN so closed idle sockets are deterministically
+    // discarded on checkout with zero pooled-H2 race window.
+    let (gw_app_1, mut gw_tls_1, _) = build_strict_gateway_with_sqlite(
         &upstream_llm.uri(),
         &sqlite_dsn,
         &gw_svid_dir,
@@ -444,6 +447,11 @@ async fn build_router_from_config_works_with_spiffe_and_dpop_and_recovers_after_
         vec!["spiffe://acme.internal/*".to_string()],
     )
     .await;
+    {
+        let mut sc1 = (*gw_tls_1.tls_config).clone();
+        sc1.alpn_protocols = vec![b"http/1.1".to_vec()];
+        gw_tls_1.tls_config = Arc::new(sc1);
+    }
     let gw_listener_1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr_1 = gw_listener_1.local_addr().unwrap();
     let (gw_stop_tx_1, gw_stop_rx_1) = oneshot::channel::<()>();
@@ -465,14 +473,6 @@ async fn build_router_from_config_works_with_spiffe_and_dpop_and_recovers_after_
     .await;
     let gw_listener_2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr_2 = gw_listener_2.local_addr().unwrap();
-    let (gw_stop_tx_2, gw_stop_rx_2) = oneshot::channel::<()>();
-    let gw_task_2 = tokio::spawn(async move {
-        serve_tls_with_shutdown(gw_listener_2, gw_tls_2, gw_app_2, async {
-            let _ = gw_stop_rx_2.await;
-        })
-        .await
-        .unwrap();
-    });
 
     // Raw TCP L4 switchable relay (preserves end-to-end SPIFFE mTLS while allowing clean
     // connection teardown when switching from gateway 1 to gateway 2).
@@ -542,11 +542,27 @@ async fn build_router_from_config_works_with_spiffe_and_dpop_and_recovers_after_
         .unwrap();
     assert_eq!(r1.status(), reqwest::StatusCode::OK);
 
-    // Switch L4 target to gateway 2 and sever existing pooled connections to gateway 1.
-    active_backend.store(gw_addr_2.port(), std::sync::atomic::Ordering::SeqCst);
-    for h in conn_handles.lock().unwrap().drain(..) {
+    // Shut down gateway 1 cleanly, drain and await all aborted relay handles so EOF is
+    // delivered, then start gateway 2 and switch the L4 target before sending `r2`.
+    let _ = gw_stop_tx_1.send(());
+    gw_task_1.await.unwrap();
+
+    let old_handles: Vec<_> = conn_handles.lock().unwrap().drain(..).collect();
+    for h in old_handles {
         h.abort();
+        let _ = h.await;
     }
+
+    let (gw_stop_tx_2, gw_stop_rx_2) = oneshot::channel::<()>();
+    let gw_task_2 = tokio::spawn(async move {
+        serve_tls_with_shutdown(gw_listener_2, gw_tls_2, gw_app_2, async {
+            let _ = gw_stop_rx_2.await;
+        })
+        .await
+        .unwrap();
+    });
+    active_backend.store(gw_addr_2.port(), std::sync::atomic::Ordering::SeqCst);
+    tokio::task::yield_now().await;
 
     // Cached token from gateway 1 gets 401 from gateway 2 -> proxy invalidates cached token.
     let r2 = client
@@ -567,13 +583,15 @@ async fn build_router_from_config_works_with_spiffe_and_dpop_and_recovers_after_
     assert_eq!(r3.status(), reqwest::StatusCode::OK);
 
     proxy_task.abort();
+    let _ = proxy_task.await;
     relay_task.abort();
-    for h in conn_handles.lock().unwrap().drain(..) {
+    let _ = relay_task.await;
+    let remaining_handles: Vec<_> = conn_handles.lock().unwrap().drain(..).collect();
+    for h in remaining_handles {
         h.abort();
+        let _ = h.await;
     }
-    let _ = gw_stop_tx_1.send(());
     let _ = gw_stop_tx_2.send(());
-    gw_task_1.await.unwrap();
     gw_task_2.await.unwrap();
 }
 
@@ -629,4 +647,22 @@ fn fail_fast_config_validation_for_dpop_and_spiffe() {
         .build()
         .unwrap_err();
     assert!(err_spiffe.to_string().contains("[identity.spiffe]"));
+
+    // 4. Calling `build_router_from_config` with SPIFFE enabled outside a Tokio runtime
+    // succeeds cleanly without panicking.
+    let tmp = TempDir::new().unwrap();
+    let pki = TestSpiffeCa::generate("acme.internal");
+    let svid_dir = tmp.path().join("sync-svid");
+    pki.write_svid_dir(&svid_dir, "spiffe://acme.internal/ns/agents/sa/sync-test");
+
+    let sync_cfg = Config::from_toml_str(&format!(
+        r#"
+        [identity.spiffe]
+        dir = "{}"
+        "#,
+        svid_dir.display()
+    ))
+    .unwrap();
+    let _router = build_router_from_config(ProxyBuilder::from_config(sync_cfg))
+        .expect("sync build_router_from_config with SPIFFE should not panic");
 }
