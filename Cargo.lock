@@ -4199,7 +4199,7 @@ version = "1.0.0"
 
 [[package]]
 name = "synapse-gateway"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "async-trait",
