@@ -20,6 +20,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 backon = "1.5"
+url = "2"
 
 [dev-dependencies]
 http-body-util = "0.1"

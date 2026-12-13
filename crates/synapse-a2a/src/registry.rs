@@ -10,7 +10,28 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+
+/// Normalize an optional guardrail policy name: trims surrounding whitespace
+/// and collapses empty/whitespace-only strings to `None`.
+pub(crate) fn normalize_policy(policy: Option<String>) -> Option<String> {
+    policy.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+pub(crate) fn deserialize_policy<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(normalize_policy)
+}
 
 /// A single registered A2A agent, including its agent-card JSON.
 #[derive(Debug, Clone)]
@@ -22,6 +43,7 @@ pub struct RegisteredA2aAgent {
     pub card_url: String,
     pub tags: Vec<String>,
     pub card: Value,
+    pub policy: Option<String>,
     expires_at: Option<Instant>,
 }
 
@@ -36,6 +58,7 @@ pub struct A2aRegistration {
     pub tags: Vec<String>,
     pub card: Value,
     pub ttl: Option<Duration>,
+    pub policy: Option<String>,
 }
 
 /// Registry of A2A agents, keyed by id. Registration is insert-only:
@@ -69,6 +92,7 @@ impl A2aRegistry {
                 card_url: reg.card_url,
                 tags: reg.tags,
                 card: reg.card,
+                policy: normalize_policy(reg.policy),
                 expires_at: expiry_from_ttl(reg.ttl),
             },
         );
@@ -141,6 +165,7 @@ mod tests {
             tags: vec![],
             card: serde_json::json!({}),
             ttl,
+            policy: None,
         }));
     }
 
@@ -157,11 +182,14 @@ mod tests {
             tags: vec!["ghg".into()],
             card,
             ttl: None,
+            policy: Some("strict-pii".into()),
         }));
+        let resolved = r.resolve("ghg-emissions");
         assert_eq!(
-            r.resolve("ghg-emissions").map(|a| a.endpoint_url.clone()),
+            resolved.as_ref().map(|a| a.endpoint_url.clone()),
             Some("http://ploutonion/a2a/agents/ghg-emissions".into())
         );
+        assert_eq!(resolved.and_then(|a| a.policy), Some("strict-pii".into()));
         assert_eq!(r.list().len(), 1);
     }
 
@@ -183,6 +211,7 @@ mod tests {
             tags: vec![],
             card: serde_json::json!({"v": 1}),
             ttl: None,
+            policy: None,
         }));
         assert!(!r.try_register(A2aRegistration {
             id: "ghg".into(),
@@ -193,6 +222,7 @@ mod tests {
             tags: vec![],
             card: serde_json::json!({"v": 2}),
             ttl: None,
+            policy: Some("other".into()),
         }));
         let agent = r.resolve("ghg").unwrap();
         assert_eq!(agent.endpoint_url, "http://old/a2a");

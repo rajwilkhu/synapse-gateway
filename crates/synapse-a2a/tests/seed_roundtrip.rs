@@ -41,6 +41,7 @@ async fn seed_then_admin_add_both_in_catalog() {
         card_url: format!("{}/ghg-card.json", server.uri()),
         tags: vec!["ghg".into()],
         ttl_seconds: None,
+        policy: Some("strict-ghg".into()),
     };
     seed_agents(&registry, &[seeded], &client).await.unwrap();
 
@@ -60,7 +61,8 @@ async fn seed_then_admin_add_both_in_catalog() {
             "url": "http://ploutonion/a2a/agents/waste-tracker",
             "version": "1.0",
             "skills": []
-        }
+        },
+        "policy": "   "
     })
     .to_string();
     let resp = admin
@@ -120,6 +122,14 @@ async fn seed_then_admin_add_both_in_catalog() {
     assert_eq!(
         registry.resolve("ghg-emissions").unwrap().name,
         "GHG Emissions"
+    );
+    assert_eq!(
+        registry.resolve("ghg-emissions").and_then(|a| a.policy),
+        Some("strict-ghg".into())
+    );
+    assert_eq!(
+        registry.resolve("waste-tracker").and_then(|a| a.policy),
+        None
     );
 
     let _ = parse_seed_toml("").unwrap();

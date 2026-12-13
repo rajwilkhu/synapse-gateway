@@ -16,6 +16,12 @@ pub struct RegisterA2aAgentRequest {
     pub card: Value,
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::registry::deserialize_policy"
+    )]
+    pub policy: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
