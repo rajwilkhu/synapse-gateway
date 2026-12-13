@@ -37,7 +37,7 @@ ttl_seconds = 86400
 and `policy` are optional:
 
 - `id` must be 1 to 128 ASCII characters from `[A-Za-z0-9._-]`, and cannot be `.` or `..`. An
-  entry with an invalid `id` is skipped with a warning during seeding.
+  entry in `a2a.toml` with an invalid `id` fails TOML parsing and stops gateway startup.
 - `policy` names the guardrail policy from `guardrails.toml` used to screen requests and
   responses on `POST /a2a/agents/{id}`. Surrounding whitespace is trimmed, and an omitted or
   blank `policy` falls back to `"default"` when proxied.
@@ -50,22 +50,21 @@ discovery responses to point at `{gateway}/a2a/agents/{id}`. Every key is descri
 ## What happens at startup
 
 - **No file:** the registry starts empty and the gateway logs that it found no seed file.
-- **A file that can't be read or parsed:** the gateway doesn't start.
+- **A file that can't be read or parsed (including an invalid agent `id`):** the gateway doesn't
+  start.
 - **Undefined `policy` under `SYNAPSE_GUARDRAILS=required`:** before fetching any cards, the
   gateway checks every explicit `policy` in `a2a.toml` against `guardrails.toml`. If the
   guardrails file is missing or doesn't define a named policy, the gateway refuses to start
   (under `SYNAPSE_GUARDRAILS=optional`, it logs a warning instead).
 - **Otherwise,** the gateway handles the agents one after another, before it starts serving:
-  1. If `id` fails validation (`1..=128` `[A-Za-z0-9._-]` characters, not `.` or `..`), the
-     entry is skipped with a warning before any HTTP call is made.
-  2. It fetches the card with `GET card_url`, allowing 15 seconds per attempt.
-  3. Connection errors, timeouts, `5xx` and `429` responses are retried up to twice, with
+  1. It fetches the card with `GET card_url`, allowing 15 seconds per attempt.
+  2. Connection errors, timeouts, `5xx` and `429` responses are retried up to twice, with
      exponential backoff starting at 200 ms. Any other non-`2xx` status, or a body that
      isn't JSON, fails at once.
-  4. If the card can't be fetched, the agent is skipped with a warning and the gateway
+  3. If the card can't be fetched, the agent is skipped with a warning and the gateway
      carries on without it. An agent host that is still starting can't stop the gateway
      from coming up.
-  5. Otherwise the agent is registered with the fetched card.
+  4. Otherwise the agent is registered with the fetched card.
 
 The card is fetched once. The registry doesn't refresh it later, so an agent whose card
 changes needs a gateway restart, or a `DELETE` and `POST` through the

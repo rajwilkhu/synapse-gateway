@@ -92,12 +92,11 @@ gestionando tanto respuestas JSON unarias (`message/send`, `tasks/send`, `tasks/
 `Accept: text/event-stream`).
 
 - **Sobre y límites:** el cuerpo debe ser un único objeto JSON-RPC 2.0 (`"jsonrpc": "2.0"`,
-  `"method"` no vacío de hasta 128 bytes e `"id"` opcional de tipo string, número o null). Los
+  `"method"` no vacío de hasta 128 bytes, `"id"` opcional de tipo string, número o null,
+  `"params"` opcional de tipo objeto, array o null y ninguna otra clave de nivel superior). Los
   cuerpos de petición y respuesta unaria tienen un límite de `16 MiB`; cada trama SSE individual
   tiene un límite de `4 MiB` con un tiempo máximo total de stream de `3600s`. Nunca se siguen
-  redirecciones HTTP del agente de origen. Un `{id}` desconocido o caducado devuelve `404` con el
-  error JSON-RPC `-32004`; un agente inalcanzable o una respuesta que supere el límite devuelve
-  `502` con `-32003` (o un evento SSE terminal `-32003` una vez iniciado el stream).
+  redirecciones HTTP del agente de origen.
 - **Encabezados de identidad verificada:** antes de reenviar la petición se eliminan los
   encabezados entrantes `Authorization`, `DPoP`, `Cookie`, los encabezados salto a salto
   (hop-by-hop) y cualquier `x-synapse-*` enviado por el cliente. El gateway sella encabezados
@@ -108,7 +107,7 @@ gestionando tanto respuestas JSON unarias (`message/send`, `tasks/send`, `tasks/
   - **Entrada (`scanners` + `classifier`):** revisa las hojas de texto y datos estructurados en
     `params.message.parts` (`TextPart` y `DataPart`), `metadata` y parámetros personalizados,
     omitiendo campos multimedia codificados y métodos de control de solo lectura (`tasks/get`,
-    `tasks/cancel`, `tasks/resubscribe`, lecturas de configuración de notificaciones push y
+    `tasks/cancel`, `tasks/resubscribe`, `tasks/pushNotificationConfig/{get,list,delete}` y
     `agent/authenticatedExtendedCard`). El enmascaramiento (`mask`) reescribe las coincidencias
     in situ antes de reenviar y añade `x-synapse-guard: masked` a la respuesta. Un bloqueo detiene
     la llamada antes de contactar con el agente y devuelve HTTP `400` con
@@ -120,6 +119,19 @@ gestionando tanto respuestas JSON unarias (`message/send`, `tasks/send`, `tasks/
     streams cuya entrada también fue enmascarada). Un bloqueo en una respuesta unaria devuelve
     HTTP `200` con `x-synapse-guard: blocked` y un error JSON-RPC `-32001`; en un stream SSE
     emite un evento terminal JSON-RPC `-32001` y cierra el stream.
+
+Respuestas de error JSON-RPC 2.0 generadas por el gateway en `POST /a2a/agents/{id}`:
+
+| Estado HTTP | `code` JSON-RPC | Cuándo |
+|---|---|---|
+| `400 Bad Request` | `-32700` | JSON mal formado (`Parse error`). |
+| `400 Bad Request` | `-32600` | Segmento de path `{id}` no válido, o sobre JSON-RPC 2.0 de petición única no válido (como un array por lotes, falta de `"jsonrpc": "2.0"`, `id`/`method`/`params` no válidos o campos desconocidos de nivel superior). |
+| `413 Payload Too Large` | `-32600` | El cuerpo de la petición supera `16 MiB`. |
+| `404 Not Found` | `-32004` | El `id` del agente es desconocido o ha caducado. |
+| `400 Bad Request` | `-32001` | La política de guardrails de entrada bloqueó la petición (`x-synapse-guard: blocked`). |
+| `200 OK` / evento SSE | `-32001` | La política de guardrails de salida bloqueó una respuesta unaria (`200 OK` + `x-synapse-guard: blocked`) o una respuesta en streaming (trama SSE terminal `-32001`). |
+| `503 Service Unavailable` | `-32002` | Clasificador de guardrails no disponible con `on_error = "block"`. |
+| `502 Bad Gateway` / evento SSE | `-32003` | Agente de origen inalcanzable, respuesta unaria superior a `16 MiB` o trama SSE superior a `4 MiB` (trama SSE terminal `-32003`). |
 
 Ejemplo de respuesta de error por política de contenido (`-32001`):
 

@@ -55,12 +55,13 @@ async fn app() -> anyhow::Result<axum::Router> {
   - Leave `public_base_url: None` to derive `{scheme}://{authority}` per request from a strictly
     validated `Host` header (or request URI authority). Insert `A2aHttpsExtension` into request
     extensions on TLS connections, or set `default_https: true`, so derived URLs use `https://`.
-- `seed_from_path` returns an error if the file is missing, can't be read or isn't valid TOML;
-  check that the file exists first, as the gateway does. Agents with an invalid `id` or whose
-  card can't be fetched are skipped, as described in
-  [Static seed](./static-seed.md#what-happens-at-startup).
+- `parse_seed_toml` and `seed_from_path` return an error (`Err`) if the file is missing, can't be
+  read, isn't valid TOML, or contains an agent with an invalid `id`; check that the file exists
+  first, as the gateway does. Agents whose `card_url` can't be fetched (or duplicate `id`s) are
+  logged and skipped, as described in [Static seed](./static-seed.md#what-happens-at-startup).
 - To seed from agents you already have in memory, call `seed_agents` with a slice of
-  `A2aSeedAgent` and your own `reqwest::Client`.
+  `A2aSeedAgent` and your own `reqwest::Client` (`seed_agents` skips entries with an invalid `id`
+  with a warning instead of returning an error).
 
 ## Register agents in code
 

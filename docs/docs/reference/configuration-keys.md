@@ -113,7 +113,7 @@ Named guardrail policies. See [Guardrails policy](../configuration/guardrails-po
 | `scanners` | array | Yes | — | Input scanner names, or scanner tables. Use `[]` for no input span scanning. |
 | `mode` | string | No | `"block"` | `"block"` (enforce blocks and masks) or `"observe"` (dry-run). |
 | `classifier` | table | No | — | TypeSafe Jev `noul` classifier table. See [Classifier](#guardrailsnameclassifier). |
-| `output_scanners` | array | No | `[]` | Output scanner names or tables applied to assistant replies on chat completions. |
+| `output_scanners` | array | No | `[]` | Output scanner names or tables applied to assistant replies on chat completions and A2A responses on `POST /a2a/agents/{id}`. |
 | `output_holdback_chars` | integer | No | `256` | Characters held back while scanning streamed chat replies (minimum `1`). |
 
 ### Scanner table
@@ -185,8 +185,9 @@ policy = "default"
 ```
 
 Under `SYNAPSE_GUARDRAILS=required`, any explicit `policy` must exist in `guardrails.toml` or the
-gateway refuses to start. At startup the gateway fetches each agent's card from `card_url`, with a
-15-second timeout. Connection errors, `5xx` and `429` responses are retried twice with backoff. An
-agent with an invalid `id` or whose card can't be fetched is logged and skipped, and the gateway
-starts without it; a duplicate `id` is also skipped. The registry and its endpoints are described
-in [A2A agent registry](./http-api.md#a2a-agent-registry).
+gateway refuses to start; an invalid agent `id` in `a2a.toml` also stops startup. At startup the
+gateway fetches each agent's card from `card_url`, with a 15-second timeout. Connection errors,
+`5xx` and `429` responses are retried twice with backoff. An agent whose `card_url` is
+unreachable or invalid is logged and skipped, and the gateway starts without it; a duplicate `id`
+is also logged and skipped. The registry and its endpoints are described in
+[A2A agent registry](./http-api.md#a2a-agent-registry).

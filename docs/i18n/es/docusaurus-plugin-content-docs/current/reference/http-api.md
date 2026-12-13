@@ -67,7 +67,7 @@ Las respuestas de los chat completions llevan el informe de enrutamiento.
 | `x-synapse-tier-decided` | El nivel que eligió Jev, cuando sirvió otro nivel. |
 | `x-synapse-reasoning-effort` | El esfuerzo del tramo que sirvió, o `client` cuando la petición fijó el suyo. |
 | `x-synapse-routing-degraded` | `timeout`, `error`, `low_confidence` o `jev_unavailable`. |
-| `x-synapse-guard` | `masked` cuando una política de guardrails reescribió texto de la petición. Aparece en chat completions (con o sin streaming), embeddings, el passthrough de Gemini y el passthrough de Jev. En una chat completion sin streaming, también `masked` cuando el escaneo de salida reescribió la respuesta, y `blocked` cuando la bloqueó. Consulta [Acciones y enmascaramiento](../configuration/guardrails-policy.md#actions-and-masking) y [Escaneo de salida](../configuration/guardrails-policy.md#output-scanning). |
+| `x-synapse-guard` | `masked` cuando una política de guardrails reescribió texto de la petición. Aparece en chat completions (con o sin streaming), embeddings, el passthrough de Gemini, el passthrough de Jev y `POST /a2a/agents/{id}`. En una chat completion sin streaming o en una respuesta unaria de `POST /a2a/agents/{id}`, también `masked` cuando el escaneo de salida reescribió la respuesta, y `blocked` cuando la bloqueó (`POST /a2a/agents/{id}` también fija `blocked` en un bloqueo de entrada `400`). Consulta [Acciones y enmascaramiento](../configuration/guardrails-policy.md#actions-and-masking) y [Escaneo de salida](../configuration/guardrails-policy.md#output-scanning). |
 
 ## Errores {#errors}
 
@@ -97,7 +97,9 @@ El `message` es legible para personas y puede cambiar entre versiones; para dist
 usa `code`. Un cuerpo que no es JSON válido, o que no encaja con el esquema del endpoint, se
 rechaza antes de llegar al gateway, con un mensaje de texto plano en lugar de esta forma: `400`
 para JSON mal formado, `415` sin un encabezado `Content-Type: application/json`, y `422` para un
-campo que falta o tiene un tipo incorrecto. Los cuerpos de más de 2 MB se rechazan con `413`.
+campo que falta o tiene un tipo incorrecto. Los cuerpos de más de 2 MB se rechazan con `413`
+(`POST /a2a/agents/{id}` admite en cambio hasta `16 MiB` y devuelve sobres de error JSON-RPC 2.0;
+consulta [`POST /a2a/agents/{id}`](#post-a2aagentsid)).
 
 Los endpoints passthrough devuelven el estado y el cuerpo del proveedor sin cambios cuando el
 proveedor responde. Consulta [Passthrough de Gemini](#gemini-passthrough) y
@@ -340,15 +342,25 @@ stream SSE `text/event-stream` (límite de `4 MiB` por trama, tiempo máximo de 
   `x-synapse-user` y `x-synapse-agent-id` en la llamada al agente.
 - Revisa las cargas `TextPart` y `DataPart` estructuradas de entrada y salida bajo la `policy` del
   agente (por defecto `"default"`, `lane="a2a"`), omitiendo los métodos de control de solo lectura
-  (`tasks/get`, `tasks/cancel`, `tasks/resubscribe`, lecturas de configuración de notificaciones
-  push y `agent/authenticatedExtendedCard`) y los turnos `"user"` repetidos en `result.history`.
-- Enmascara las coincidencias in situ (`x-synapse-guard: masked`). Bloquea las coincidencias de
-  entrada con HTTP `400` y JSON-RPC `-32001` (`x-synapse-guard: blocked`), las de salida unaria
-  con HTTP `200` y JSON-RPC `-32001` (`x-synapse-guard: blocked`), y las de salida en streaming
-  con un evento SSE terminal JSON-RPC `-32001`.
-- Un `{id}` desconocido o caducado devuelve `404` (`-32004`); los fallos de transporte o exceso de
-  tamaño del agente devuelven `502` (`-32003`). Registra métricas `synapse_a2a_*` y una fila
-  `a2a_call` en el registro de costes. Consulta
+  (`tasks/get`, `tasks/cancel`, `tasks/resubscribe`,
+  `tasks/pushNotificationConfig/{get,list,delete}` y `agent/authenticatedExtendedCard`) y los
+  turnos `"user"` repetidos en `result.history`.
+- Enmascara las coincidencias in situ (`x-synapse-guard: masked`).
+- Devuelve sobres de error JSON-RPC 2.0 en caso de fallo:
+  - `400 Bad Request` + `-32700` (`Parse error`) en JSON mal formado.
+  - `400 Bad Request` + `-32600` (`Invalid Request`) en un segmento de path `{id}` no válido o un
+    sobre JSON-RPC 2.0 de petición única no válido (array por lotes, falta de `"2.0"`,
+    `id`/`method`/`params` no válidos o campos desconocidos de nivel superior).
+  - `413 Payload Too Large` + `-32600` cuando el cuerpo de la petición supera `16 MiB`.
+  - `404 Not Found` + `-32004` cuando el `id` del agente es desconocido o ha caducado.
+  - `400 Bad Request` (`x-synapse-guard: blocked`) + `-32001` en bloqueo por política de entrada;
+    `200 OK` (`x-synapse-guard: blocked`) + `-32001` en bloqueo de salida unaria; trama SSE
+    terminal `-32001` en bloqueo de salida en streaming.
+  - `503 Service Unavailable` + `-32002` cuando un clasificador de guardrails no está disponible
+    con `on_error = "block"`.
+  - `502 Bad Gateway` + `-32003` cuando el agente de origen es inalcanzable, supera `16 MiB`
+    (unario) o emite una trama SSE `> 4 MiB` (trama SSE terminal `-32003`).
+- Registra métricas `synapse_a2a_*` y una fila `a2a_call` en el registro de costes. Consulta
   [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
 
 ## Métricas {#metrics}

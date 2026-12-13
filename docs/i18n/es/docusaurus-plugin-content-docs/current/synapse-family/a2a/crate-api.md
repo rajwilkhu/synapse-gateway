@@ -59,12 +59,14 @@ async fn app() -> anyhow::Result<axum::Router> {
     de un encabezado `Host` estrictamente validado (o la autoridad de la URI). Inserta
     `A2aHttpsExtension` en las extensiones de la petición en conexiones TLS, o fija
     `default_https: true`, para que las URLs derivadas usen `https://`.
-- `seed_from_path` devuelve un error si el archivo no existe, no se puede leer o no es TOML
-  válido; comprueba primero que el archivo existe, como hace el gateway. Los agentes con un `id`
-  no válido o cuya agent card no se puede obtener se omiten, como se describe en
+- `parse_seed_toml` y `seed_from_path` devuelven un error (`Err`) si el archivo no existe, no se
+  puede leer, no es TOML válido o contiene algún agente con un `id` no válido; comprueba primero
+  que el archivo existe, como hace el gateway. Los agentes cuya `card_url` no se puede obtener (o
+  con `id` duplicados) se registran en el log y se omiten, como se describe en
   [Semilla estática](./static-seed.md#what-happens-at-startup).
 - Para sembrar a partir de agentes que ya tienes en memoria, llama a `seed_agents` con un slice
-  de `A2aSeedAgent` y tu propio `reqwest::Client`.
+  de `A2aSeedAgent` y tu propio `reqwest::Client` (`seed_agents` omite las entradas con un `id`
+  no válido con un aviso en lugar de devolver un error).
 
 ## Registrar agentes desde código {#register-agents-in-code}
 

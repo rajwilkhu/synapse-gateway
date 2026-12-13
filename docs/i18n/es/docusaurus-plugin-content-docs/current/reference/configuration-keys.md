@@ -116,7 +116,7 @@ Políticas de guardrails con nombre. Consulta
 | `scanners` | array | Sí | — | Nombres de escáneres de entrada, o tablas de escáner. Usa `[]` para no escanear tramos de entrada. |
 | `mode` | string | No | `"block"` | `"block"` (aplicar bloqueos y máscaras) u `"observe"` (modo dry-run). |
 | `classifier` | table | No | — | Tabla del clasificador `noul` de TypeSafe Jev. Consulta [Clasificador](#guardrailsnameclassifier). |
-| `output_scanners` | array | No | `[]` | Nombres o tablas de escáneres de salida aplicados a las respuestas del asistente en chat completions. |
+| `output_scanners` | array | No | `[]` | Nombres o tablas de escáneres de salida aplicados a las respuestas del asistente en chat completions y a las respuestas A2A en `POST /a2a/agents/{id}`. |
 | `output_holdback_chars` | integer | No | `256` | Caracteres retenidos mientras se escanea una respuesta de chat en streaming (mínimo `1`). |
 
 ### Tabla de escáner {#scanner-table}
@@ -189,9 +189,10 @@ policy = "default"
 ```
 
 Con `SYNAPSE_GUARDRAILS=required`, cualquier `policy` explícita debe existir en `guardrails.toml`
-o el gateway se niega a arrancar. Al arrancar, el gateway descarga la agent card de cada agente
-desde `card_url`, con un tiempo de espera de 15 segundos. Los errores de conexión y las respuestas
-`5xx` y `429` se reintentan dos veces con backoff. Un agente con un `id` no válido o cuya card no
-se puede descargar se registra en el log y se omite, y el gateway arranca sin él; un `id`
-duplicado también se omite. El registro y sus endpoints se describen en
+o el gateway se niega a arrancar; un `id` de agente no válido en `a2a.toml` también detiene el
+arranque. Al arrancar, el gateway descarga la agent card de cada agente desde `card_url`, con un
+tiempo de espera de 15 segundos. Los errores de conexión y las respuestas `5xx` y `429` se
+reintentan dos veces con backoff. Un agente cuya `card_url` es inaccesible o no válida se registra
+en el log y se omite, y el gateway arranca sin él; un `id` duplicado también se registra y se
+omite. El registro y sus endpoints se describen en
 [Registro de agentes A2A](./http-api.md#a2a-agent-registry).

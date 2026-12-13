@@ -89,12 +89,10 @@ methods) and Server-Sent Events (`text/event-stream`) streams (`message/stream`,
 `tasks/sendSubscribe`, `tasks/resubscribe`, or any request with `Accept: text/event-stream`).
 
 - **Envelope and limits:** the body must be a single JSON-RPC 2.0 object (`"jsonrpc": "2.0"`,
-  non-empty `"method"` up to 128 bytes, optional string/number/null `"id"`). Request and unary
-  response bodies are capped at `16 MiB`; individual SSE frames are capped at `4 MiB` with a
-  `3600s` total stream timeout. HTTP redirects from the upstream agent are never followed. An
-  unknown or expired `{id}` returns `404` with JSON-RPC error `-32004`; an unreachable or
-  oversized upstream response returns `502` with `-32003` (or a terminal `-32003` SSE event once
-  streaming has started).
+  non-empty `"method"` up to 128 bytes, optional string/number/null `"id"`, optional
+  object/array/null `"params"`, and no other top-level keys). Request and unary response bodies
+  are capped at `16 MiB`; individual SSE frames are capped at `4 MiB` with a `3600s` total stream
+  timeout. HTTP redirects from the upstream agent are never followed.
 - **Verified identity headers:** inbound `Authorization`, `DPoP`, `Cookie`, hop-by-hop headers,
   and caller-supplied `x-synapse-*` headers are stripped before forwarding. The gateway stamps
   verified headers from the authenticated request context: `x-request-id`, `x-synapse-tenant`,
@@ -104,7 +102,7 @@ methods) and Server-Sent Events (`text/event-stream`) streams (`message/stream`,
   - **Input (`scanners` + `classifier`):** screens text and structured data leaves in
     `params.message.parts` (`TextPart` and `DataPart`), `metadata`, and custom parameters, while
     skipping encoded media fields and read-only control methods (`tasks/get`, `tasks/cancel`,
-    `tasks/resubscribe`, push-notification config reads, and
+    `tasks/resubscribe`, `tasks/pushNotificationConfig/{get,list,delete}`, and
     `agent/authenticatedExtendedCard`). Masking rewrites matched spans in place before forwarding
     and sets `x-synapse-guard: masked` on the response. A blocking match stops before calling the
     upstream agent and returns HTTP `400` with `x-synapse-guard: blocked` and JSON-RPC error
@@ -116,6 +114,19 @@ methods) and Server-Sent Events (`text/event-stream`) streams (`message/stream`,
     blocking match on a unary response returns HTTP `200` with `x-synapse-guard: blocked` and a
     JSON-RPC `-32001` error body; on an SSE stream it emits one terminal JSON-RPC `-32001` error
     event and closes the stream.
+
+Gateway-generated JSON-RPC 2.0 error responses on `POST /a2a/agents/{id}`:
+
+| HTTP status | JSON-RPC `code` | When |
+|---|---|---|
+| `400 Bad Request` | `-32700` | Malformed JSON (`Parse error`). |
+| `400 Bad Request` | `-32600` | Invalid `{id}` path segment, or invalid single-request JSON-RPC 2.0 envelope (such as a batch array, missing `"jsonrpc": "2.0"`, invalid `id`/`method`/`params`, or unknown top-level fields). |
+| `413 Payload Too Large` | `-32600` | Request body exceeds `16 MiB`. |
+| `404 Not Found` | `-32004` | Agent `id` is unknown or has expired. |
+| `400 Bad Request` | `-32001` | Input guardrail policy blocked the request (`x-synapse-guard: blocked`). |
+| `200 OK` / SSE event | `-32001` | Output guardrail policy blocked a unary reply (`200 OK` + `x-synapse-guard: blocked`) or a streamed reply (terminal SSE `-32001` frame). |
+| `503 Service Unavailable` | `-32002` | Guardrail classifier unavailable under `on_error = "block"`. |
+| `502 Bad Gateway` / SSE event | `-32003` | Upstream agent unreachable, unary response exceeds `16 MiB`, or streamed SSE frame exceeds `4 MiB` (terminal SSE `-32003` frame). |
 
 Example content-policy error payload (`-32001`):
 
