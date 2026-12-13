@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- **Outbound SPIFFE X.509-SVID mTLS and automatic RFC 8693 / RFC 9449 DPoP signing**:
+  - `[identity.spiffe]`: live-reloading outbound `rustls` client mTLS (`dir` auto-detecting GKE Managed Workload Identity `certificates.pem`/`private_key.pem`/`ca_certificates.pem` or SPIRE `svid.pem`/`key.pem`/`bundle.pem`, or explicit `cert_path`/`key_path`/`bundle_path`, `server_trust_domains`, and `refresh_secs` defaulting to `30`) with background rotation via `SpiffeWatcherGuard`.
+  - `[identity.dpop]` and per-route `auth = "dpop"`: generates an ephemeral `ES256` (P-256) keypair in RAM at startup (`DpopTokenManager`), automatically exchanges and caches sender-constrained access tokens against `token_url` (`grant_type = urn:ietf:params:oauth:grant-type:token-exchange`) with per-key `(tenant, user, sha256(subject_token))` cache-miss coalescing, strips untrusted inbound `Authorization`/`DPoP` headers, signs a fresh single-use RFC 9449 `DPoP` proof (`htm`, `htu`, `iat`, `jti`, `ath`) on every outbound attempt (including retries), and performs compare-and-evict token invalidation on upstream `401 Unauthorized` responses.
+  - Disables outbound HTTP redirect following (`reqwest::redirect::Policy::none()`) so sender-constrained `Authorization` and `DPoP` headers are never forwarded across cross-URI redirects.
+  - Adds the `synapse_proxy_token_exchanges_total{outcome}` counter (`ok` | `error`).
+
 ## 1.0.2
 
 ## 1.0.1

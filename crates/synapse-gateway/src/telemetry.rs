@@ -55,6 +55,7 @@ pub struct GatewayMetrics {
     harness_routing_decisions: Counter<u64>,
     harness_turns: Counter<u64>,
     harness_turn_duration: Histogram<f64>,
+    auth_requests: Counter<u64>,
 }
 
 impl Default for GatewayMetrics {
@@ -111,6 +112,7 @@ impl GatewayMetrics {
                 meter,
                 "synapse_harness_turn_duration_seconds",
             ),
+            auth_requests: meter.u64_counter("synapse_auth_requests_total").build(),
         }
     }
 
@@ -335,6 +337,18 @@ impl GatewayMetrics {
             ],
         );
     }
+
+    /// One inbound HTTP authentication check on a gateway route.
+    pub fn auth_request(&self, mode: &str, scheme: &str, outcome: &str) {
+        self.auth_requests.add(
+            1,
+            &[
+                KeyValue::new("mode", mode.to_string()),
+                KeyValue::new("scheme", scheme.to_string()),
+                KeyValue::new("outcome", outcome.to_string()),
+            ],
+        );
+    }
 }
 
 fn lane_label(lane: &Lane) -> &'static str {
@@ -494,6 +508,7 @@ mod tests {
         m.routing_decision_duration("auto", 0.12);
         m.harness_routing_decision("auto", "repo_engineering", "claude-code", "hard", "decided");
         m.harness_turn("auto", "claude-code", "claude-opus-5", "ok", 1.25);
+        m.auth_request("strict", "dpop", "ok");
     }
 
     #[cfg(feature = "server")]
@@ -527,6 +542,7 @@ mod tests {
         let (m, exporter) = test_metrics();
         m.routing_decision("auto", "hard", "decided");
         m.routing_decision_duration("auto", 0.12);
+        m.auth_request("strict", "dpop", "ok");
         let text = scrape(&exporter);
         assert!(text.contains("synapse_routing_decisions_total"), "{text}");
         ["route=\"auto\"", "tier=\"hard\"", "outcome=\"decided\""]
@@ -561,6 +577,7 @@ mod tests {
         m.guard_match("strict", "chat", "input", "ban_substrings", "block");
         m.routing_decision("auto", "hard", "decided");
         m.routing_decision_duration("auto", 0.12);
+        m.auth_request("strict", "dpop", "ok");
         let text = scrape(&exporter);
         for line in [
             r#"synapse_requests_total{lane="standard",model="qwen-max",route="fast",system="dashscope"} 1"#,
@@ -584,6 +601,7 @@ mod tests {
             r#"synapse_guard_scan_duration_seconds_count{direction="input",lane="chat",policy="strict"} 1"#,
             r#"synapse_routing_decisions_total{outcome="decided",route="auto",tier="hard"} 1"#,
             r#"synapse_routing_decision_duration_seconds_count{route="auto"} 1"#,
+            r#"synapse_auth_requests_total{mode="strict",outcome="ok",scheme="dpop"} 1"#,
         ] {
             assert!(
                 text.lines().any(|l| l == line),

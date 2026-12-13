@@ -11,6 +11,9 @@ use axum::{Json, Router};
 use serde_json::json;
 use tap::Tap;
 
+use crate::auth::{
+    auth_middleware, jwks_handler, oauth_token_handler, AuthenticatedCtx, GatewayAuth,
+};
 use crate::error::GatewayError;
 use crate::gateway::{Gateway, GuardedStream, RequestCtx};
 use crate::harness_planner::UhpCreateRequest;
@@ -25,25 +28,73 @@ pub struct AppState {
 }
 
 pub fn router(gateway: Arc<Gateway>) -> Router {
-    Router::new()
+    router_with_auth(gateway, GatewayAuth::disabled())
+}
+
+const OAUTH_TOKEN_MAX_BODY_BYTES: usize = 64 * 1024;
+
+pub fn router_with_auth(gateway: Arc<Gateway>, auth: GatewayAuth) -> Router {
+    let public_and_sts = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/.well-known/jwks.json", get(jwks_handler))
+        .route(
+            "/oauth/token",
+            post(oauth_token_handler).layer(axum::extract::DefaultBodyLimit::max(
+                OAUTH_TOKEN_MAX_BODY_BYTES,
+            )),
+        )
+        .with_state(auth.clone());
+
+    let openai_surface = Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/harnesses", get(list_harnesses))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/responses", post(create_uhp_response))
         .route("/v1/responses/{id}", get(get_uhp_response))
         .route("/v1/embeddings", post(embeddings))
-        // Gemini-native passthrough: `@google/generative-ai` / `@google/genai`
-        // clients pointed at the gateway via GOOGLE_VERTEX_BASE_URL. The three
-        // prefixes cover the SDK `apiVersion` values in use (default v1beta,
-        // Vertex-style `google`, and v1).
-        .route("/v1beta/models/{model_action}", post(gemini_passthrough))
-        .route("/v1/models/{model_action}", post(gemini_passthrough))
-        .route("/google/models/{model_action}", post(gemini_passthrough))
         // TypeSafe System One (Jev) passthrough: forwards `{state, questions}`
         // bodies verbatim — Jev has no OpenAI-shaped equivalent.
         .route("/typesafe/v1/systemone", post(jev_passthrough))
+        .with_state(AppState {
+            gateway: gateway.clone(),
+        })
+        .layer(axum::middleware::from_fn_with_state(
+            auth.clone(),
+            auth_middleware,
+        ));
+
+    // Gemini-native passthrough: `@google/generative-ai` / `@google/genai`
+    // clients pointed at the gateway via GOOGLE_VERTEX_BASE_URL. The three
+    // prefixes cover the SDK `apiVersion` values in use (default v1beta,
+    // Vertex-style `google`, and v1).
+    let gemini_surface = Router::new()
+        .route("/v1beta/models/{model_action}", post(gemini_passthrough))
+        .route("/v1/models/{model_action}", post(gemini_passthrough))
+        .route("/google/models/{model_action}", post(gemini_passthrough))
         .with_state(AppState { gateway })
+        .layer(axum::middleware::from_fn_with_state(
+            auth,
+            gemini_auth_middleware,
+        ));
+
+    public_and_sts.merge(openai_surface).merge(gemini_surface)
+}
+
+async fn gemini_auth_middleware(
+    State(auth): State<GatewayAuth>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match auth
+        .resolve_authenticated_ctx(req.method(), req.uri(), req.headers(), req.extensions())
+        .await
+    {
+        Ok(ctx) => {
+            req.extensions_mut().insert(AuthenticatedCtx(ctx));
+            next.run(req).await
+        }
+        Err(err) => gemini_error(err),
+    }
 }
 
 /// The API app (gateway plus public A2A routes) and, unless `shared_admin`
@@ -53,19 +104,48 @@ pub fn apps(
     registry: Arc<synapse_a2a::A2aRegistry>,
     shared_admin: bool,
 ) -> (Router, Option<Router>) {
-    let api = router(gateway).merge(synapse_a2a::a2a_public_router(registry.clone()));
+    apps_with_auth(gateway, registry, shared_admin, GatewayAuth::disabled())
+}
+
+/// Like [`apps`], but enforces the supplied [`GatewayAuth`] policy and mounts
+/// `/oauth/token` + `/.well-known/jwks.json`.
+pub fn apps_with_auth(
+    gateway: Arc<Gateway>,
+    registry: Arc<synapse_a2a::A2aRegistry>,
+    shared_admin: bool,
+    auth: GatewayAuth,
+) -> (Router, Option<Router>) {
+    let a2a_public = synapse_a2a::a2a_public_router(registry.clone()).layer(
+        axum::middleware::from_fn_with_state(auth.clone(), auth_middleware),
+    );
+    let api = router_with_auth(gateway, auth.clone()).merge(a2a_public);
     let admin = synapse_a2a::a2a_admin_router(registry);
     if shared_admin {
-        (api.merge(admin), None)
+        let protected_admin =
+            admin.layer(axum::middleware::from_fn_with_state(auth, auth_middleware));
+        (api.merge(protected_admin), None)
     } else {
         (api, Some(admin))
     }
 }
 
-/// `request_ctx` with its request id resolved once (the caller's, else a
+fn extract_ctx(
+    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    headers: &HeaderMap,
+) -> RequestCtx {
+    match auth_ctx {
+        Some(axum::Extension(AuthenticatedCtx(ctx))) => ctx,
+        None => crate::auth::legacy_request_ctx(headers),
+    }
+}
+
+/// `RequestCtx` with its request id resolved once (the caller's, else a
 /// fresh UUID), so the guard row and the lane's usage row share it.
-fn stamped_ctx(headers: &HeaderMap) -> (RequestCtx, String) {
-    let ctx = request_ctx(headers);
+fn stamped_ctx(
+    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    headers: &HeaderMap,
+) -> (RequestCtx, String) {
+    let ctx = extract_ctx(auth_ctx, headers);
     let request_id = ctx
         .resolved_request_id()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -76,25 +156,6 @@ fn stamped_ctx(headers: &HeaderMap) -> (RequestCtx, String) {
         },
         request_id,
     )
-}
-
-fn request_ctx(headers: &HeaderMap) -> RequestCtx {
-    let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-    };
-    RequestCtx {
-        tenant: header("x-synapse-tenant"),
-        workspace: header("x-synapse-workspace"),
-        user: header("x-synapse-user"),
-        thread: header("x-synapse-thread"),
-        message: header("x-synapse-message"),
-        user_task_type: header("x-synapse-user-task-type"),
-        ai_task_type: header("x-synapse-ai-task-type"),
-        request_id: None,
-    }
 }
 
 async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
@@ -128,10 +189,11 @@ async fn list_harnesses(State(st): State<AppState>) -> impl IntoResponse {
 
 async fn create_uhp_response(
     State(st): State<AppState>,
+    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
     headers: HeaderMap,
     Json(req): Json<UhpCreateRequest>,
 ) -> Result<Response, GatewayError> {
-    let (ctx, _request_id) = stamped_ctx(&headers);
+    let (ctx, _request_id) = stamped_ctx(auth_ctx, &headers);
     let (body, routing) = st.gateway.uhp_response(req, &ctx).await?;
     Ok(with_harness_routing_headers(
         Json(body).into_response(),
@@ -163,19 +225,13 @@ fn with_harness_routing_headers(response: Response, routing: &HarnessRoutingRepo
 
 async fn chat_completions(
     State(st): State<AppState>,
+    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
     headers: HeaderMap,
     Json(req): Json<ChatRequest>,
 ) -> Result<Response, GatewayError> {
     // Prefer an explicit message id for correlation when the client stamps
     // x-synapse-message; otherwise mint a UUID shared by ledger + response body.
-    let headers_ctx = request_ctx(&headers);
-    let request_id = headers_ctx
-        .resolved_request_id()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let ctx = RequestCtx {
-        request_id: Some(request_id.clone()),
-        ..headers_ctx
-    };
+    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
 
     if req.stream == Some(true) {
         let stream = st.gateway.chat_stream(req, &ctx).await?;
@@ -214,10 +270,11 @@ fn with_routing_headers(response: Response, routing: &RoutingReport) -> Response
 
 async fn embeddings(
     State(st): State<AppState>,
+    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
     headers: HeaderMap,
     Json(req): Json<crate::embeddings::EmbeddingRequest>,
 ) -> Result<Response, GatewayError> {
-    let ctx = request_ctx(&headers);
+    let ctx = extract_ctx(auth_ctx, &headers);
     let (resp, decision) = st.gateway.embed_routed(req, ctx).await?;
     Ok(with_guard_header(Json(resp).into_response(), &decision))
 }
@@ -236,6 +293,7 @@ fn with_guard_header(mut resp: Response, d: &crate::guard::GuardDecision) -> Res
 /// through unchanged.
 async fn gemini_passthrough(
     state: State<AppState>,
+    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
     model_action: axum::extract::Path<String>,
     query: axum::extract::RawQuery,
     headers: HeaderMap,
@@ -245,13 +303,19 @@ async fn gemini_passthrough(
         Ok(body) => body,
         Err(rejection) => return gemini_error(GatewayError::BadRequest(rejection.body_text())),
     };
-    forward_gemini(state, model_action, query, headers, body)
+    forward_gemini(state, auth_ctx, model_action, query, headers, body)
         .await
         .unwrap_or_else(gemini_error)
 }
 
 fn gemini_error(e: GatewayError) -> Response {
     let status = e.status();
+    let www_authenticate = match &e {
+        GatewayError::Unauthorized {
+            www_authenticate, ..
+        } if !www_authenticate.is_empty() => Some(*www_authenticate),
+        _ => None,
+    };
     let (reason, metadata, message) = match &e {
         GatewayError::ContentBlocked {
             policy,
@@ -299,12 +363,21 @@ fn gemini_error(e: GatewayError) -> Response {
             "metadata": metadata,
         }],
     }});
-    (status, Json(body)).into_response()
+    let mut resp = (status, Json(body)).into_response();
+    if let Some(www) = www_authenticate {
+        resp.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static(www),
+        );
+    }
+    resp
 }
 
 fn google_status(status: axum::http::StatusCode) -> &'static str {
     match status.as_u16() {
         400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
         404 => "NOT_FOUND",
         429 => "RESOURCE_EXHAUSTED",
         503 => "UNAVAILABLE",
@@ -349,6 +422,7 @@ fn check_model_action(model: &str, action: &str) -> Result<(), GatewayError> {
 /// `RouteTable::vertex_fallback_chain`); other actions are a single forward.
 async fn forward_gemini(
     State(st): State<AppState>,
+    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
     axum::extract::Path(model_action): axum::extract::Path<String>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
@@ -385,7 +459,7 @@ async fn forward_gemini(
         )));
     };
 
-    let (ctx, request_id) = stamped_ctx(&headers);
+    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
     let route_name = chain.route.as_deref().unwrap_or(model);
     let decision = if NON_CONTENT_ACTIONS.contains(&action) {
         crate::guard::GuardDecision::default()
@@ -632,6 +706,7 @@ fn with_passthrough_leg_headers(
 /// untranslated.
 async fn jev_passthrough(
     State(st): State<AppState>,
+    auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
     headers: HeaderMap,
     Json(mut body): Json<serde_json::Value>,
 ) -> Result<Response, GatewayError> {
@@ -658,7 +733,7 @@ async fn jev_passthrough(
         .as_str()
         .unwrap_or(crate::jev_native::DEFAULT_MODEL)
         .to_string();
-    let (ctx, request_id) = stamped_ctx(&headers);
+    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
     let decision = st
         .gateway
         .guard_lane(

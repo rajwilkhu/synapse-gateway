@@ -1,5 +1,7 @@
 //! synapse — LLM router and gateway.
 pub mod ai_task_type;
+#[cfg(feature = "server")]
+pub mod auth;
 pub mod config;
 pub mod embeddings;
 pub mod error;

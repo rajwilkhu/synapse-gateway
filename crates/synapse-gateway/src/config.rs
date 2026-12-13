@@ -27,6 +27,8 @@ pub struct Config {
     pub passthrough_models: PassthroughModels,
     /// Where the A2A admin routes are served.
     pub admin_addr: AdminAddr,
+    /// SPIFFE mTLS, built-in STS, OIDC JWKS, and DPoP authentication settings.
+    pub identity: IdentitySettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,216 @@ impl AdminAddr {
     }
 }
 
+/// Inbound authentication mode for gateway HTTP routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthMode {
+    #[default]
+    Disabled,
+    Permissive,
+    Strict,
+}
+
+impl AuthMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Permissive => "permissive",
+            Self::Strict => "strict",
+        }
+    }
+
+    pub fn from_env(env: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let Some(raw) = env
+            .get("SYNAPSE_AUTH_MODE")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(Self::Disabled);
+        };
+
+        match raw.to_ascii_lowercase().as_str() {
+            "disabled" => Ok(Self::Disabled),
+            "permissive" => Ok(Self::Permissive),
+            "strict" => Ok(Self::Strict),
+            _ => anyhow::bail!("unknown SYNAPSE_AUTH_MODE '{raw}' (disabled|permissive|strict)"),
+        }
+    }
+}
+
+/// Workload identity, mTLS, built-in STS, and OIDC JWKS configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentitySettings {
+    pub mode: AuthMode,
+    pub public_url: Option<String>,
+    pub spiffe_dir: Option<String>,
+    pub tls_cert_path: Option<String>,
+    pub tls_key_path: Option<String>,
+    pub spiffe_bundle_path: Option<String>,
+    pub spiffe_trust_domains: Vec<String>,
+    pub sts_signing_key_path: Option<String>,
+    pub sts_ephemeral_key: bool,
+    pub sts_issuer: String,
+    pub sts_trusted_agents: Vec<String>,
+    pub oidc_jwks_url: Option<String>,
+    pub oidc_issuer: Option<String>,
+    pub oidc_audience: Option<String>,
+}
+
+impl Default for IdentitySettings {
+    fn default() -> Self {
+        Self {
+            mode: AuthMode::Disabled,
+            public_url: None,
+            spiffe_dir: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            spiffe_bundle_path: None,
+            spiffe_trust_domains: Vec::new(),
+            sts_signing_key_path: None,
+            sts_ephemeral_key: false,
+            sts_issuer: "synapse-sts".to_string(),
+            sts_trusted_agents: vec!["*".to_string()],
+            oidc_jwks_url: None,
+            oidc_issuer: None,
+            oidc_audience: None,
+        }
+    }
+}
+
+impl IdentitySettings {
+    pub fn from_env(env: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let get = |k: &str| {
+            env.get(k)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+
+        let mode = AuthMode::from_env(env)?;
+        let public_url = get("SYNAPSE_PUBLIC_URL")
+            .map(|raw| validate_public_url(&raw))
+            .transpose()?;
+        let spiffe_dir = get("SYNAPSE_SPIFFE_DIR");
+        let tls_cert_path = get("SYNAPSE_TLS_CERT_PATH");
+        let tls_key_path = get("SYNAPSE_TLS_KEY_PATH");
+        let spiffe_bundle_path = get("SYNAPSE_SPIFFE_BUNDLE_PATH");
+        let spiffe_trust_domains: Vec<String> = get("SYNAPSE_SPIFFE_TRUST_DOMAINS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let sts_signing_key_path = get("SYNAPSE_STS_SIGNING_KEY_PATH");
+        let sts_ephemeral_key = matches!(
+            lowered(env, "SYNAPSE_STS_EPHEMERAL_KEY").as_deref(),
+            Some("true" | "1")
+        );
+        let sts_issuer = get("SYNAPSE_STS_ISSUER").unwrap_or_else(|| "synapse-sts".to_string());
+        let sts_trusted_agents = match get("SYNAPSE_STS_TRUSTED_AGENTS") {
+            None => vec!["*".to_string()],
+            Some(raw) if raw.eq_ignore_ascii_case("none") => Vec::new(),
+            Some(raw) => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+        };
+
+        let oidc_jwks_url = get("SYNAPSE_OIDC_JWKS_URL");
+        let oidc_issuer = get("SYNAPSE_OIDC_ISSUER");
+        let oidc_audience = get("SYNAPSE_OIDC_AUDIENCE");
+
+        if spiffe_dir.is_none() {
+            if tls_cert_path.is_some() != tls_key_path.is_some() {
+                anyhow::bail!(
+                    "SYNAPSE_TLS_CERT_PATH and SYNAPSE_TLS_KEY_PATH must both be set when configuring explicit TLS credentials without SYNAPSE_SPIFFE_DIR"
+                );
+            }
+            if spiffe_bundle_path.is_some() && tls_cert_path.is_none() {
+                anyhow::bail!(
+                    "SYNAPSE_SPIFFE_BUNDLE_PATH requires SYNAPSE_TLS_CERT_PATH and SYNAPSE_TLS_KEY_PATH (or SYNAPSE_SPIFFE_DIR)"
+                );
+            }
+        }
+        if (spiffe_dir.is_some() || spiffe_bundle_path.is_some()) && spiffe_trust_domains.is_empty()
+        {
+            anyhow::bail!(
+                "SPIFFE mTLS configuration requires non-empty SYNAPSE_SPIFFE_TRUST_DOMAINS"
+            );
+        }
+        if oidc_jwks_url.is_some() && oidc_issuer.is_none() {
+            anyhow::bail!("SYNAPSE_OIDC_ISSUER is required when SYNAPSE_OIDC_JWKS_URL is set");
+        }
+
+        let sts_enabled = sts_signing_key_path.is_some() || sts_ephemeral_key;
+        if mode == AuthMode::Strict && !sts_enabled && oidc_jwks_url.is_none() {
+            anyhow::bail!(
+                "SYNAPSE_AUTH_MODE=strict requires SYNAPSE_STS_SIGNING_KEY_PATH, SYNAPSE_STS_EPHEMERAL_KEY=true, or SYNAPSE_OIDC_JWKS_URL"
+            );
+        }
+
+        Ok(Self {
+            mode,
+            public_url,
+            spiffe_dir,
+            tls_cert_path,
+            tls_key_path,
+            spiffe_bundle_path,
+            spiffe_trust_domains,
+            sts_signing_key_path,
+            sts_ephemeral_key,
+            sts_issuer,
+            sts_trusted_agents,
+            oidc_jwks_url,
+            oidc_issuer,
+            oidc_audience,
+        })
+    }
+}
+
+/// Validate and normalize `SYNAPSE_PUBLIC_URL` (`http` or `https`, non-empty host, no userinfo,
+/// query, or fragment).
+pub fn validate_public_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'?' | b'#' | b'@' | b'\\'))
+    {
+        anyhow::bail!(
+            "invalid SYNAPSE_PUBLIC_URL '{raw}': must not contain userinfo, query, fragment, or control characters"
+        );
+    }
+
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| anyhow::anyhow!("invalid SYNAPSE_PUBLIC_URL '{raw}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!(
+            "invalid SYNAPSE_PUBLIC_URL '{raw}': scheme must be 'http' or 'https', got '{}'",
+            parsed.scheme()
+        );
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        anyhow::bail!("invalid SYNAPSE_PUBLIC_URL '{raw}': missing host");
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        anyhow::bail!(
+            "invalid SYNAPSE_PUBLIC_URL '{raw}': must not contain userinfo, query, or fragment"
+        );
+    }
+
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
 /// Resolve the GCP project id for Vertex from an env map.
 /// `VERTEX_PROJECT_ID` is preferred; `VERTEX_PROJECT` is accepted for compatibility.
 pub fn vertex_project_from_env(env: &HashMap<String, String>) -> Option<String> {
@@ -226,6 +438,7 @@ impl Config {
             guardrails_mode: GuardrailsMode::from_env(env),
             passthrough_models: PassthroughModels::from_env(env),
             admin_addr: AdminAddr::from_env(env),
+            identity: IdentitySettings::from_env(env)?,
         })
     }
 }
@@ -467,5 +680,150 @@ mod tests {
             assert_eq!(AdminAddr::from_env(&e), want, "for {pairs:?}");
             assert_eq!(Config::from_env_map(&e).unwrap().admin_addr, want);
         }
+    }
+
+    #[test]
+    fn auth_mode_parses_and_fails_fast_on_typo() {
+        for (pairs, want, label) in [
+            (vec![], AuthMode::Disabled, "disabled"),
+            (
+                vec![("SYNAPSE_AUTH_MODE", "   ")],
+                AuthMode::Disabled,
+                "disabled",
+            ),
+            (
+                vec![("SYNAPSE_AUTH_MODE", "disabled")],
+                AuthMode::Disabled,
+                "disabled",
+            ),
+            (
+                vec![("SYNAPSE_AUTH_MODE", " Permissive ")],
+                AuthMode::Permissive,
+                "permissive",
+            ),
+        ] {
+            let e = env(&pairs);
+            let parsed = AuthMode::from_env(&e).unwrap();
+            assert_eq!(parsed, want);
+            assert_eq!(parsed.as_str(), label);
+            assert_eq!(Config::from_env_map(&e).unwrap().identity.mode, want);
+        }
+
+        assert_eq!(
+            AuthMode::from_env(&env(&[("SYNAPSE_AUTH_MODE", "STRICT")])).unwrap(),
+            AuthMode::Strict
+        );
+        assert_eq!(AuthMode::Strict.as_str(), "strict");
+
+        let err = AuthMode::from_env(&env(&[("SYNAPSE_AUTH_MODE", "strcit")])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown SYNAPSE_AUTH_MODE 'strcit' (disabled|permissive|strict)"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn identity_settings_validates_strict_tls_oidc_and_trusted_agents() {
+        // Defaults when unset.
+        let def = IdentitySettings::from_env(&env(&[])).unwrap();
+        assert_eq!(def, IdentitySettings::default());
+        assert_eq!(def.sts_issuer, "synapse-sts");
+        assert_eq!(def.sts_trusted_agents, vec!["*".to_string()]);
+
+        // Strict mode without STS or OIDC JWKS must fail fast.
+        let err = IdentitySettings::from_env(&env(&[("SYNAPSE_AUTH_MODE", "strict")])).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "SYNAPSE_AUTH_MODE=strict requires SYNAPSE_STS_SIGNING_KEY_PATH, SYNAPSE_STS_EPHEMERAL_KEY=true, or SYNAPSE_OIDC_JWKS_URL"
+            ),
+            "unexpected error: {err}"
+        );
+
+        // Strict mode succeeds when ephemeral STS key is enabled, and "none" clears trusted_agents.
+        let strict_sts = IdentitySettings::from_env(&env(&[
+            ("SYNAPSE_AUTH_MODE", "strict"),
+            ("SYNAPSE_STS_EPHEMERAL_KEY", "true"),
+            ("SYNAPSE_STS_TRUSTED_AGENTS", "none"),
+            (
+                "SYNAPSE_SPIFFE_DIR",
+                "/var/run/secrets/workload-spiffe-credentials",
+            ),
+            (
+                "SYNAPSE_SPIFFE_TRUST_DOMAINS",
+                " prod.synapse.local , stage.synapse.local ",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(strict_sts.mode, AuthMode::Strict);
+        assert!(strict_sts.sts_ephemeral_key);
+        assert!(strict_sts.sts_trusted_agents.is_empty());
+        assert_eq!(
+            strict_sts.spiffe_trust_domains,
+            vec![
+                "prod.synapse.local".to_string(),
+                "stage.synapse.local".to_string()
+            ]
+        );
+
+        // Partial TLS paths fail fast.
+        let tls_err =
+            IdentitySettings::from_env(&env(&[("SYNAPSE_TLS_CERT_PATH", "/etc/tls/cert.pem")]))
+                .unwrap_err();
+        assert!(tls_err.to_string().contains("SYNAPSE_TLS_KEY_PATH"));
+
+        // Bundle path without cert/key or spiffe_dir fails fast, while bundle override WITH spiffe_dir succeeds.
+        let bundle_err = IdentitySettings::from_env(&env(&[
+            ("SYNAPSE_SPIFFE_BUNDLE_PATH", "/etc/tls/bundle.pem"),
+            ("SYNAPSE_SPIFFE_TRUST_DOMAINS", "prod.synapse.local"),
+        ]))
+        .unwrap_err();
+        assert!(bundle_err
+            .to_string()
+            .contains("SYNAPSE_SPIFFE_BUNDLE_PATH"));
+
+        let bundle_override = IdentitySettings::from_env(&env(&[
+            ("SYNAPSE_SPIFFE_DIR", "/var/run/spire"),
+            ("SYNAPSE_SPIFFE_BUNDLE_PATH", "/etc/tls/custom-bundle.pem"),
+            ("SYNAPSE_SPIFFE_TRUST_DOMAINS", "prod.synapse.local"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            bundle_override.spiffe_bundle_path.as_deref(),
+            Some("/etc/tls/custom-bundle.pem")
+        );
+
+        // OIDC JWKS URL without OIDC issuer fails fast.
+        let oidc_err = IdentitySettings::from_env(&env(&[(
+            "SYNAPSE_OIDC_JWKS_URL",
+            "https://idp.example.com/.well-known/jwks.json",
+        )]))
+        .unwrap_err();
+        assert!(oidc_err.to_string().contains("SYNAPSE_OIDC_ISSUER"));
+
+        // SYNAPSE_PUBLIC_URL is validated even when STS is disabled.
+        for bad_url in [
+            "ftp://gateway.example.com",
+            "https://user:pass@gateway.example.com",
+            "https://gateway.example.com?foo=bar",
+            "https://gateway.example.com?",
+            "https://gateway.example.com#frag",
+        ] {
+            let err =
+                IdentitySettings::from_env(&env(&[("SYNAPSE_PUBLIC_URL", bad_url)])).unwrap_err();
+            assert!(
+                err.to_string().contains("SYNAPSE_PUBLIC_URL"),
+                "for '{bad_url}': {err}"
+            );
+        }
+        let valid_pub = IdentitySettings::from_env(&env(&[(
+            "SYNAPSE_PUBLIC_URL",
+            "https://gateway.example.com:8443/",
+        )]))
+        .unwrap();
+        assert_eq!(
+            valid_pub.public_url.as_deref(),
+            Some("https://gateway.example.com:8443")
+        );
     }
 }

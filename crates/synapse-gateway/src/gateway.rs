@@ -65,6 +65,8 @@ pub struct RequestCtx {
     pub workspace: Option<String>,
     /// End-user attribution within the tenant (`x-synapse-user` over HTTP).
     pub user: Option<String>,
+    /// Cryptographically attested workload identity, e.g. `spiffe://...` or RFC 8693 `act.sub`.
+    pub agent_id: Option<String>,
     /// Conversation / agent thread (`x-synapse-thread` over HTTP).
     pub thread: Option<String>,
     /// Chat / work message within the thread (`x-synapse-message` over HTTP).
@@ -2646,6 +2648,7 @@ mod tests {
             tenant: Some("acme".into()),
             workspace: Some("ws-9".into()),
             user: Some("user-42".into()),
+            agent_id: None,
             thread: Some("thread-9".into()),
             message: Some("msg-7".into()),
             user_task_type: Some("summarisation".into()),

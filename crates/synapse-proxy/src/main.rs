@@ -7,7 +7,7 @@ use synapse_proxy::config::Config;
 use synapse_proxy::http_client;
 use synapse_proxy::metrics::{metrics_router, Metrics};
 use synapse_proxy::proxy::AppState;
-use synapse_proxy::ProxyBuilder;
+use synapse_proxy::{ProxyBuilder, SpiffeWatcherGuard};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -22,8 +22,9 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::load()?;
     let built = ProxyBuilder::from_config(config).build()?;
+    let spiffe_watcher = SpiffeWatcherGuard::spawn(built.spiffe.as_ref());
     let (metrics, registry) = Metrics::new()?;
-    let http_client = http_client::build_http_client()?;
+    let http_client = http_client::build_http_client_with_tls(built.client_tls)?;
 
     let shutting_down = Arc::new(AtomicBool::new(false));
     let state = AppState {
@@ -32,6 +33,8 @@ async fn main() -> anyhow::Result<()> {
         client: http_client,
         shutting_down: shutting_down.clone(),
         metrics: Arc::new(metrics),
+        dpop: built.dpop,
+        spiffe_watcher,
     };
 
     let data = build_router(state);

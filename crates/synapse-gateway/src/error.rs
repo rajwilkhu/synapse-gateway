@@ -46,6 +46,13 @@ pub enum GatewayError {
     ModelUnavailable(String),
     #[error("harness unavailable: {0}")]
     HarnessUnavailable(String),
+    #[error("unauthorized: {message}")]
+    Unauthorized {
+        message: String,
+        www_authenticate: &'static str,
+    },
+    #[error("forbidden: {0}")]
+    Forbidden(String),
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -76,6 +83,8 @@ impl GatewayError {
                 StatusCode::CONFLICT
             }
             GatewayError::ModelUnavailable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            GatewayError::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
+            GatewayError::Forbidden(_) => StatusCode::FORBIDDEN,
         }
     }
 
@@ -95,6 +104,8 @@ impl GatewayError {
             GatewayError::SessionBusy(_) => "session_busy",
             GatewayError::ModelUnavailable(_) => "model_unavailable",
             GatewayError::HarnessUnavailable(_) => "harness_unavailable",
+            GatewayError::Unauthorized { .. } => "unauthorized",
+            GatewayError::Forbidden(_) => "forbidden",
         }
     }
 }
@@ -128,7 +139,19 @@ impl IntoResponse for GatewayError {
             error["scanners"] = json!(scanners);
             error["patterns"] = json!(patterns);
         }
+        let www_authenticate = match &self {
+            GatewayError::Unauthorized {
+                www_authenticate, ..
+            } if !www_authenticate.is_empty() => Some(*www_authenticate),
+            _ => None,
+        };
         let mut resp = (self.status(), Json(json!({ "error": error }))).into_response();
+        if let Some(www) = www_authenticate {
+            resp.headers_mut().insert(
+                axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderValue::from_static(www),
+            );
+        }
         if let Some(count) = legs_attempted {
             if let Ok(val) = axum::http::HeaderValue::from_str(&count.to_string()) {
                 resp.headers_mut().insert("x-synapse-legs-attempted", val);
@@ -240,5 +263,31 @@ mod tests {
             GatewayError::HarnessUnavailable("all bases failed".into()).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_and_forbidden_attach_status_code_and_www_authenticate() {
+        use http_body_util::BodyExt;
+
+        let unauth = GatewayError::Unauthorized {
+            message: "invalid access token".into(),
+            www_authenticate: r#"DPoP error="invalid_token", algs="ES256""#,
+        };
+        let resp = unauth.into_response();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()[axum::http::header::WWW_AUTHENTICATE],
+            r#"DPoP error="invalid_token", algs="ES256""#
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "unauthorized");
+
+        let forbidden = GatewayError::Forbidden("mTLS SPIFFE ID mismatch".into());
+        let resp = forbidden.into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "forbidden");
     }
 }

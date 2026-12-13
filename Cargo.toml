@@ -6,6 +6,7 @@ members = [
     "crates/synapse-mcp",
     "crates/synapse-context",
     "crates/synapse-a2a",
+    "crates/synapse-identity",
 ]
 
 [workspace.package]
@@ -31,3 +32,4 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 rmcp = { version = "2.2", features = ["server", "client", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
 synapse-context = { path = "crates/synapse-context", version = "1.0.0" }
 synapse-a2a = { path = "crates/synapse-a2a", version = "1.0.0" }
+synapse-identity = { path = "crates/synapse-identity", version = "0.1.0" }

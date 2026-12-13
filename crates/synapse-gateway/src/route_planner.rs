@@ -104,6 +104,7 @@ impl Gateway {
             tracing::info!(
                 target: "synapse::routing",
                 route = %req.model,
+                agent_id = ?ctx.agent_id,
                 routing.mode = mode.as_str(),
                 routing.tier_decided = decided,
                 routing.outcome = selection.outcome.metric_label(),

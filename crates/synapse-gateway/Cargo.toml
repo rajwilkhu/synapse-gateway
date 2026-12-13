@@ -57,16 +57,41 @@ prometheus = { version = "0.14", optional = true }
 anyhow = { workspace = true }
 thiserror = "1"
 synapse-a2a = { workspace = true, optional = true }
+synapse-identity = { workspace = true, optional = true }
+tokio-rustls = { version = "0.26", optional = true }
+hyper = { version = "1", features = ["server", "http1", "http2"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
 
 [dev-dependencies]
 wiremock = "0.6"
 http-body-util = "0.1"
 tower = { workspace = true, features = ["util"] }
 reqwest = { workspace = true }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile = "3"
+synapse-identity = { workspace = true }
+tokio-rustls = "0.26"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [features]
 default = ["server", "ledger-sqlite"]
-server = ["dep:axum", "dep:tower", "dep:tower-http", "dep:synapse-a2a", "dep:opentelemetry_sdk", "dep:opentelemetry-prometheus", "dep:opentelemetry-otlp", "dep:prometheus"]
+server = [
+    "dep:axum",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:synapse-a2a",
+    "dep:synapse-identity",
+    "dep:tokio-rustls",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:rustls-pemfile",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-prometheus",
+    "dep:opentelemetry-otlp",
+    "dep:prometheus",
+]
 ledger-sqlite = ["dep:sqlx", "sqlx/sqlite"]
 ledger-postgres = ["dep:sqlx", "sqlx/postgres"]
 ledger-pubsub = ["dep:google-cloud-pubsub", "dep:google-cloud-googleapis"]

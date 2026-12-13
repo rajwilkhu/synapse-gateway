@@ -20,13 +20,16 @@ pub fn build_router(state: AppState) -> Router {
 /// Build the data-plane router from a builder (used by integration tests).
 pub fn build_router_from_config(builder: ProxyBuilder) -> anyhow::Result<Router> {
     let built = builder.build()?;
+    let spiffe_watcher = crate::builder::SpiffeWatcherGuard::spawn(built.spiffe.as_ref());
     let (metrics, _registry) = crate::metrics::Metrics::new()?;
     let state = AppState {
         routes: Arc::new(built.routes),
         context: built.context,
-        client: crate::http_client::build_http_client()?,
+        client: crate::http_client::build_http_client_with_tls(built.client_tls)?,
         shutting_down: Arc::new(AtomicBool::new(false)),
         metrics: Arc::new(metrics),
+        dpop: built.dpop,
+        spiffe_watcher,
     };
     Ok(build_router(state))
 }
