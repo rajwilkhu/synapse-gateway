@@ -3,10 +3,16 @@
 //! by name before `build()`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::config::{Config, RequestStep, ResponseStep, Route};
+use anyhow::Context as _;
+use synapse_identity::{SpiffeCredentials, SpiffeSourceConfig};
+
+use crate::config::{Config, ProxySpiffeConfig, RequestStep, ResponseStep, Route, RouteAuth};
 use crate::context::ContextStore;
+use crate::dpop_client::DpopTokenManager;
 use crate::transform::error_remap::ErrorRemap;
 use crate::transform::inject::Inject;
 use crate::transform::wrap::Wrap;
@@ -18,6 +24,7 @@ pub struct CompiledRoute {
     pub upstream: String,
     pub strip_prefix: bool,
     pub methods: Vec<String>, // upper-case; empty = any
+    pub auth: RouteAuth,
     pub require_context: Vec<String>,
     pub request: Vec<Arc<dyn RequestTransform>>,
     pub response: Vec<Arc<dyn ResponseTransform>>,
@@ -31,6 +38,7 @@ impl std::fmt::Debug for CompiledRoute {
             .field("upstream", &self.upstream)
             .field("strip_prefix", &self.strip_prefix)
             .field("methods", &self.methods)
+            .field("auth", &self.auth)
             .field("require_context", &self.require_context)
             .field("request_len", &self.request.len())
             .field("response_len", &self.response.len())
@@ -38,9 +46,30 @@ impl std::fmt::Debug for CompiledRoute {
     }
 }
 
+/// RAII guard that aborts the background SPIFFE X.509-SVID reload task on drop.
+pub struct SpiffeWatcherGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl SpiffeWatcherGuard {
+    /// Spawn the periodic SPIFFE SVID reload watcher if SPIFFE mTLS is configured.
+    pub fn spawn(spiffe: Option<&(Arc<SpiffeCredentials>, Duration)>) -> Self {
+        Self(spiffe.map(|(creds, interval)| creds.spawn_watcher(*interval)))
+    }
+}
+
+impl Drop for SpiffeWatcherGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 pub struct BuiltProxy {
     pub routes: Vec<CompiledRoute>,
     pub context: Arc<ContextStore>,
+    pub spiffe: Option<(Arc<SpiffeCredentials>, Duration)>,
+    pub client_tls: Option<rustls::ClientConfig>,
+    pub dpop: Option<Arc<DpopTokenManager>>,
     pub admin_addr: String,
     pub metrics_addr: String,
     pub addr: String,
@@ -50,6 +79,9 @@ impl std::fmt::Debug for BuiltProxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BuiltProxy")
             .field("routes", &self.routes)
+            .field("spiffe_enabled", &self.spiffe.is_some())
+            .field("client_tls_enabled", &self.client_tls.is_some())
+            .field("dpop_enabled", &self.dpop.is_some())
             .field("admin_addr", &self.admin_addr)
             .field("metrics_addr", &self.metrics_addr)
             .field("addr", &self.addr)
@@ -86,7 +118,8 @@ impl ProxyBuilder {
         self
     }
 
-    /// Build the context store (static ⊕ env, env wins) and compile every route.
+    /// Build the context store (static ⊕ env, env wins), validate SPIFFE/DPoP
+    /// identity settings synchronously, and compile every route.
     pub fn build(self) -> anyhow::Result<BuiltProxy> {
         let mut base: HashMap<String, String> = self.config.context.static_values.clone();
         for (key, var) in &self.config.context.env {
@@ -98,6 +131,30 @@ impl ProxyBuilder {
         }
         let context = Arc::new(ContextStore::new(base));
 
+        let (spiffe, client_tls) = match self.config.identity.spiffe.as_ref() {
+            Some(spiffe_cfg) => {
+                let (creds, tls_cfg, refresh_interval) = build_spiffe_client(spiffe_cfg)?;
+                (Some((creds, refresh_interval)), Some(tls_cfg))
+            }
+            None => (None, None),
+        };
+
+        let dpop = match self.config.identity.dpop {
+            Some(dpop_cfg) => Some(Arc::new(
+                DpopTokenManager::new(dpop_cfg).context("initializing [identity.dpop]")?,
+            )),
+            None => None,
+        };
+
+        for r in &self.config.routes {
+            if r.auth == RouteAuth::Dpop && dpop.is_none() {
+                anyhow::bail!(
+                    "route '{}' sets auth = \"dpop\" but [identity.dpop] is not configured",
+                    r.label()
+                );
+            }
+        }
+
         let routes = self
             .config
             .routes
@@ -108,11 +165,58 @@ impl ProxyBuilder {
         Ok(BuiltProxy {
             routes,
             context,
+            spiffe,
+            client_tls,
+            dpop,
             admin_addr: self.config.admin_addr.clone(),
             metrics_addr: self.config.metrics_addr.clone(),
             addr: self.config.addr.clone(),
         })
     }
+}
+
+fn build_spiffe_client(
+    cfg: &ProxySpiffeConfig,
+) -> anyhow::Result<(Arc<SpiffeCredentials>, rustls::ClientConfig, Duration)> {
+    let src = match (&cfg.cert_path, &cfg.key_path, &cfg.bundle_path) {
+        (Some(cert), Some(key), Some(bundle)) => SpiffeSourceConfig {
+            cert_path: PathBuf::from(cert),
+            key_path: PathBuf::from(key),
+            bundle_path: PathBuf::from(bundle),
+        },
+        _ => {
+            let Some(ref dir) = cfg.dir else {
+                anyhow::bail!(
+                    "[identity.spiffe] requires either 'dir' or all of 'cert_path', 'key_path', and 'bundle_path'"
+                );
+            };
+            let mut src = SpiffeSourceConfig::from_dir(dir)
+                .with_context(|| format!("detecting SPIFFE SVID layout in '{dir}'"))?;
+            if let Some(ref cert) = cfg.cert_path {
+                src.cert_path = PathBuf::from(cert);
+            }
+            if let Some(ref key) = cfg.key_path {
+                src.key_path = PathBuf::from(key);
+            }
+            if let Some(ref bundle) = cfg.bundle_path {
+                src.bundle_path = PathBuf::from(bundle);
+            }
+            src
+        }
+    };
+
+    let creds = SpiffeCredentials::load(src).context("loading [identity.spiffe] credentials")?;
+    let trust_domains = if cfg.server_trust_domains.is_empty() {
+        vec![creds.current_spiffe_id().trust_domain().to_string()]
+    } else {
+        cfg.server_trust_domains.clone()
+    };
+    let mut client_tls = creds
+        .client_tls_config(trust_domains)
+        .context("building [identity.spiffe] client TLS config")?;
+    client_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+    Ok((creds, client_tls, Duration::from_secs(cfg.refresh_secs)))
 }
 
 fn compile_route(r: &Route, reg: &TransformRegistry) -> anyhow::Result<CompiledRoute> {
@@ -156,6 +260,7 @@ fn compile_route(r: &Route, reg: &TransformRegistry) -> anyhow::Result<CompiledR
         upstream: r.upstream.clone(),
         strip_prefix: r.strip_prefix,
         methods: r.methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
+        auth: r.auth,
         require_context: r.require_context.clone(),
         request,
         response,
@@ -199,5 +304,24 @@ mod tests {
         .unwrap();
         let err = ProxyBuilder::from_config(cfg).build().unwrap_err();
         assert!(err.to_string().contains("unknown request transform 'nope'"));
+    }
+
+    #[test]
+    fn dpop_route_without_identity_dpop_fails_fast() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [[routes]]
+            name = "llm"
+            path_prefix = "/v1"
+            upstream = "https://gw.local"
+            auth = "dpop"
+        "#,
+        )
+        .unwrap();
+        let err = ProxyBuilder::from_config(cfg).build().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "route 'llm' sets auth = \"dpop\" but [identity.dpop] is not configured"
+        );
     }
 }

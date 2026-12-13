@@ -15,6 +15,8 @@ pub struct Config {
     #[serde(default)]
     pub context: ContextConfig,
     #[serde(default)]
+    pub identity: IdentityConfig,
+    #[serde(default)]
     pub routes: Vec<Route>,
 }
 
@@ -26,6 +28,65 @@ fn default_admin_addr() -> String {
 }
 fn default_metrics_addr() -> String {
     "0.0.0.0:9090".into()
+}
+fn default_spiffe_refresh_secs() -> u64 {
+    30
+}
+fn default_subject_token_type() -> String {
+    "urn:ietf:params:oauth:token-type:access_token".into()
+}
+
+/// Outbound SPIFFE mTLS and OAuth 2.0 / DPoP identity settings.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct IdentityConfig {
+    #[serde(default)]
+    pub spiffe: Option<ProxySpiffeConfig>,
+    #[serde(default)]
+    pub dpop: Option<ProxyDpopConfig>,
+}
+
+/// Outbound SPIFFE X.509-SVID mTLS settings.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProxySpiffeConfig {
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub cert_path: Option<String>,
+    #[serde(default)]
+    pub key_path: Option<String>,
+    #[serde(default)]
+    pub bundle_path: Option<String>,
+    #[serde(default)]
+    pub server_trust_domains: Vec<String>,
+    #[serde(default = "default_spiffe_refresh_secs")]
+    pub refresh_secs: u64,
+}
+
+/// Outbound RFC 8693 Token Exchange + RFC 9449 DPoP proof signing settings.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProxyDpopConfig {
+    pub token_url: String,
+    #[serde(default)]
+    pub audience: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub tenant_context_key: Option<String>,
+    #[serde(default)]
+    pub user_context_key: Option<String>,
+    #[serde(default)]
+    pub subject_token_context_key: Option<String>,
+    #[serde(default = "default_subject_token_type")]
+    pub subject_token_type: String,
+}
+
+/// Outbound authentication mode applied to a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteAuth {
+    #[default]
+    None,
+    Dpop,
 }
 
 /// Context sources. `static_values` are TOML literals; `env` maps a context key
@@ -48,6 +109,8 @@ pub struct Route {
     pub strip_prefix: bool,
     #[serde(default)]
     pub methods: Vec<String>,
+    #[serde(default)]
+    pub auth: RouteAuth,
     /// Cycle-1 sugar: static headers injected on every forwarded request.
     #[serde(default)]
     pub headers: HashMap<String, String>,
@@ -200,5 +263,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.routes[0].label(), "/x");
+        assert!(c.identity.spiffe.is_none());
+        assert!(c.identity.dpop.is_none());
+        assert_eq!(c.routes[0].auth, RouteAuth::None);
+    }
+
+    #[test]
+    fn parses_identity_spiffe_dpop_and_route_auth() {
+        let c = Config::from_toml_str(
+            r#"
+            [identity.spiffe]
+            dir = "/var/run/secrets/spiffe.io"
+            server_trust_domains = ["acme.internal"]
+
+            [identity.dpop]
+            token_url = "https://gateway.acme.internal/oauth/token"
+            audience = "synapse-gateway"
+            scope = "llm:chat"
+            tenant_context_key = "tenant"
+            user_context_key = "user"
+            subject_token_context_key = "user_jwt"
+
+            [[routes]]
+            name = "llm"
+            path_prefix = "/v1"
+            upstream = "https://gateway.acme.internal"
+            auth = "dpop"
+            "#,
+        )
+        .unwrap();
+
+        let spiffe = c.identity.spiffe.expect("spiffe config");
+        assert_eq!(spiffe.dir.as_deref(), Some("/var/run/secrets/spiffe.io"));
+        assert!(spiffe.cert_path.is_none());
+        assert!(spiffe.key_path.is_none());
+        assert!(spiffe.bundle_path.is_none());
+        assert_eq!(spiffe.server_trust_domains, vec!["acme.internal"]);
+        assert_eq!(spiffe.refresh_secs, 30);
+
+        let dpop = c.identity.dpop.expect("dpop config");
+        assert_eq!(dpop.token_url, "https://gateway.acme.internal/oauth/token");
+        assert_eq!(dpop.audience.as_deref(), Some("synapse-gateway"));
+        assert_eq!(dpop.scope.as_deref(), Some("llm:chat"));
+        assert_eq!(dpop.tenant_context_key.as_deref(), Some("tenant"));
+        assert_eq!(dpop.user_context_key.as_deref(), Some("user"));
+        assert_eq!(dpop.subject_token_context_key.as_deref(), Some("user_jwt"));
+        assert_eq!(
+            dpop.subject_token_type,
+            "urn:ietf:params:oauth:token-type:access_token"
+        );
+
+        assert_eq!(c.routes[0].auth, RouteAuth::Dpop);
     }
 }

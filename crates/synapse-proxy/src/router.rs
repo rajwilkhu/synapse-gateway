@@ -24,9 +24,10 @@ pub fn build_router_from_config(builder: ProxyBuilder) -> anyhow::Result<Router>
     let state = AppState {
         routes: Arc::new(built.routes),
         context: built.context,
-        client: crate::http_client::build_http_client()?,
+        client: crate::http_client::build_http_client_with_tls(built.client_tls)?,
         shutting_down: Arc::new(AtomicBool::new(false)),
         metrics: Arc::new(metrics),
+        dpop: built.dpop,
     };
     Ok(build_router(state))
 }

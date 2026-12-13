@@ -7,12 +7,14 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use crate::builder::CompiledRoute;
+use crate::config::RouteAuth;
 use crate::context::ContextStore;
+use crate::dpop_client::DpopTokenManager;
 use crate::transform::{ProxyRequest, ProxyResponse, TransformError};
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -39,6 +41,7 @@ pub struct AppState {
     pub client: reqwest::Client,
     pub shutting_down: Arc<AtomicBool>,
     pub metrics: Arc<crate::metrics::Metrics>,
+    pub dpop: Option<Arc<DpopTokenManager>>,
 }
 
 /// Longest `path_prefix` match, then narrow by `methods` (empty = any).
@@ -198,7 +201,45 @@ pub async fn handler(State(state): State<AppState>, req: Request) -> Response {
     }
 
     let method_val = preq.method.clone();
-    let (out_headers, out_body) = preq.into_forward_parts();
+    let (mut out_headers, out_body) = preq.into_forward_parts();
+
+    let dpop_auth = if route.auth == RouteAuth::Dpop {
+        // Strip any untrusted caller-supplied or accidental static auth headers
+        // before attaching the proxy's sender-constrained DPoP credentials.
+        out_headers.remove(header::AUTHORIZATION);
+        out_headers.remove("dpop");
+
+        let Some(ref dpop_mgr) = state.dpop else {
+            let secs = started.elapsed().as_secs_f64();
+            state
+                .metrics
+                .record(&route_label, &method, 502, "token_exchange_failed", secs);
+            state.metrics.upstream_error(&route_label, "token_exchange");
+            return err(
+                StatusCode::BAD_GATEWAY,
+                "request_failed",
+                "DPoP manager is not configured".into(),
+            );
+        };
+
+        match dpop_mgr
+            .get_or_exchange_token(&state.client, &ctx, &state.metrics)
+            .await
+        {
+            Ok(token) => Some((Arc::clone(dpop_mgr), token)),
+            Err(e) => {
+                let secs = started.elapsed().as_secs_f64();
+                state
+                    .metrics
+                    .record(&route_label, &method, 502, "token_exchange_failed", secs);
+                state.metrics.upstream_error(&route_label, "token_exchange");
+                tracing::warn!(route = %route_label, error = %e, "DPoP token exchange failed");
+                return err(StatusCode::BAD_GATEWAY, "request_failed", e.to_string());
+            }
+        }
+    } else {
+        None
+    };
 
     // Transient send failures are retried with exponential backoff before
     // answering 502 request_failed; see send_error_is_retryable for what
@@ -208,10 +249,62 @@ pub async fn handler(State(state): State<AppState>, req: Request) -> Response {
     let backoff_ms = env_u64("SYNAPSE_PROXY_UPSTREAM_RETRY_BACKOFF_MS", 200);
     let mut retries: u64 = 0;
     let resp = loop {
+        let mut attempt_headers = out_headers.clone();
+        if let Some((ref dpop_mgr, ref access_token)) = dpop_auth {
+            let proof = match dpop_mgr.sign_request_proof(method_val.as_str(), &url, access_token) {
+                Ok(p) => p,
+                Err(e) => {
+                    let secs = started.elapsed().as_secs_f64();
+                    state
+                        .metrics
+                        .record(&route_label, &method, 502, "token_exchange_failed", secs);
+                    state.metrics.upstream_error(&route_label, "dpop_proof");
+                    tracing::warn!(route = %route_label, %url, error = %e, "DPoP proof signing failed");
+                    return err(
+                        StatusCode::BAD_GATEWAY,
+                        "request_failed",
+                        "DPoP proof signing failed".into(),
+                    );
+                }
+            };
+            let auth_val = match HeaderValue::from_str(&format!("DPoP {access_token}")) {
+                Ok(v) => v,
+                Err(_) => {
+                    let secs = started.elapsed().as_secs_f64();
+                    state
+                        .metrics
+                        .record(&route_label, &method, 502, "token_exchange_failed", secs);
+                    state.metrics.upstream_error(&route_label, "dpop_proof");
+                    return err(
+                        StatusCode::BAD_GATEWAY,
+                        "request_failed",
+                        "invalid DPoP access token header value".into(),
+                    );
+                }
+            };
+            let proof_val = match HeaderValue::from_str(&proof) {
+                Ok(v) => v,
+                Err(_) => {
+                    let secs = started.elapsed().as_secs_f64();
+                    state
+                        .metrics
+                        .record(&route_label, &method, 502, "token_exchange_failed", secs);
+                    state.metrics.upstream_error(&route_label, "dpop_proof");
+                    return err(
+                        StatusCode::BAD_GATEWAY,
+                        "request_failed",
+                        "invalid DPoP proof header value".into(),
+                    );
+                }
+            };
+            attempt_headers.insert(header::AUTHORIZATION, auth_val);
+            attempt_headers.insert(HeaderName::from_static("dpop"), proof_val);
+        }
+
         let upstream = state
             .client
             .request(method_val.clone(), &url)
-            .headers(out_headers.clone())
+            .headers(attempt_headers)
             .body(out_body.clone())
             .send()
             .await;
@@ -238,6 +331,12 @@ pub async fn handler(State(state): State<AppState>, req: Request) -> Response {
             }
         }
     };
+
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        if let Some((ref dpop_mgr, _)) = dpop_auth {
+            dpop_mgr.invalidate_token(&ctx).await;
+        }
+    }
 
     // Response transforms (status/headers/replacement only in v1).
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -295,6 +394,7 @@ mod tests {
             upstream: "http://u".into(),
             strip_prefix: false,
             methods: methods.iter().map(|s| s.to_string()).collect(),
+            auth: RouteAuth::None,
             require_context: vec![],
             request: vec![],
             response: vec![],

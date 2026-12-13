@@ -18,6 +18,7 @@ pub struct Metrics {
     upstream_errors: Counter<u64>,
     upstream_retries: Counter<u64>,
     transform_errors: Counter<u64>,
+    token_exchanges: Counter<u64>,
     provider: SdkMeterProvider,
 }
 
@@ -72,6 +73,9 @@ impl Metrics {
                 .build(),
             transform_errors: meter
                 .u64_counter("synapse_proxy_transform_errors_total")
+                .build(),
+            token_exchanges: meter
+                .u64_counter("synapse_proxy_token_exchanges_total")
                 .build(),
             provider,
         };
@@ -131,6 +135,11 @@ impl Metrics {
             ],
         );
     }
+
+    pub fn token_exchange(&self, outcome: &str) {
+        self.token_exchanges
+            .add(1, &[KeyValue::new("outcome", outcome.to_string())]);
+    }
 }
 
 pub fn metrics_router(registry: Registry) -> Router {
@@ -158,6 +167,7 @@ mod tests {
     fn records_and_exports() {
         let (m, registry) = Metrics::new().unwrap();
         m.record("cortex", "POST", 200, "forwarded", 0.01);
+        m.token_exchange("ok");
         let mut buf = Vec::new();
         TextEncoder::new()
             .encode(&registry.gather(), &mut buf)
@@ -165,6 +175,8 @@ mod tests {
         let text = String::from_utf8(buf).unwrap();
         assert!(text.contains("synapse_proxy_requests_total"));
         assert!(text.contains("route=\"cortex\""));
+        assert!(text.contains("synapse_proxy_token_exchanges_total"));
+        assert!(text.contains("outcome=\"ok\""));
     }
 
     #[test]
