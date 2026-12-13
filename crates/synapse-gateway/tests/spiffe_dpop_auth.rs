@@ -23,7 +23,7 @@ use synapse::ledger::{InMemoryLedger, LedgerHandle, LedgerStore, UsageEntry};
 use synapse::pricing::PricingTable;
 use synapse::providers::Catalog;
 use synapse::routing::table::RouteTable;
-use synapse::server::router_with_auth;
+use synapse::server::{apps_with_auth, router_with_auth};
 use synapse::telemetry::{scrape, test_metrics, GatewayMetrics};
 use synapse_identity::{
     DpopSigner, MintTokenParams, SpiffeCredentials, TokenExchangeResponse,
@@ -670,4 +670,298 @@ async fn strict_mode_end_to_end_spiffe_mtls_sts_exchange_dpop_anti_downgrade_rep
 
     let _ = shutdown_tx.send(());
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn permissive_mode_rejects_orphan_and_bearer_mismatched_dpop_headers() {
+    init_crypto();
+    let upstream = mock_llm_upstream().await;
+    let (metrics, exporter) = test_metrics();
+    let (gw, store) = test_gateway(&upstream.uri(), metrics.clone()).await;
+
+    let settings = IdentitySettings {
+        mode: AuthMode::Permissive,
+        sts_ephemeral_key: true,
+        sts_issuer: "https://sts.synapse.local".into(),
+        ..IdentitySettings::default()
+    };
+    let auth = GatewayAuth::from_settings(&settings, metrics).unwrap();
+    let sts_signer = auth.sts_signer().unwrap().clone();
+    let app = router_with_auth(gw, auth);
+
+    // 1. Orphan DPoP header without Authorization in Permissive mode -> 401 (never downgraded to anonymous).
+    let dpop_signer = DpopSigner::generate().unwrap();
+    let orphan_proof = dpop_signer
+        .sign_proof("POST", "http://localhost/v1/chat/completions", None)
+        .unwrap();
+    let orphan_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("DPoP", orphan_proof.clone())
+                .header("x-synapse-tenant", "should-not-succeed")
+                .body(Body::from(chat_payload()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(orphan_resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(orphan_resp.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert!(store.entries.lock().is_empty());
+
+    // 2. Valid non-DPoP Bearer token WITH an unexpected DPoP header -> 401.
+    let (bearer_jwt, _) = sts_signer
+        .mint_access_token(&MintTokenParams {
+            sub: "bob".into(),
+            aud: Some("synapse-gateway".into()),
+            tenant: Some("bearer-org".into()),
+            scopes: vec!["llm:chat".into()],
+            agent_id: None,
+            cnf_jkt: None,
+            ttl_secs: 300,
+        })
+        .unwrap();
+    let mismatched_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer_jwt}"))
+                .header("DPoP", orphan_proof)
+                .body(Body::from(chat_payload()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatched_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Same valid Bearer token WITHOUT DPoP header succeeds -> 200.
+    let ok_bearer = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer_jwt}"))
+                .body(Body::from(chat_payload()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_bearer.status(), StatusCode::OK);
+
+    let metrics_text = scrape(&exporter);
+    assert!(
+        metrics_text.contains(
+            r#"synapse_auth_requests_total{mode="permissive",outcome="invalid_dpop",scheme="dpop"} 1"#
+        ),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(
+            r#"synapse_auth_requests_total{mode="permissive",outcome="invalid_dpop",scheme="bearer"} 1"#
+        ),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(
+            r#"synapse_auth_requests_total{mode="permissive",outcome="ok",scheme="bearer"} 1"#
+        ),
+        "{metrics_text}"
+    );
+}
+
+#[tokio::test]
+async fn strict_mode_gates_a2a_catalog_and_shared_admin_routes() {
+    init_crypto();
+    let upstream = mock_llm_upstream().await;
+    let (gw, _store) = test_gateway(&upstream.uri(), GatewayMetrics::noop()).await;
+
+    let settings = IdentitySettings {
+        mode: AuthMode::Strict,
+        sts_ephemeral_key: true,
+        sts_issuer: "https://sts.synapse.local".into(),
+        ..IdentitySettings::default()
+    };
+    let auth = GatewayAuth::from_settings(&settings, GatewayMetrics::noop()).unwrap();
+    let sts_signer = auth.sts_signer().unwrap().clone();
+    let registry = Arc::new(synapse_a2a::A2aRegistry::new());
+    let (app, separate_admin) = apps_with_auth(gw, registry, true, auth);
+    assert!(separate_admin.is_none());
+
+    // Unauthenticated A2A catalog and shared admin routes must return 401 in Strict mode.
+    let unauth_catalog = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/.well-known/a2a-agent-catalog.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_catalog.status(), StatusCode::UNAUTHORIZED);
+
+    let register_payload = json!({
+        "id": "ghg-agent",
+        "name": "GHG Agent",
+        "description": "emissions calculator",
+        "endpoint_url": "http://agent.local/a2a",
+        "card_url": "http://agent.local/.well-known/agent-card.json",
+        "tags": ["ghg"],
+        "card": {"name": "GHG Agent", "skills": []}
+    })
+    .to_string();
+
+    let unauth_admin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/internal/a2a/agents")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(register_payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_admin.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticated requests with DPoP succeed on both shared-admin registration and catalog discovery.
+    let dpop_signer = DpopSigner::generate().unwrap();
+    let (dpop_jwt, _) = sts_signer
+        .mint_access_token(&MintTokenParams {
+            sub: "admin-user".into(),
+            aud: Some("synapse-gateway".into()),
+            tenant: Some("acme".into()),
+            scopes: vec!["a2a:admin".into()],
+            agent_id: None,
+            cnf_jkt: Some(dpop_signer.jkt().to_string()),
+            ttl_secs: 300,
+        })
+        .unwrap();
+
+    let admin_proof = dpop_signer
+        .sign_proof(
+            "POST",
+            "http://localhost/internal/a2a/agents",
+            Some(&dpop_jwt),
+        )
+        .unwrap();
+    let authed_admin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/internal/a2a/agents")
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("DPoP {dpop_jwt}"))
+                .header("DPoP", admin_proof)
+                .body(Body::from(register_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authed_admin.status(), StatusCode::NO_CONTENT);
+
+    let catalog_proof = dpop_signer
+        .sign_proof(
+            "GET",
+            "http://localhost/.well-known/a2a-agent-catalog.json",
+            Some(&dpop_jwt),
+        )
+        .unwrap();
+    let authed_catalog = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/.well-known/a2a-agent-catalog.json")
+                .header(header::HOST, "localhost")
+                .header(header::AUTHORIZATION, format!("DPoP {dpop_jwt}"))
+                .header("DPoP", catalog_proof)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authed_catalog.status(), StatusCode::OK);
+    let catalog_body: Value = serde_json::from_slice(
+        &authed_catalog
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(catalog_body["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog_body["agents"][0]["id"], "ghg-agent");
+}
+
+#[tokio::test]
+async fn spiffe_dir_explicit_path_overrides_take_precedence() {
+    init_crypto();
+    let pki = TestSpiffePki::generate();
+    let tmp = TempDir::new().unwrap();
+    let base_dir = tmp.path().join("spire-base");
+    let override_dir = tmp.path().join("override-svid");
+
+    pki.write_spire_bundle_dir(
+        &base_dir,
+        "spiffe://prod.synapse.local/ns/synapse/sa/gateway-base",
+    );
+    pki.write_spire_bundle_dir(
+        &override_dir,
+        "spiffe://prod.synapse.local/ns/synapse/sa/gateway-override",
+    );
+
+    // 1. Corrupt bundle.pem in base_dir, but override SYNAPSE_SPIFFE_BUNDLE_PATH to valid bundle.
+    let valid_bundle_path = tmp.path().join("valid-ca-bundle.pem");
+    std::fs::write(&valid_bundle_path, pki.ca_cert.pem()).unwrap();
+    std::fs::write(base_dir.join("bundle.pem"), "corrupt-pem").unwrap();
+
+    let bundle_override_settings = IdentitySettings {
+        mode: AuthMode::Strict,
+        spiffe_dir: Some(base_dir.to_string_lossy().into_owned()),
+        spiffe_bundle_path: Some(valid_bundle_path.to_string_lossy().into_owned()),
+        spiffe_trust_domains: vec!["prod.synapse.local".into()],
+        sts_ephemeral_key: true,
+        ..IdentitySettings::default()
+    };
+    let (_, creds_a) = build_tls_server_config(&bundle_override_settings)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        creds_a.unwrap().current_spiffe_id().as_str(),
+        "spiffe://prod.synapse.local/ns/synapse/sa/gateway-base"
+    );
+
+    // 2. Restore bundle.pem in base_dir and override SYNAPSE_TLS_CERT_PATH + SYNAPSE_TLS_KEY_PATH.
+    std::fs::write(base_dir.join("bundle.pem"), pki.ca_cert.pem()).unwrap();
+    let cert_override_settings = IdentitySettings {
+        mode: AuthMode::Strict,
+        spiffe_dir: Some(base_dir.to_string_lossy().into_owned()),
+        tls_cert_path: Some(override_dir.join("svid.pem").to_string_lossy().into_owned()),
+        tls_key_path: Some(override_dir.join("key.pem").to_string_lossy().into_owned()),
+        spiffe_trust_domains: vec!["prod.synapse.local".into()],
+        sts_ephemeral_key: true,
+        ..IdentitySettings::default()
+    };
+    let (_, creds_b) = build_tls_server_config(&cert_override_settings)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        creds_b.unwrap().current_spiffe_id().as_str(),
+        "spiffe://prod.synapse.local/ns/synapse/sa/gateway-override"
+    );
 }

@@ -108,11 +108,15 @@ pub fn apps_with_auth(
     shared_admin: bool,
     auth: GatewayAuth,
 ) -> (Router, Option<Router>) {
-    let api =
-        router_with_auth(gateway, auth).merge(synapse_a2a::a2a_public_router(registry.clone()));
+    let a2a_public = synapse_a2a::a2a_public_router(registry.clone()).layer(
+        axum::middleware::from_fn_with_state(auth.clone(), auth_middleware),
+    );
+    let api = router_with_auth(gateway, auth.clone()).merge(a2a_public);
     let admin = synapse_a2a::a2a_admin_router(registry);
     if shared_admin {
-        (api.merge(admin), None)
+        let protected_admin =
+            admin.layer(axum::middleware::from_fn_with_state(auth, auth_middleware));
+        (api.merge(protected_admin), None)
     } else {
         (api, Some(admin))
     }

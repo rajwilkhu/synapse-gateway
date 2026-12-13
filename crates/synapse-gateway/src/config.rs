@@ -298,15 +298,17 @@ impl IdentitySettings {
         let oidc_issuer = get("SYNAPSE_OIDC_ISSUER");
         let oidc_audience = get("SYNAPSE_OIDC_AUDIENCE");
 
-        if tls_cert_path.is_some() != tls_key_path.is_some() {
-            anyhow::bail!(
-                "SYNAPSE_TLS_CERT_PATH and SYNAPSE_TLS_KEY_PATH must both be set when configuring explicit TLS credentials"
-            );
-        }
-        if spiffe_bundle_path.is_some() && tls_cert_path.is_none() && spiffe_dir.is_none() {
-            anyhow::bail!(
-                "SYNAPSE_SPIFFE_BUNDLE_PATH requires SYNAPSE_TLS_CERT_PATH and SYNAPSE_TLS_KEY_PATH (or SYNAPSE_SPIFFE_DIR)"
-            );
+        if spiffe_dir.is_none() {
+            if tls_cert_path.is_some() != tls_key_path.is_some() {
+                anyhow::bail!(
+                    "SYNAPSE_TLS_CERT_PATH and SYNAPSE_TLS_KEY_PATH must both be set when configuring explicit TLS credentials without SYNAPSE_SPIFFE_DIR"
+                );
+            }
+            if spiffe_bundle_path.is_some() && tls_cert_path.is_none() {
+                anyhow::bail!(
+                    "SYNAPSE_SPIFFE_BUNDLE_PATH requires SYNAPSE_TLS_CERT_PATH and SYNAPSE_TLS_KEY_PATH (or SYNAPSE_SPIFFE_DIR)"
+                );
+            }
         }
         if (spiffe_dir.is_some() || spiffe_bundle_path.is_some()) && spiffe_trust_domains.is_empty()
         {
@@ -730,7 +732,7 @@ mod tests {
                 .unwrap_err();
         assert!(tls_err.to_string().contains("SYNAPSE_TLS_KEY_PATH"));
 
-        // Bundle path without cert/key or spiffe_dir fails fast.
+        // Bundle path without cert/key or spiffe_dir fails fast, while bundle override WITH spiffe_dir succeeds.
         let bundle_err = IdentitySettings::from_env(&env(&[
             ("SYNAPSE_SPIFFE_BUNDLE_PATH", "/etc/tls/bundle.pem"),
             ("SYNAPSE_SPIFFE_TRUST_DOMAINS", "prod.synapse.local"),
@@ -739,6 +741,17 @@ mod tests {
         assert!(bundle_err
             .to_string()
             .contains("SYNAPSE_SPIFFE_BUNDLE_PATH"));
+
+        let bundle_override = IdentitySettings::from_env(&env(&[
+            ("SYNAPSE_SPIFFE_DIR", "/var/run/spire"),
+            ("SYNAPSE_SPIFFE_BUNDLE_PATH", "/etc/tls/custom-bundle.pem"),
+            ("SYNAPSE_SPIFFE_TRUST_DOMAINS", "prod.synapse.local"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            bundle_override.spiffe_bundle_path.as_deref(),
+            Some("/etc/tls/custom-bundle.pem")
+        );
 
         // OIDC JWKS URL without OIDC issuer fails fast.
         let oidc_err = IdentitySettings::from_env(&env(&[(

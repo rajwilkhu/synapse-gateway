@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -279,6 +279,19 @@ impl GatewayAuth {
         let mode_str = self.mode.as_str();
         let mut auth_headers = headers.get_all(header::AUTHORIZATION).iter();
         let Some(raw_auth) = auth_headers.next() else {
+            if headers.contains_key("dpop") {
+                self.metrics.auth_request(mode_str, "dpop", "invalid_dpop");
+                tracing::warn!(
+                    target: "synapse::auth",
+                    mode = mode_str,
+                    scheme = "dpop",
+                    "orphan DPoP header without Authorization rejected"
+                );
+                return Err(GatewayError::Unauthorized {
+                    message: "DPoP proof header requires Authorization: DPoP <token>".into(),
+                    www_authenticate: WWW_AUTH_DPOP_INVALID_REQUEST,
+                });
+            }
             return match self.mode {
                 AuthMode::Disabled => Ok(legacy_request_ctx_with_peer(headers, peer_spiffe)),
                 AuthMode::Permissive => {
@@ -594,6 +607,22 @@ impl GatewayAuth {
             });
         }
 
+        if headers.contains_key("dpop") {
+            self.metrics
+                .auth_request(mode_str, "bearer", "invalid_dpop");
+            tracing::warn!(
+                target: "synapse::auth",
+                mode = mode_str,
+                scheme = "bearer",
+                "rejected Bearer request carrying unexpected DPoP header"
+            );
+            return Err(GatewayError::Unauthorized {
+                message: "DPoP proof header must not be sent with Bearer authorization scheme"
+                    .into(),
+                www_authenticate: WWW_AUTH_DPOP_INVALID_REQUEST,
+            });
+        }
+
         if let (Some(peer), Some(ref act_sub)) = (peer_spiffe, &verified.agent_id) {
             if peer.as_str() != act_sub {
                 self.metrics
@@ -867,12 +896,46 @@ pub type TlsServerMaterial = (Arc<rustls::ServerConfig>, Option<Arc<SpiffeCreden
 pub fn build_tls_server_config(
     settings: &IdentitySettings,
 ) -> anyhow::Result<Option<TlsServerMaterial>> {
-    if let Some(ref dir) = settings.spiffe_dir {
+    if settings.spiffe_dir.is_some() || settings.spiffe_bundle_path.is_some() {
         if settings.spiffe_trust_domains.is_empty() {
-            anyhow::bail!("SYNAPSE_SPIFFE_DIR requires non-empty SYNAPSE_SPIFFE_TRUST_DOMAINS");
+            anyhow::bail!(
+                "SPIFFE mTLS configuration requires non-empty SYNAPSE_SPIFFE_TRUST_DOMAINS"
+            );
         }
-        let creds = SpiffeCredentials::from_dir(dir)
-            .with_context(|| format!("loading SPIFFE credentials from '{dir}'"))?;
+
+        let src = match (
+            &settings.tls_cert_path,
+            &settings.tls_key_path,
+            &settings.spiffe_bundle_path,
+        ) {
+            (Some(cert), Some(key), Some(bundle)) => SpiffeSourceConfig {
+                cert_path: PathBuf::from(cert),
+                key_path: PathBuf::from(key),
+                bundle_path: PathBuf::from(bundle),
+            },
+            _ => {
+                let Some(ref dir) = settings.spiffe_dir else {
+                    anyhow::bail!(
+                        "SYNAPSE_SPIFFE_BUNDLE_PATH requires SYNAPSE_TLS_CERT_PATH and SYNAPSE_TLS_KEY_PATH (or SYNAPSE_SPIFFE_DIR)"
+                    );
+                };
+                let mut src = SpiffeSourceConfig::from_dir(dir)
+                    .with_context(|| format!("detecting SPIFFE SVID layout in '{dir}'"))?;
+                if let Some(ref cert) = settings.tls_cert_path {
+                    src.cert_path = PathBuf::from(cert);
+                }
+                if let Some(ref key) = settings.tls_key_path {
+                    src.key_path = PathBuf::from(key);
+                }
+                if let Some(ref bundle) = settings.spiffe_bundle_path {
+                    src.bundle_path = PathBuf::from(bundle);
+                }
+                src
+            }
+        };
+
+        let creds =
+            SpiffeCredentials::load(src).context("loading SPIFFE X.509-SVID credentials")?;
         let _watcher = creds.spawn_watcher(SPIFFE_WATCHER_INTERVAL);
         let mut tls_cfg = creds
             .server_tls_config(
@@ -884,37 +947,18 @@ pub fn build_tls_server_config(
         return Ok(Some((Arc::new(tls_cfg), Some(creds))));
     }
 
-    if let (Some(ref cert_path), Some(ref key_path)) =
-        (&settings.tls_cert_path, &settings.tls_key_path)
-    {
-        if let Some(ref bundle_path) = settings.spiffe_bundle_path {
-            if settings.spiffe_trust_domains.is_empty() {
-                anyhow::bail!(
-                    "SYNAPSE_SPIFFE_BUNDLE_PATH requires non-empty SYNAPSE_SPIFFE_TRUST_DOMAINS"
-                );
-            }
-            let creds = SpiffeCredentials::load(SpiffeSourceConfig {
-                cert_path: cert_path.into(),
-                key_path: key_path.into(),
-                bundle_path: bundle_path.into(),
-            })
-            .context("loading explicit SPIFFE mTLS credentials")?;
-            let _watcher = creds.spawn_watcher(SPIFFE_WATCHER_INTERVAL);
-            let mut tls_cfg = creds
-                .server_tls_config(
-                    settings.spiffe_trust_domains.clone(),
-                    settings.mode == AuthMode::Strict,
-                )
-                .context("building explicit SPIFFE mTLS ServerConfig")?;
-            tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            return Ok(Some((Arc::new(tls_cfg), Some(creds))));
+    match (&settings.tls_cert_path, &settings.tls_key_path) {
+        (Some(cert_path), Some(key_path)) => {
+            let tls_cfg = build_plain_tls_config(Path::new(cert_path), Path::new(key_path))?;
+            Ok(Some((Arc::new(tls_cfg), None)))
         }
-
-        let tls_cfg = build_plain_tls_config(Path::new(cert_path), Path::new(key_path))?;
-        return Ok(Some((Arc::new(tls_cfg), None)));
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!(
+                "SYNAPSE_TLS_CERT_PATH and SYNAPSE_TLS_KEY_PATH must both be set when configuring plain TLS"
+            );
+        }
+        (None, None) => Ok(None),
     }
-
-    Ok(None)
 }
 
 fn build_plain_tls_config(
