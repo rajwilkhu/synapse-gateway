@@ -164,26 +164,29 @@ table:
 
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `id` | string | Yes | — | Registry id, used in the `/a2a/agents/{id}/...` paths. |
+| `id` | string | Yes | — | Registry id, used in `/a2a/agents/{id}/...` (`1..=128` `[A-Za-z0-9._-]` characters, not `.` or `..`). |
 | `name` | string | Yes | — | Display name in the catalogue. |
 | `description` | string | Yes | — | Description in the catalogue. |
-| `endpoint_url` | string | Yes | — | Absolute URL where the agent serves A2A. |
+| `endpoint_url` | string | Yes | — | Private or upstream absolute URL where the agent serves A2A. |
 | `card_url` | string | Yes | — | Absolute URL of the agent's card. The gateway fetches it at startup. |
 | `tags` | array of strings | No | `[]` | Catalogue tags. |
 | `ttl_seconds` | integer | No | no expiry | Seconds after startup when the agent leaves the catalogue. |
+| `policy` | string | No | the `default` policy | Guardrail policy name from `guardrails.toml` applied on `POST /a2a/agents/{id}`. |
 
 ```toml
 [[a2a_agents]]
 id = "invoice-agent"
 name = "Invoice agent"
 description = "Extracts line items from invoices"
-endpoint_url = "https://agents.example.com/invoice"
-card_url = "https://agents.example.com/invoice/.well-known/agent-card.json"
+endpoint_url = "http://invoice-svc.internal:8000/a2a"
+card_url = "http://invoice-svc.internal:8000/.well-known/agent-card.json"
 tags = ["finance"]
+policy = "default"
 ```
 
-At startup the gateway fetches each agent's card from `card_url`, with a 15-second timeout.
-Connection errors, `5xx` and `429` responses are retried twice with backoff. An agent whose
-card can't be fetched is logged and skipped, and the gateway starts without it; a duplicate
-`id` is also skipped. The registry and its endpoints are described in
-[A2A agent registry](./http-api.md#a2a-agent-registry).
+Under `SYNAPSE_GUARDRAILS=required`, any explicit `policy` must exist in `guardrails.toml` or the
+gateway refuses to start. At startup the gateway fetches each agent's card from `card_url`, with a
+15-second timeout. Connection errors, `5xx` and `429` responses are retried twice with backoff. An
+agent with an invalid `id` or whose card can't be fetched is logged and skipped, and the gateway
+starts without it; a duplicate `id` is also skipped. The registry and its endpoints are described
+in [A2A agent registry](./http-api.md#a2a-agent-registry).

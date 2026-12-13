@@ -1,11 +1,24 @@
 ---
 sidebar_position: 4
-title: Discovery
-description: List registered A2A agents, fetch an agent's card, and resolve an agent id to its endpoint through the gateway's public A2A endpoints.
+title: Discovery and proxy
+description: Discover registered A2A agents with gateway-rewritten URLs and call them through POST /a2a/agents/{id} with authentication, identity stamping, and guardrail screening.
 ---
 
-Clients use three public endpoints to find agents. They are read-only and served on the
-gateway's API port. None of them contacts the agents: they return what was registered.
+Clients use three read-only endpoints on the gateway's API port to discover agents, and one
+data-plane endpoint (`POST /a2a/agents/{id}`) to invoke them. All four routes sit behind
+`GatewayAuth` (`SYNAPSE_AUTH_MODE`).
+
+When served by `synapse-gateway`, the three discovery endpoints rewrite every advertised URL so
+standard A2A SDKs route tasks through the gateway automatically while private upstream origins
+never leave the gateway:
+
+- `endpoint_url` becomes `{gateway}/a2a/agents/{id}`
+- `card_url` becomes `{gateway}/a2a/agents/{id}/.well-known/agent-card.json`
+- `card["url"]` (when `card` is a JSON object) becomes `{gateway}/a2a/agents/{id}`
+
+`{gateway}` is taken from `SYNAPSE_PUBLIC_URL` when set; otherwise it is derived per request from
+the validated `Host` header (rejecting malformed or duplicate `Host` headers with `400 Bad
+Request`) and the listener scheme (`https` on the mTLS/TLS listener, `http` on plain TCP).
 
 ## `GET /.well-known/a2a-agent-catalog.json`
 
@@ -19,26 +32,27 @@ Lists every agent that hasn't expired:
       "id": "invoice-agent",
       "name": "Invoice agent",
       "description": "Extracts line items from invoices",
-      "card_url": "https://agents.example.com/invoice/.well-known/agent-card.json",
-      "endpoint_url": "https://agents.example.com/invoice",
+      "card_url": "https://gateway.example.com/a2a/agents/invoice-agent/.well-known/agent-card.json",
+      "endpoint_url": "https://gateway.example.com/a2a/agents/invoice-agent",
       "tags": ["finance"]
     }
   ]
 }
 ```
 
-`version` is always `"1.0"`. The catalogue doesn't include the cards, and the order of
-`agents` is not defined, so sort it yourself if you display it.
+`version` is always `"1.0"`. The catalogue doesn't include the cards or internal `policy` names,
+and the order of `agents` is not defined, so sort it yourself if you display it.
 
 ## `GET /a2a/agents/{id}/.well-known/agent-card.json`
 
-Returns the agent's card exactly as it was registered or fetched at startup:
+Returns the agent's card as registered or fetched at startup, with top-level `"url"` rewritten to
+the gateway proxy endpoint:
 
 ```json
 {
   "name": "Invoice agent",
   "description": "Extracts line items from invoices",
-  "url": "https://agents.example.com/invoice",
+  "url": "https://gateway.example.com/a2a/agents/invoice-agent",
   "version": "1.0",
   "skills": []
 }
@@ -48,31 +62,90 @@ Returns `404` with an empty body if the id is unknown or has expired.
 
 ## `GET /a2a/agents/{id}/resolve`
 
-Returns the endpoint to call, with the card, in one request:
+Returns the gateway proxy endpoint to call, with the rewritten card, in one request:
 
 ```json
 {
   "id": "invoice-agent",
-  "endpoint_url": "https://agents.example.com/invoice",
-  "card_url": "https://agents.example.com/invoice/.well-known/agent-card.json",
+  "endpoint_url": "https://gateway.example.com/a2a/agents/invoice-agent",
+  "card_url": "https://gateway.example.com/a2a/agents/invoice-agent/.well-known/agent-card.json",
   "card": {
     "name": "Invoice agent",
     "description": "Extracts line items from invoices",
-    "url": "https://agents.example.com/invoice",
+    "url": "https://gateway.example.com/a2a/agents/invoice-agent",
     "version": "1.0",
     "skills": []
   }
 }
 ```
 
-Returns `404` with an empty body if the id is unknown or has expired. Clients then talk A2A to
-`endpoint_url` directly; the gateway is not in that path.
+Returns `404` with an empty body if the id is unknown or has expired.
+
+## `POST /a2a/agents/{id}`
+
+Proxies a single JSON-RPC 2.0 request to the registered agent's private `endpoint_url`, handling
+both unary JSON responses (`message/send`, `tasks/send`, `tasks/get`, `tasks/cancel`, and custom
+methods) and Server-Sent Events (`text/event-stream`) streams (`message/stream`,
+`tasks/sendSubscribe`, `tasks/resubscribe`, or any request with `Accept: text/event-stream`).
+
+- **Envelope and limits:** the body must be a single JSON-RPC 2.0 object (`"jsonrpc": "2.0"`,
+  non-empty `"method"` up to 128 bytes, optional string/number/null `"id"`). Request and unary
+  response bodies are capped at `16 MiB`; individual SSE frames are capped at `4 MiB` with a
+  `3600s` total stream timeout. HTTP redirects from the upstream agent are never followed. An
+  unknown or expired `{id}` returns `404` with JSON-RPC error `-32004`; an unreachable or
+  oversized upstream response returns `502` with `-32003` (or a terminal `-32003` SSE event once
+  streaming has started).
+- **Verified identity headers:** inbound `Authorization`, `DPoP`, `Cookie`, hop-by-hop headers,
+  and caller-supplied `x-synapse-*` headers are stripped before forwarding. The gateway stamps
+  verified headers from the authenticated request context: `x-request-id`, `x-synapse-tenant`,
+  and (when present) `x-synapse-workspace`, `x-synapse-user`, and `x-synapse-agent-id`.
+- **Input and output guardrail screening (`lane="a2a"`):** each agent is screened under its
+  configured `policy`, or `"default"` when none is set:
+  - **Input (`scanners` + `classifier`):** screens text and structured data leaves in
+    `params.message.parts` (`TextPart` and `DataPart`), `metadata`, and custom parameters, while
+    skipping encoded media fields and read-only control methods (`tasks/get`, `tasks/cancel`,
+    `tasks/resubscribe`, push-notification config reads, and
+    `agent/authenticatedExtendedCard`). Masking rewrites matched spans in place before forwarding
+    and sets `x-synapse-guard: masked` on the response. A blocking match stops before calling the
+    upstream agent and returns HTTP `400` with `x-synapse-guard: blocked` and JSON-RPC error
+    `-32001`.
+  - **Output (`output_scanners`):** screens agent messages and artifact parts (`TextPart` and
+    `DataPart`) on unary `result` payloads and on each SSE frame, skipping echoed `"user"` turns
+    in `result.history`. Masking rewrites the JSON payload or SSE `data:` frame in place and sets
+    `x-synapse-guard: masked` (on unary responses, or when input was also masked on streams). A
+    blocking match on a unary response returns HTTP `200` with `x-synapse-guard: blocked` and a
+    JSON-RPC `-32001` error body; on an SSE stream it emits one terminal JSON-RPC `-32001` error
+    event and closes the stream.
+
+Example content-policy error payload (`-32001`):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "req-1",
+  "error": {
+    "code": -32001,
+    "message": "Request blocked by content policy 'default'",
+    "data": {
+      "type": "content_policy_violation",
+      "policy": "default",
+      "scanners": ["prompt_injection"],
+      "patterns": []
+    }
+  }
+}
+```
+
+Every proxied call records `synapse_a2a_requests_total` and
+`synapse_a2a_request_duration_seconds` (see
+[Metrics catalogue](../../reference/metrics-catalogue.md#a2a)) and writes a cost-ledger row with
+`provider = "a2a"`, `model = <id>`, `route = "a2a:<id>"`, `lane = "a2a"`, and `op = "a2a_call"`.
 
 ## Expiry
 
-An agent registered with `ttl_seconds` disappears from all three endpoints once that many
-seconds have passed since it was registered. Expiry is checked when an endpoint is called,
-so there is no background clean-up and no delay: the first request after the deadline no
+An agent registered with `ttl_seconds` disappears from discovery and `POST /a2a/agents/{id}` once
+that many seconds have passed since it was registered. Expiry is checked when an endpoint is
+called, so there is no background clean-up and no delay: the first request after the deadline no
 longer sees the agent.
 
 To keep an agent listed with a time to live, have its host register it again before the

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A2A data-plane proxy (`POST /a2a/agents/{id}`), gateway-rewritten discovery, and `GuardLane::A2a` input/output screening**:
+  - **Gateway-rewritten discovery**: `GET /.well-known/a2a-agent-catalog.json`, `GET /a2a/agents/{id}/.well-known/agent-card.json`, and `GET /a2a/agents/{id}/resolve` rewrite `endpoint_url`, `card_url`, and `card["url"]` to `{gateway}/a2a/agents/{id}` (derived from `SYNAPSE_PUBLIC_URL`, or per request from the validated `Host` header and TLS connection scheme) so upstream agent URLs stay private behind the gateway.
+  - **JSON-RPC 2.0 unary & SSE data-plane proxy (`POST /a2a/agents/{id}`)**: forwards single JSON-RPC 2.0 requests and streams `text/event-stream` responses (`16 MiB` body limit, `4 MiB` per-SSE-frame cap, `3600s` stream timeout, `redirect::Policy::none()`), gated behind `GatewayAuth` (`Disabled`, `Permissive`, `Strict`), stripping caller `Authorization`, `DPoP`, `Cookie`, and spoofed `x-synapse-*` headers, and stamping verified `x-request-id`, `x-synapse-tenant`, `x-synapse-workspace`, `x-synapse-user`, and `x-synapse-agent-id` headers on upstream calls.
+  - **Per-agent guardrail screening (`GuardLane::A2a`)**: agents in `a2a.toml` and `POST /internal/a2a/agents` accept an optional `policy` (default `"default"`), validated at startup via `guard::validate_a2a_policies` and `guard::validate_a2a_policy_refs` under `SYNAPSE_GUARDRAILS=required`. Screens inbound and outbound `TextPart` and structured `DataPart` payloads in place across unary JSON-RPC and SSE frames (`lane="a2a"`, `direction="input"|"output"`), masking matches (`x-synapse-guard: masked`) or blocking with JSON-RPC error `-32001` (`x-synapse-guard: blocked`), while skipping read-only control methods (`tasks/get`, `tasks/cancel`, `tasks/resubscribe`, push-notification config reads, `agent/authenticatedExtendedCard`) and echoed `user` turns in `result.history`.
+  - **Telemetry & cost ledger**: records `synapse_a2a_requests_total{agent, method, mode, outcome}` and `synapse_a2a_request_duration_seconds{agent, method}`, and writes `UsageEntry` rows with `provider = "a2a"`, `model = <id>`, `route = "a2a:<id>"`, `lane = "a2a"`, and `op = "a2a_call"`.
+
+### Changed
+
+- **Breaking (library):** `GuardLane` has a new `A2a` variant (`label() => "a2a"`). Rust library embedders matching `GuardLane` exhaustively without a wildcard arm must handle it.
+
 ## [2.0.10] - 2026-12-13
 
 ## [2.0.9] - 2026-12-13

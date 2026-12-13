@@ -31,36 +31,41 @@ curl -s -X POST localhost:8081/internal/a2a/agents \
   "id": "invoice-agent",
   "name": "Invoice agent",
   "description": "Extracts line items from invoices",
-  "endpoint_url": "https://agents.example.com/invoice",
-  "card_url": "https://agents.example.com/invoice/.well-known/agent-card.json",
+  "endpoint_url": "http://invoice-svc.internal:8000/a2a",
+  "card_url": "http://invoice-svc.internal:8000/.well-known/agent-card.json",
   "tags": ["finance"],
   "card": {
     "name": "Invoice agent",
     "description": "Extracts line items from invoices",
-    "url": "https://agents.example.com/invoice",
+    "url": "http://invoice-svc.internal:8000/a2a",
     "version": "1.0",
     "skills": []
   },
-  "ttl_seconds": 3600
+  "ttl_seconds": 3600,
+  "policy": "strict-pii"
 }
 ```
 
 | Campo | Tipo | Obligatorio | Descripción |
 |---|---|---|---|
-| `id` | string | Sí | Clave en el registro, usada en los paths `/a2a/agents/{id}/...`. |
+| `id` | string | Sí | Clave en el registro, usada en `/a2a/agents/{id}/...` (`1..=128` caracteres `[A-Za-z0-9._-]`, distinto de `.` y `..`). |
 | `name` | string | Sí | Nombre visible en el catálogo. |
 | `description` | string | Sí | Resumen breve en el catálogo. |
-| `endpoint_url` | string | Sí | URL absoluta en la que el agente sirve A2A JSON-RPC. |
-| `card_url` | string | Sí | URL absoluta de la agent card del agente, que aparece en el catálogo. |
+| `endpoint_url` | string | Sí | URL absoluta privada o de origen en la que el agente sirve A2A JSON-RPC. |
+| `card_url` | string | Sí | URL de origen de la agent card del agente (reescrita en las respuestas de descubrimiento del gateway). |
 | `tags` | array of strings | Sí | Etiquetas libres; envía `[]` si no hay ninguna. |
-| `card` | any JSON | Sí | La agent card, que se guarda y se devuelve sin cambios. |
+| `card` | any JSON | Sí | La agent card (servida por el gateway con el campo `"url"` de nivel superior reescrito a `{gateway}/a2a/agents/{id}`). |
 | `ttl_seconds` | integer | No | Segundos hasta que el agente caduca. Omítelo para que no caduque. |
+| `policy` | string | No | Nombre de la política de guardrails de `guardrails.toml` para `POST /a2a/agents/{id}`. Omítelo para usar `"default"`. |
 
-El gateway guarda la petición tal cual: no obtiene `card_url` ni comprueba que la agent card
-coincida con los demás campos. Mantén `card` como una agent card A2A válida, porque los clientes
-la reciben literalmente.
+El gateway guarda el registro sin descargar `card_url` ni comprobar que la agent card coincida
+con los demás campos. Mantén `card` como una agent card A2A válida: el descubrimiento público la
+devuelve tal como se guardó salvo por reescribir su campo `"url"` de nivel superior a la URL de
+proxy del gateway, y nunca expone `policy` ni el `endpoint_url` de origen.
 
-Devuelve `204 No Content`. Un cuerpo que no es JSON, o al que le falta un campo obligatorio, lo
+Devuelve `204 No Content`. Si `id` incumple las reglas de longitud o caracteres (`1..=128`
+caracteres ASCII `[A-Za-z0-9._-]`, excluyendo `.` y `..`), el endpoint devuelve `400 Bad Request`
+sin modificar el registro. Un cuerpo que no es JSON, o al que le falta un campo obligatorio, lo
 rechaza el parser JSON con un estado `4xx` antes de registrar nada.
 
 ### Ids duplicados {#duplicate-ids}
@@ -87,7 +92,7 @@ que es seguro llamarlo en cada apagado.
 
 ## Relacionado {#related}
 
-- [Descubrimiento](./discovery.md): lo que ven los clientes después de un registro.
+- [Descubrimiento y proxy](./discovery.md): lo que ven los clientes después de un registro y cómo se hacen de proxy las llamadas.
 - [Semilla estática](./static-seed.md): registra agentes al arrancar.
 - [API HTTP](../../reference/http-api.md#a2a-agent-registry): los mismos endpoints junto al
   resto de la API del gateway.

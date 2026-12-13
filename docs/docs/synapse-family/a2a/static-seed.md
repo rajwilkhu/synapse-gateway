@@ -1,7 +1,7 @@
 ---
 sidebar_position: 2
 title: Static seed
-description: Seed the A2A registry at gateway startup from a2a.toml, and how the gateway fetches each agent's card.
+description: Seed the A2A registry at gateway startup from a2a.toml, assign per-agent guardrail policies, and how the gateway fetches each agent's card.
 ---
 
 List agents in a seed file when they should be in the catalogue from the moment the gateway
@@ -18,38 +18,54 @@ an `[[a2a_agents]]` table:
 id = "invoice-agent"
 name = "Invoice agent"
 description = "Extracts line items from invoices"
-endpoint_url = "https://agents.example.com/invoice"
-card_url = "https://agents.example.com/invoice/.well-known/agent-card.json"
+endpoint_url = "http://invoice-svc.internal:8000/a2a"
+card_url = "http://invoice-svc.internal:8000/.well-known/agent-card.json"
 tags = ["finance"]
+policy = "strict-pii"
 
 [[a2a_agents]]
 id = "ghg-emissions"
 name = "GHG emissions"
 description = "Estimates greenhouse gas emissions"
-endpoint_url = "https://agents.example.com/ghg"
-card_url = "https://agents.example.com/ghg/.well-known/agent-card.json"
+endpoint_url = "http://ghg-svc.internal:8000/a2a"
+card_url = "http://ghg-svc.internal:8000/.well-known/agent-card.json"
 tags = ["ghg", "emissions"]
 ttl_seconds = 86400
 ```
 
-`id`, `name`, `description`, `endpoint_url` and `card_url` are required; `tags` and
-`ttl_seconds` are optional. Unlike a registration through the admin API, the seed file has no
-`card` field: the gateway fetches the card. Every key is described in
+`id`, `name`, `description`, `endpoint_url` and `card_url` are required; `tags`, `ttl_seconds`,
+and `policy` are optional:
+
+- `id` must be 1 to 128 ASCII characters from `[A-Za-z0-9._-]`, and cannot be `.` or `..`. An
+  entry with an invalid `id` is skipped with a warning during seeding.
+- `policy` names the guardrail policy from `guardrails.toml` used to screen requests and
+  responses on `POST /a2a/agents/{id}`. Surrounding whitespace is trimmed, and an omitted or
+  blank `policy` falls back to `"default"` when proxied.
+
+Unlike a registration through the admin API, the seed file has no `card` field: the gateway
+fetches the card at startup, stores the private `endpoint_url` internally, and rewrites public
+discovery responses to point at `{gateway}/a2a/agents/{id}`. Every key is described in
 [Configuration keys](../../reference/configuration-keys.md#a2atoml).
 
 ## What happens at startup
 
 - **No file:** the registry starts empty and the gateway logs that it found no seed file.
 - **A file that can't be read or parsed:** the gateway doesn't start.
+- **Undefined `policy` under `SYNAPSE_GUARDRAILS=required`:** before fetching any cards, the
+  gateway checks every explicit `policy` in `a2a.toml` against `guardrails.toml`. If the
+  guardrails file is missing or doesn't define a named policy, the gateway refuses to start
+  (under `SYNAPSE_GUARDRAILS=optional`, it logs a warning instead).
 - **Otherwise,** the gateway handles the agents one after another, before it starts serving:
-  1. It fetches the card with `GET card_url`, allowing 15 seconds per attempt.
-  2. Connection errors, timeouts, `5xx` and `429` responses are retried up to twice, with
+  1. If `id` fails validation (`1..=128` `[A-Za-z0-9._-]` characters, not `.` or `..`), the
+     entry is skipped with a warning before any HTTP call is made.
+  2. It fetches the card with `GET card_url`, allowing 15 seconds per attempt.
+  3. Connection errors, timeouts, `5xx` and `429` responses are retried up to twice, with
      exponential backoff starting at 200 ms. Any other non-`2xx` status, or a body that
      isn't JSON, fails at once.
-  3. If the card can't be fetched, the agent is skipped with a warning and the gateway
+  4. If the card can't be fetched, the agent is skipped with a warning and the gateway
      carries on without it. An agent host that is still starting can't stop the gateway
      from coming up.
-  4. Otherwise the agent is registered with the fetched card.
+  5. Otherwise the agent is registered with the fetched card.
 
 The card is fetched once. The registry doesn't refresh it later, so an agent whose card
 changes needs a gateway restart, or a `DELETE` and `POST` through the

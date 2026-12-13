@@ -29,9 +29,10 @@ All speak plain HTTP and none authenticates callers; see
 | `POST` | `/typesafe/v1/systemone` | Jev passthrough to TypeSafe System One. |
 | `POST` | `/internal/a2a/agents` | Register an A2A agent (admin listener, `SYNAPSE_ADMIN_ADDR`). |
 | `DELETE` | `/internal/a2a/agents/{id}` | Remove an A2A agent (admin listener, `SYNAPSE_ADMIN_ADDR`). |
-| `GET` | `/.well-known/a2a-agent-catalog.json` | List the registered A2A agents. |
-| `GET` | `/a2a/agents/{id}/.well-known/agent-card.json` | One agent's A2A card. |
-| `GET` | `/a2a/agents/{id}/resolve` | One agent's endpoint and card. |
+| `GET` | `/.well-known/a2a-agent-catalog.json` | List the registered A2A agents (with gateway-rewritten URLs). |
+| `GET` | `/a2a/agents/{id}/.well-known/agent-card.json` | One agent's A2A card (with `url` rewritten). |
+| `GET` | `/a2a/agents/{id}/resolve` | One agent's gateway endpoint and card. |
+| `POST` | `/a2a/agents/{id}` | Proxy an A2A JSON-RPC 2.0 or SSE request to a registered agent. |
 | `GET` | `/metrics` and `/` (metrics port) | Prometheus metrics. |
 
 Any other path returns `404` with an empty body, and a known path with the wrong method returns
@@ -39,7 +40,7 @@ Any other path returns `404` with an empty body, and a known path with the wrong
 
 ## Request headers
 
-Every endpoint except health, models, A2A and metrics reads these optional attribution headers
+Every endpoint except health, models, A2A discovery/admin and metrics reads these optional attribution headers
 and records them on the request's [cost ledger](../guides/cost-ledger.md) rows.
 [Tenant attribution](../guides/tenant-attribution.md#attribution-headers) explains each one.
 
@@ -253,31 +254,35 @@ passthrough](../guides/jev-lane.md#jev-passthrough).
 
 ## A2A agent registry
 
-The gateway binary serves an in-memory registry of A2A agents, seeded at startup from
-`a2a.toml` (see [Configuration keys](./configuration-keys.md#a2atoml)). Each gateway instance
-has its own registry. The admin endpoints are served on `SYNAPSE_ADMIN_ADDR` (default
-`127.0.0.1:8081`), not on the API port, unless it is set to `shared`.
+The gateway binary serves an in-memory registry and data-plane proxy of A2A agents, seeded at
+startup from `a2a.toml` (see [Configuration keys](./configuration-keys.md#a2atoml)). Each gateway
+instance has its own registry. The admin endpoints are served on `SYNAPSE_ADMIN_ADDR` (default
+`127.0.0.1:8081`), not on the API port, unless it is set to `shared`. Public discovery and
+`POST /a2a/agents/{id}` are served on the API port behind `GatewayAuth`.
 
 ### `POST /internal/a2a/agents`
 
-Registers an agent. Every field except `ttl_seconds` is required:
+Registers an agent. Every field except `ttl_seconds` and `policy` is required:
 
 ```json
 {
   "id": "invoice-agent",
   "name": "Invoice agent",
   "description": "Extracts line items from invoices",
-  "endpoint_url": "https://agents.example.com/invoice",
-  "card_url": "https://agents.example.com/invoice/.well-known/agent-card.json",
+  "endpoint_url": "http://invoice-svc.internal:8000/a2a",
+  "card_url": "http://invoice-svc.internal:8000/.well-known/agent-card.json",
   "tags": ["finance"],
-  "card": { "name": "Invoice agent", "skills": [] },
-  "ttl_seconds": 3600
+  "card": { "name": "Invoice agent", "url": "http://invoice-svc.internal:8000/a2a", "skills": [] },
+  "ttl_seconds": 3600,
+  "policy": "default"
 }
 ```
 
-Returns `204`. If the id is already registered, the existing entry is kept and the request
-still returns `204`. With `ttl_seconds`, the agent disappears from the catalogue that many
-seconds after registration.
+Returns `204`. `id` must be `1..=128` ASCII `[A-Za-z0-9._-]` characters (not `.` or `..`), or the
+endpoint returns `400`. If the id is already registered, the existing entry is kept and the
+request still returns `204`. With `ttl_seconds`, the agent disappears from the catalogue that many
+seconds after registration. `policy` names the guardrail policy applied on
+`POST /a2a/agents/{id}` (default `"default"`).
 
 ### `DELETE /internal/a2a/agents/{id}`
 
@@ -290,6 +295,9 @@ The `/internal/` endpoints have no authentication. Block them at your proxy; see
 
 ### `GET /.well-known/a2a-agent-catalog.json`
 
+Lists unexpired agents with `endpoint_url` and `card_url` rewritten to the gateway's own origin
+(`SYNAPSE_PUBLIC_URL`, or derived from the validated `Host` header and TLS listener scheme):
+
 ```json
 {
   "version": "1.0",
@@ -297,8 +305,8 @@ The `/internal/` endpoints have no authentication. Block them at your proxy; see
     "id": "invoice-agent",
     "name": "Invoice agent",
     "description": "Extracts line items from invoices",
-    "card_url": "https://agents.example.com/invoice/.well-known/agent-card.json",
-    "endpoint_url": "https://agents.example.com/invoice",
+    "card_url": "https://gateway.example.com/a2a/agents/invoice-agent/.well-known/agent-card.json",
+    "endpoint_url": "https://gateway.example.com/a2a/agents/invoice-agent",
     "tags": ["finance"]
   }]
 }
@@ -306,12 +314,34 @@ The `/internal/` endpoints have no authentication. Block them at your proxy; see
 
 ### `GET /a2a/agents/{id}/.well-known/agent-card.json`
 
-Returns the agent's card as registered, or `404` with an empty body.
+Returns the agent's card with top-level `"url"` rewritten to `{gateway}/a2a/agents/{id}`, or `404`
+with an empty body.
 
 ### `GET /a2a/agents/{id}/resolve`
 
-Returns `{"id", "endpoint_url", "card_url", "card"}` for the agent, or `404` with an empty
-body.
+Returns `{"id", "endpoint_url", "card_url", "card"}` for the agent with `endpoint_url`,
+`card_url`, and `card["url"]` rewritten to the gateway proxy URL, or `404` with an empty body.
+
+### `POST /a2a/agents/{id}`
+
+Proxies a single JSON-RPC 2.0 request to the agent's registered upstream `endpoint_url` (`16 MiB`
+body limit, HTTP redirects disabled) and returns either a unary JSON response or a
+`text/event-stream` SSE stream (`4 MiB` per-frame cap, `3600s` stream timeout).
+
+- Strips inbound `Authorization`, `DPoP`, `Cookie`, and caller `x-synapse-*` headers, and stamps
+  verified `x-request-id`, `x-synapse-tenant`, `x-synapse-workspace`, `x-synapse-user`, and
+  `x-synapse-agent-id` headers on the upstream call.
+- Screens inbound and outbound `TextPart` and structured `DataPart` payloads under the agent's
+  `policy` (default `"default"`, `lane="a2a"`), skipping read-only control methods (`tasks/get`,
+  `tasks/cancel`, `tasks/resubscribe`, push-notification config reads,
+  `agent/authenticatedExtendedCard`) and echoed `"user"` turns in `result.history`.
+- Masks matches in place (`x-synapse-guard: masked`). Blocks input matches with HTTP `400` and
+  JSON-RPC `-32001` (`x-synapse-guard: blocked`), unary output matches with HTTP `200` and
+  JSON-RPC `-32001` (`x-synapse-guard: blocked`), and streamed output matches with a terminal
+  JSON-RPC `-32001` SSE event.
+- Unknown or expired `{id}` returns `404` (`-32004`); upstream transport/size errors return `502`
+  (`-32003`). Records `synapse_a2a_*` metrics and an `a2a_call` ledger row. See
+  [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
 
 ## Metrics
 
