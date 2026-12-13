@@ -262,7 +262,9 @@ impl IdentitySettings {
         };
 
         let mode = AuthMode::from_env(env)?;
-        let public_url = get("SYNAPSE_PUBLIC_URL");
+        let public_url = get("SYNAPSE_PUBLIC_URL")
+            .map(|raw| validate_public_url(&raw))
+            .transpose()?;
         let spiffe_dir = get("SYNAPSE_SPIFFE_DIR");
         let tls_cert_path = get("SYNAPSE_TLS_CERT_PATH");
         let tls_key_path = get("SYNAPSE_TLS_KEY_PATH");
@@ -344,6 +346,44 @@ impl IdentitySettings {
             oidc_audience,
         })
     }
+}
+
+/// Validate and normalize `SYNAPSE_PUBLIC_URL` (`http` or `https`, non-empty host, no userinfo,
+/// query, or fragment).
+pub fn validate_public_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'?' | b'#' | b'@' | b'\\'))
+    {
+        anyhow::bail!(
+            "invalid SYNAPSE_PUBLIC_URL '{raw}': must not contain userinfo, query, fragment, or control characters"
+        );
+    }
+
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| anyhow::anyhow!("invalid SYNAPSE_PUBLIC_URL '{raw}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!(
+            "invalid SYNAPSE_PUBLIC_URL '{raw}': scheme must be 'http' or 'https', got '{}'",
+            parsed.scheme()
+        );
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        anyhow::bail!("invalid SYNAPSE_PUBLIC_URL '{raw}': missing host");
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        anyhow::bail!(
+            "invalid SYNAPSE_PUBLIC_URL '{raw}': must not contain userinfo, query, or fragment"
+        );
+    }
+
+    Ok(trimmed.trim_end_matches('/').to_string())
 }
 
 /// Resolve the GCP project id for Vertex from an env map.
@@ -760,5 +800,30 @@ mod tests {
         )]))
         .unwrap_err();
         assert!(oidc_err.to_string().contains("SYNAPSE_OIDC_ISSUER"));
+
+        // SYNAPSE_PUBLIC_URL is validated even when STS is disabled.
+        for bad_url in [
+            "ftp://gateway.example.com",
+            "https://user:pass@gateway.example.com",
+            "https://gateway.example.com?foo=bar",
+            "https://gateway.example.com?",
+            "https://gateway.example.com#frag",
+        ] {
+            let err =
+                IdentitySettings::from_env(&env(&[("SYNAPSE_PUBLIC_URL", bad_url)])).unwrap_err();
+            assert!(
+                err.to_string().contains("SYNAPSE_PUBLIC_URL"),
+                "for '{bad_url}': {err}"
+            );
+        }
+        let valid_pub = IdentitySettings::from_env(&env(&[(
+            "SYNAPSE_PUBLIC_URL",
+            "https://gateway.example.com:8443/",
+        )]))
+        .unwrap();
+        assert_eq!(
+            valid_pub.public_url.as_deref(),
+            Some("https://gateway.example.com:8443")
+        );
     }
 }

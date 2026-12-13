@@ -4,6 +4,7 @@
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,12 +20,12 @@ use hyper_util::service::TowerToHyperService;
 use rustls::pki_types::CertificateDer;
 use serde_json::json;
 use synapse_identity::{
-    extract_spiffe_id_from_der, DpopVerifier, IdentityError, JwksVerifier, JwksVerifierConfig,
-    PeerSpiffeId, SpiffeCredentials, SpiffeId, SpiffeSourceConfig, StsConfig, StsEngine, StsSigner,
-    TokenExchangeRequest, TrustedAgentRule,
+    canonical_htu, extract_spiffe_id_from_der, DpopVerifier, IdentityError, JwksVerifier,
+    JwksVerifierConfig, PeerSpiffeId, SpiffeCredentials, SpiffeId, SpiffeSourceConfig, StsConfig,
+    StsEngine, StsSigner, TokenExchangeRequest, TrustedAgentRule,
 };
 
-use crate::config::{AuthMode, IdentitySettings};
+use crate::config::{validate_public_url, AuthMode, IdentitySettings};
 use crate::error::GatewayError;
 use crate::gateway::RequestCtx;
 use crate::telemetry::GatewayMetrics;
@@ -98,6 +99,11 @@ impl GatewayAuth {
         if settings.oidc_jwks_url.is_some() && settings.oidc_issuer.is_none() {
             anyhow::bail!("SYNAPSE_OIDC_ISSUER is required when SYNAPSE_OIDC_JWKS_URL is set");
         }
+        let normalized_public_url = settings
+            .public_url
+            .as_deref()
+            .map(validate_public_url)
+            .transpose()?;
 
         let dpop_verifier = Arc::new(DpopVerifier::default());
 
@@ -162,7 +168,7 @@ impl GatewayAuth {
                 _ => None,
             };
 
-            let default_token_url = match settings.public_url.as_deref() {
+            let default_token_url = match normalized_public_url.as_deref() {
                 Some(base) => format!("{}/oauth/token", base.trim_end_matches('/')),
                 None => "https://localhost/oauth/token".to_string(),
             };
@@ -196,7 +202,7 @@ impl GatewayAuth {
 
         Ok(Self {
             mode: settings.mode,
-            public_url: settings.public_url.clone(),
+            public_url: normalized_public_url,
             dpop_verifier,
             sts_signer,
             jwks_verifier,
@@ -230,17 +236,23 @@ impl GatewayAuth {
         &self.dpop_verifier
     }
 
-    /// Reconstruct the expected HTTP target URI (`htu`) for DPoP verification.
+    /// Reconstruct and validate the expected HTTP target URI (`htu`) for DPoP verification.
     pub fn resolve_htu(
         &self,
         headers: &HeaderMap,
         uri: &Uri,
         extensions: &Extensions,
         path_override: Option<&str>,
-    ) -> String {
+    ) -> Result<String, GatewayError> {
         let path = path_override.unwrap_or_else(|| uri.path());
+        if !path.starts_with('/') || path.contains(['?', '#']) {
+            return Err(invalid_htu_error("invalid HTTP request target path"));
+        }
+
         if let Some(ref base) = self.public_url {
-            return format!("{}{}", base.trim_end_matches('/'), path);
+            let candidate = format!("{}{path}", base.trim_end_matches('/'));
+            return canonical_htu(&candidate)
+                .map_err(|_| invalid_htu_error("invalid public_url or request path"));
         }
 
         let is_tls = extensions.get::<TlsConnectionMarker>().is_some()
@@ -250,15 +262,42 @@ impl GatewayAuth {
             || uri.scheme_str() == Some("https");
         let scheme = if is_tls { "https" } else { "http" };
 
-        let host = headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| uri.authority().map(|a| a.as_str()))
-            .unwrap_or("localhost");
+        let mut host_headers = headers.get_all(header::HOST).iter();
+        let validated_host_hdr = match host_headers.next() {
+            Some(raw_val) => {
+                if host_headers.next().is_some() {
+                    return Err(invalid_htu_error("multiple Host headers are not permitted"));
+                }
+                let raw_str = raw_val
+                    .to_str()
+                    .map_err(|_| invalid_htu_error("Host header contains non-ASCII bytes"))?;
+                let trimmed = raw_str.trim();
+                Some(validate_strict_host_authority(scheme, trimmed)?)
+            }
+            None => None,
+        };
 
-        format!("{scheme}://{host}{path}")
+        let validated_uri_auth = match uri.authority() {
+            Some(auth) => Some(validate_strict_host_authority(scheme, auth.as_str())?),
+            None => None,
+        };
+
+        let host = match (validated_host_hdr, validated_uri_auth) {
+            (Some(h), Some(u)) => {
+                if !h.eq_ignore_ascii_case(u) {
+                    return Err(invalid_htu_error(
+                        "Host header does not match request URI authority",
+                    ));
+                }
+                h
+            }
+            (Some(h), None) => h,
+            (None, Some(u)) => u,
+            (None, None) => "localhost",
+        };
+
+        let candidate = format!("{scheme}://{host}{path}");
+        canonical_htu(&candidate).map_err(|_| invalid_htu_error("invalid request target URI"))
     }
 
     /// Authenticate an inbound HTTP request according to [`AuthMode`] and return a verified
@@ -489,7 +528,19 @@ impl GatewayAuth {
             });
         };
 
-        let htu = self.resolve_htu(headers, uri, extensions, None);
+        let htu = match self.resolve_htu(headers, uri, extensions, None) {
+            Ok(h) => h,
+            Err(err) => {
+                self.metrics.auth_request(mode_str, "dpop", "invalid_dpop");
+                tracing::warn!(
+                    target: "synapse::auth",
+                    mode = mode_str,
+                    scheme = "dpop",
+                    "rejected DPoP request with malformed or mismatched Host authority"
+                );
+                return Err(err);
+            }
+        };
         if let Err(err) = self.dpop_verifier.verify_proof(
             dpop_hdr,
             method.as_str(),
@@ -707,6 +758,51 @@ fn extract_single_dpop_header(headers: &HeaderMap) -> Option<&str> {
     first.to_str().ok().map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn invalid_htu_error(message: &str) -> GatewayError {
+    GatewayError::Unauthorized {
+        message: message.to_string(),
+        www_authenticate: WWW_AUTH_DPOP_INVALID_REQUEST,
+    }
+}
+
+fn validate_strict_host_authority<'a>(
+    scheme: &str,
+    host: &'a str,
+) -> Result<&'a str, GatewayError> {
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return Err(invalid_htu_error(
+            "Host header contains invalid authority characters",
+        ));
+    }
+
+    let parsed_auth = axum::http::uri::Authority::from_str(host)
+        .map_err(|_| invalid_htu_error("malformed HTTP Host authority"))?;
+    if !parsed_auth.as_str().eq_ignore_ascii_case(host) {
+        return Err(invalid_htu_error("non-canonical HTTP Host authority"));
+    }
+
+    let probe = format!("{scheme}://{host}");
+    let parsed_url = reqwest::Url::parse(&probe)
+        .map_err(|_| invalid_htu_error("Host header is not a valid URL authority"))?;
+    if !parsed_url.username().is_empty()
+        || parsed_url.password().is_some()
+        || parsed_url.path() != "/"
+        || parsed_url.query().is_some()
+        || parsed_url.fragment().is_some()
+        || parsed_url.host_str().is_none_or(str::is_empty)
+    {
+        return Err(invalid_htu_error(
+            "Host authority contains forbidden URL components",
+        ));
+    }
+
+    Ok(host)
+}
+
 /// Axum middleware enforcing [`GatewayAuth`] and rendering OpenAI-shaped [`GatewayError`]s.
 pub async fn auth_middleware(
     State(auth): State<GatewayAuth>,
@@ -739,10 +835,17 @@ pub async fn oauth_token_handler(State(auth): State<GatewayAuth>, req: Request) 
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let peer_spiffe = req
+    let Some(peer_spiffe) = req
         .extensions()
         .get::<PeerSpiffeId>()
-        .and_then(|p| p.0.clone());
+        .and_then(|p| p.0.clone())
+    else {
+        return oauth_error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "missing SPIFFE client certificate",
+        );
+    };
 
     let dpop_count = req.headers().get_all("dpop").iter().count();
     if dpop_count > 1 {
@@ -754,24 +857,39 @@ pub async fn oauth_token_handler(State(auth): State<GatewayAuth>, req: Request) 
     }
     let dpop_header = match req.headers().get("dpop") {
         Some(raw) => match raw.to_str() {
-            Ok(s) => Some(s.to_owned()),
-            Err(_) => {
+            Ok(s) if !s.trim().is_empty() => s.trim().to_owned(),
+            _ => {
                 return oauth_error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_dpop_proof",
-                    "DPoP header contains invalid ASCII",
+                    "missing or invalid DPoP proof header",
                 );
             }
         },
-        None => None,
+        None => {
+            return oauth_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_dpop_proof",
+                "missing DPoP proof header",
+            );
+        }
     };
 
-    let expected_htu = auth.resolve_htu(
+    let expected_htu = match auth.resolve_htu(
         req.headers(),
         req.uri(),
         req.extensions(),
         Some("/oauth/token"),
-    );
+    ) {
+        Ok(htu) => htu,
+        Err(err) => {
+            return oauth_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &err.to_string(),
+            );
+        }
+    };
 
     let media_type = req
         .headers()
@@ -784,6 +902,13 @@ pub async fn oauth_token_handler(State(auth): State<GatewayAuth>, req: Request) 
     let token_req = if media_type == "application/json" {
         match Json::<TokenExchangeRequest>::from_request(req, &()).await {
             Ok(Json(parsed)) => parsed,
+            Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return oauth_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request",
+                    "request body exceeds 64 KiB limit",
+                );
+            }
             Err(rej) => {
                 return oauth_error_response(
                     StatusCode::BAD_REQUEST,
@@ -795,6 +920,13 @@ pub async fn oauth_token_handler(State(auth): State<GatewayAuth>, req: Request) 
     } else if media_type == "application/x-www-form-urlencoded" || media_type.is_empty() {
         match axum::extract::Form::<TokenExchangeRequest>::from_request(req, &()).await {
             Ok(axum::extract::Form(parsed)) => parsed,
+            Err(rej) if rej.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return oauth_error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request",
+                    "request body exceeds 64 KiB limit",
+                );
+            }
             Err(rej) => {
                 return oauth_error_response(
                     StatusCode::BAD_REQUEST,
@@ -813,8 +945,8 @@ pub async fn oauth_token_handler(State(auth): State<GatewayAuth>, req: Request) 
 
     match sts
         .exchange_with_htu(
-            peer_spiffe.as_ref(),
-            dpop_header.as_deref(),
+            Some(&peer_spiffe),
+            Some(dpop_header.as_str()),
             &token_req,
             &expected_htu,
         )
@@ -828,11 +960,11 @@ pub async fn oauth_token_handler(State(auth): State<GatewayAuth>, req: Request) 
         Err(err) => {
             tracing::warn!(
                 target: "synapse::auth",
-                peer_spiffe = ?peer_spiffe,
+                peer_spiffe = %peer_spiffe,
                 error = %err,
                 "OAuth token exchange rejected"
             );
-            map_sts_error(err, peer_spiffe.is_some())
+            map_sts_error(err, true)
         }
     }
 }
@@ -889,10 +1021,25 @@ fn attach_no_store_headers(resp: &mut Response) {
 
 /// Loaded `rustls::ServerConfig` paired with its live-reloading [`SpiffeCredentials`] handle
 /// (when SPIFFE mTLS is active).
-pub type TlsServerMaterial = (Arc<rustls::ServerConfig>, Option<Arc<SpiffeCredentials>>);
+#[derive(Clone, Debug)]
+pub struct TlsServerMaterial {
+    pub tls_config: Arc<rustls::ServerConfig>,
+    pub spiffe: Option<Arc<SpiffeCredentials>>,
+}
 
-/// Build an optional `rustls::ServerConfig` (and live-reloading [`SpiffeCredentials`] handle when
-/// SPIFFE mTLS is active) from [`IdentitySettings`].
+impl From<Arc<rustls::ServerConfig>> for TlsServerMaterial {
+    fn from(tls_config: Arc<rustls::ServerConfig>) -> Self {
+        Self {
+            tls_config,
+            spiffe: None,
+        }
+    }
+}
+
+/// Build an optional [`TlsServerMaterial`] synchronously from [`IdentitySettings`].
+///
+/// The background SPIFFE SVID / bundle rotation watcher is started inside
+/// [`serve_tls`] / [`serve_tls_with_shutdown`] and aborted automatically on shutdown.
 pub fn build_tls_server_config(
     settings: &IdentitySettings,
 ) -> anyhow::Result<Option<TlsServerMaterial>> {
@@ -936,7 +1083,6 @@ pub fn build_tls_server_config(
 
         let creds =
             SpiffeCredentials::load(src).context("loading SPIFFE X.509-SVID credentials")?;
-        let _watcher = creds.spawn_watcher(SPIFFE_WATCHER_INTERVAL);
         let mut tls_cfg = creds
             .server_tls_config(
                 settings.spiffe_trust_domains.clone(),
@@ -944,13 +1090,19 @@ pub fn build_tls_server_config(
             )
             .context("building SPIFFE mTLS ServerConfig")?;
         tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        return Ok(Some((Arc::new(tls_cfg), Some(creds))));
+        return Ok(Some(TlsServerMaterial {
+            tls_config: Arc::new(tls_cfg),
+            spiffe: Some(creds),
+        }));
     }
 
     match (&settings.tls_cert_path, &settings.tls_key_path) {
         (Some(cert_path), Some(key_path)) => {
             let tls_cfg = build_plain_tls_config(Path::new(cert_path), Path::new(key_path))?;
-            Ok(Some((Arc::new(tls_cfg), None)))
+            Ok(Some(TlsServerMaterial {
+                tls_config: Arc::new(tls_cfg),
+                spiffe: None,
+            }))
         }
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!(
@@ -999,27 +1151,44 @@ fn build_plain_tls_config(
     Ok(cfg)
 }
 
+struct WatcherAbortGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for WatcherAbortGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Serve an [`axum::Router`] over TLS / SPIFFE mTLS (HTTP/1.1 + HTTP/2), injecting
 /// [`PeerSpiffeId`] and [`TlsConnectionMarker`] into request extensions for each connection.
 pub async fn serve_tls(
     listener: tokio::net::TcpListener,
-    tls_config: Arc<rustls::ServerConfig>,
+    tls: impl Into<TlsServerMaterial>,
     app: Router,
 ) -> anyhow::Result<()> {
-    serve_tls_with_shutdown(listener, tls_config, app, std::future::pending()).await
+    serve_tls_with_shutdown(listener, tls, app, std::future::pending()).await
 }
 
 /// Serve an [`axum::Router`] over TLS / SPIFFE mTLS until `shutdown` resolves.
 pub async fn serve_tls_with_shutdown<F>(
     listener: tokio::net::TcpListener,
-    tls_config: Arc<rustls::ServerConfig>,
+    tls: impl Into<TlsServerMaterial>,
     app: Router,
     shutdown: F,
 ) -> anyhow::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
+    let material: TlsServerMaterial = tls.into();
+    let _watcher_guard = WatcherAbortGuard(
+        material
+            .spiffe
+            .as_ref()
+            .map(|creds| creds.spawn_watcher(SPIFFE_WATCHER_INTERVAL)),
+    );
+    let acceptor = tokio_rustls::TlsAcceptor::from(material.tls_config);
     tokio::pin!(shutdown);
 
     loop {
@@ -1036,6 +1205,7 @@ where
                 continue;
             }
         };
+        let _ = tcp_stream.set_nodelay(true);
 
         let acceptor = acceptor.clone();
         let app = app.clone();

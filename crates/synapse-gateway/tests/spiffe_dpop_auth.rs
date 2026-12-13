@@ -26,7 +26,7 @@ use synapse::routing::table::RouteTable;
 use synapse::server::{apps_with_auth, router_with_auth};
 use synapse::telemetry::{scrape, test_metrics, GatewayMetrics};
 use synapse_identity::{
-    DpopSigner, MintTokenParams, SpiffeCredentials, TokenExchangeResponse,
+    DpopSigner, MintTokenParams, PeerSpiffeId, SpiffeCredentials, SpiffeId, TokenExchangeResponse,
     GRANT_TYPE_TOKEN_EXCHANGE,
 };
 use tempfile::TempDir;
@@ -128,7 +128,7 @@ async fn test_gateway(
 }
 
 async fn wait_for_ledger_rows(store: &InMemoryLedger, count: usize) -> Vec<UsageEntry> {
-    for _ in 0..100 {
+    for _ in 0..1_000 {
         {
             let entries = store.entries.lock();
             if entries.len() >= count {
@@ -471,7 +471,7 @@ async fn strict_mode_end_to_end_spiffe_mtls_sts_exchange_dpop_anti_downgrade_rep
     };
 
     let auth = GatewayAuth::from_settings(&settings, metrics).unwrap();
-    let (server_tls, _gw_creds) = build_tls_server_config(&settings).unwrap().unwrap();
+    let server_tls = build_tls_server_config(&settings).unwrap().unwrap();
     let app = router_with_auth(gw, auth);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -908,8 +908,8 @@ async fn strict_mode_gates_a2a_catalog_and_shared_admin_routes() {
     assert_eq!(catalog_body["agents"][0]["id"], "ghg-agent");
 }
 
-#[tokio::test]
-async fn spiffe_dir_explicit_path_overrides_take_precedence() {
+#[test]
+fn spiffe_dir_explicit_path_overrides_take_precedence_synchronously() {
     init_crypto();
     let pki = TestSpiffePki::generate();
     let tmp = TempDir::new().unwrap();
@@ -938,11 +938,11 @@ async fn spiffe_dir_explicit_path_overrides_take_precedence() {
         sts_ephemeral_key: true,
         ..IdentitySettings::default()
     };
-    let (_, creds_a) = build_tls_server_config(&bundle_override_settings)
+    let mat_a = build_tls_server_config(&bundle_override_settings)
         .unwrap()
         .unwrap();
     assert_eq!(
-        creds_a.unwrap().current_spiffe_id().as_str(),
+        mat_a.spiffe.unwrap().current_spiffe_id().as_str(),
         "spiffe://prod.synapse.local/ns/synapse/sa/gateway-base"
     );
 
@@ -957,11 +957,215 @@ async fn spiffe_dir_explicit_path_overrides_take_precedence() {
         sts_ephemeral_key: true,
         ..IdentitySettings::default()
     };
-    let (_, creds_b) = build_tls_server_config(&cert_override_settings)
+    let mat_b = build_tls_server_config(&cert_override_settings)
         .unwrap()
         .unwrap();
     assert_eq!(
-        creds_b.unwrap().current_spiffe_id().as_str(),
+        mat_b.spiffe.unwrap().current_spiffe_id().as_str(),
         "spiffe://prod.synapse.local/ns/synapse/sa/gateway-override"
     );
+}
+
+#[tokio::test]
+async fn rejects_host_header_path_query_injection_and_duplicate_auth_or_dpop_headers() {
+    init_crypto();
+    let upstream = mock_llm_upstream().await;
+    let (metrics, exporter) = test_metrics();
+    let (gw, store) = test_gateway(&upstream.uri(), metrics.clone()).await;
+
+    let settings = IdentitySettings {
+        mode: AuthMode::Strict,
+        sts_ephemeral_key: true,
+        sts_issuer: "https://sts.synapse.local".into(),
+        ..IdentitySettings::default()
+    };
+    let auth = GatewayAuth::from_settings(&settings, metrics).unwrap();
+    let sts_signer = auth.sts_signer().unwrap().clone();
+    let app = router_with_auth(gw, auth);
+
+    let dpop_signer = DpopSigner::generate().unwrap();
+    let (dpop_jwt, _) = sts_signer
+        .mint_access_token(&MintTokenParams {
+            sub: "alice".into(),
+            aud: Some("synapse-gateway".into()),
+            tenant: Some("acme".into()),
+            scopes: vec!["llm:chat".into()],
+            agent_id: None,
+            cnf_jkt: Some(dpop_signer.jkt().to_string()),
+            ttl_secs: 300,
+        })
+        .unwrap();
+
+    // 1. Crafted Host header attempting path/query confusion (`Host: localhost/v1/embeddings?`)
+    // with a proof signed for `/v1/embeddings` MUST be rejected with 401.
+    let embeddings_proof = dpop_signer
+        .sign_proof("POST", "http://localhost/v1/embeddings", Some(&dpop_jwt))
+        .unwrap();
+    let host_inject_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::HOST, "localhost/v1/embeddings?")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("DPoP {dpop_jwt}"))
+                .header("DPoP", embeddings_proof)
+                .body(Body::from(chat_payload()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(host_inject_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Mismatched Host header vs URI authority MUST be rejected with 401.
+    let chat_proof = dpop_signer
+        .sign_proof(
+            "POST",
+            "http://localhost/v1/chat/completions",
+            Some(&dpop_jwt),
+        )
+        .unwrap();
+    let mismatch_host_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("http://gateway.internal/v1/chat/completions")
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("DPoP {dpop_jwt}"))
+                .header("DPoP", chat_proof.clone())
+                .body(Body::from(chat_payload()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch_host_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Duplicate Authorization headers -> 401.
+    let dup_auth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("DPoP {dpop_jwt}"))
+                .header(header::AUTHORIZATION, format!("DPoP {dpop_jwt}"))
+                .header("DPoP", chat_proof.clone())
+                .body(Body::from(chat_payload()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_auth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Duplicate DPoP headers -> 401.
+    let chat_proof_2 = dpop_signer
+        .sign_proof(
+            "POST",
+            "http://localhost/v1/chat/completions",
+            Some(&dpop_jwt),
+        )
+        .unwrap();
+    let dup_dpop_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("DPoP {dpop_jwt}"))
+                .header("DPoP", chat_proof)
+                .header("DPoP", chat_proof_2)
+                .body(Body::from(chat_payload()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_dpop_resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(store.entries.lock().is_empty());
+
+    let metrics_text = scrape(&exporter);
+    assert!(
+        metrics_text.contains(
+            r#"synapse_auth_requests_total{mode="strict",outcome="invalid_dpop",scheme="dpop"} 3"#
+        ),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains(
+            r#"synapse_auth_requests_total{mode="strict",outcome="invalid_token",scheme="other"} 1"#
+        ),
+        "{metrics_text}"
+    );
+}
+
+#[tokio::test]
+async fn oauth_token_rejects_unauthenticated_before_reading_body_and_enforces_64kib_limit() {
+    init_crypto();
+    let upstream = mock_llm_upstream().await;
+    let (gw, _store) = test_gateway(&upstream.uri(), GatewayMetrics::noop()).await;
+
+    let settings = IdentitySettings {
+        mode: AuthMode::Strict,
+        sts_ephemeral_key: true,
+        sts_issuer: "https://sts.synapse.local".into(),
+        ..IdentitySettings::default()
+    };
+    let auth = GatewayAuth::from_settings(&settings, GatewayMetrics::noop()).unwrap();
+    let app = router_with_auth(gw, auth);
+
+    // 1. Unauthenticated caller (`PeerSpiffeId` absent) is rejected with 401 BEFORE reading body.
+    // Use a stream that panics if polled to prove the body is never read!
+    let panicking_body = Body::from_stream(futures::stream::poll_fn::<
+        Result<bytes::Bytes, std::io::Error>,
+        _,
+    >(|_cx| {
+        panic!("oauth_token_handler must not read request body before verifying PeerSpiffeId");
+    }));
+    let unauth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(panicking_body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    let unauth_json: Value =
+        serde_json::from_slice(&unauth_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(unauth_json["error"], "invalid_client");
+
+    // 2. Oversized body (> 64 KiB) from an mTLS-authenticated peer with DPoP header returns 413.
+    let peer = SpiffeId::parse("spiffe://prod.synapse.local/ns/agents/sa/agent-a").unwrap();
+    let dpop_signer = DpopSigner::generate().unwrap();
+    let proof = dpop_signer
+        .sign_proof("POST", "https://localhost/oauth/token", None)
+        .unwrap();
+    let oversized_form = format!(
+        "grant_type={GRANT_TYPE_TOKEN_EXCHANGE}&scope={}",
+        "a".repeat(70 * 1024)
+    );
+
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("DPoP", proof)
+        .body(Body::from(oversized_form))
+        .unwrap();
+    req.extensions_mut().insert(PeerSpiffeId(Some(peer)));
+
+    let too_large_resp = app.oneshot(req).await.unwrap();
+    assert_eq!(too_large_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }

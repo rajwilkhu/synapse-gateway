@@ -403,7 +403,7 @@ impl StsConfig {
 }
 
 /// RFC 8693 OAuth 2.0 Token Exchange request parameters (`application/x-www-form-urlencoded` or JSON).
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct TokenExchangeRequest {
     /// Must equal `"urn:ietf:params:oauth:grant-type:token-exchange"`.
     pub grant_type: String,
@@ -421,8 +421,25 @@ pub struct TokenExchangeRequest {
     pub subject: Option<String>,
 }
 
+impl fmt::Debug for TokenExchangeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenExchangeRequest")
+            .field("grant_type", &self.grant_type)
+            .field(
+                "subject_token",
+                &self.subject_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("subject_token_type", &self.subject_token_type)
+            .field("audience", &self.audience)
+            .field("scope", &self.scope)
+            .field("tenant", &self.tenant)
+            .field("subject", &self.subject)
+            .finish()
+    }
+}
+
 /// RFC 8693 §2.2.1 OAuth 2.0 Token Exchange successful response payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenExchangeResponse {
     /// Minted `ES256` (`typ: "at+jwt"`) DPoP-bound access token.
     pub access_token: String,
@@ -435,6 +452,18 @@ pub struct TokenExchangeResponse {
     /// Granted space-delimited scopes, omitted when empty per RFC 8693 §2.2.1.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+}
+
+impl fmt::Debug for TokenExchangeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenExchangeResponse")
+            .field("access_token", &"[REDACTED]")
+            .field("issued_token_type", &self.issued_token_type)
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 /// Built-in RFC 8693 Security Token Service binding SPIFFE mTLS workload identity and DPoP proofs.
@@ -1384,5 +1413,30 @@ mod tests {
                 .await,
             Err(IdentityError::InvalidToken(_))
         ));
+    }
+
+    #[test]
+    fn token_exchange_debug_redacts_subject_and_access_tokens() {
+        let req = TokenExchangeRequest {
+            grant_type: GRANT_TYPE_TOKEN_EXCHANGE.into(),
+            subject_token: Some("super-secret-subject-jwt".into()),
+            subject_token_type: Some(TOKEN_TYPE_ID_TOKEN.into()),
+            tenant: Some("acme".into()),
+            ..TokenExchangeRequest::default()
+        };
+        let req_dbg = format!("{req:?}");
+        assert!(req_dbg.contains("[REDACTED]"), "{req_dbg}");
+        assert!(!req_dbg.contains("super-secret-subject-jwt"), "{req_dbg}");
+
+        let resp = TokenExchangeResponse {
+            access_token: "super-secret-access-jwt".into(),
+            issued_token_type: TOKEN_TYPE_ACCESS_TOKEN.into(),
+            token_type: "DPoP".into(),
+            expires_in: 300,
+            scope: Some("llm:chat".into()),
+        };
+        let resp_dbg = format!("{resp:?}");
+        assert!(resp_dbg.contains("[REDACTED]"), "{resp_dbg}");
+        assert!(!resp_dbg.contains("super-secret-access-jwt"), "{resp_dbg}");
     }
 }

@@ -31,11 +31,18 @@ pub fn router(gateway: Arc<Gateway>) -> Router {
     router_with_auth(gateway, GatewayAuth::disabled())
 }
 
+const OAUTH_TOKEN_MAX_BODY_BYTES: usize = 64 * 1024;
+
 pub fn router_with_auth(gateway: Arc<Gateway>, auth: GatewayAuth) -> Router {
     let public_and_sts = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/.well-known/jwks.json", get(jwks_handler))
-        .route("/oauth/token", post(oauth_token_handler))
+        .route(
+            "/oauth/token",
+            post(oauth_token_handler).layer(axum::extract::DefaultBodyLimit::max(
+                OAUTH_TOKEN_MAX_BODY_BYTES,
+            )),
+        )
         .with_state(auth.clone());
 
     let openai_surface = Router::new()

@@ -279,7 +279,7 @@ async fn main() -> Result<()> {
     );
     let listener = tokio::net::TcpListener::bind(&config.addr).await?;
     match tls {
-        Some((tls_config, _spiffe_creds)) => serve_tls(listener, tls_config, app).await?,
+        Some(tls_material) => serve_tls(listener, tls_material, app).await?,
         None => axum::serve(listener, app).await?,
     }
     Ok(())
