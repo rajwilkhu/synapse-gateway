@@ -412,9 +412,9 @@ impl GuardEngine {
     }
 
     /// Screen output segments under the policy's output scanners, masking
-    /// leaves in place when nothing in a segment blocks and the policy
-    /// enforces. Does not record the scan; the caller records one per
-    /// response or stream via `record_lane_output_scan`.
+    /// leaves in place when no segment blocks and the policy enforces. Does
+    /// not record the scan; the caller records one per response or stream via
+    /// `record_lane_output_scan`.
     pub fn screen_output_segments(
         &self,
         policy_name: &str,
@@ -431,20 +431,28 @@ impl GuardEngine {
                 ..OutputScan::default()
             };
         };
-        let v = segments
-            .iter_mut()
-            .map(|leaves| {
-                self.scan_segment(
-                    policy_name,
-                    lane,
-                    "output",
-                    scanners,
-                    policy.mode,
-                    leaves,
-                    usize::MAX,
-                )
-            })
-            .fold(SegmentVerdict::default(), SegmentVerdict::merge);
+        let mut pending = Vec::with_capacity(segments.len());
+        let mut v = SegmentVerdict::default();
+        for leaves in &segments {
+            let (seg_v, spans) = self.scan_segment_deferred(
+                policy_name,
+                lane,
+                "output",
+                scanners,
+                policy.mode,
+                leaves,
+                usize::MAX,
+            );
+            pending.push(spans);
+            v = v.merge(seg_v);
+        }
+        if v.blockers.is_empty() {
+            for (leaves, spans) in segments.iter_mut().zip(pending) {
+                if !spans.is_empty() {
+                    mask::apply(leaves, &spans);
+                }
+            }
+        }
         OutputScan {
             outcome: outcome_label(&v.wanted, &v.effects),
             blockers: sorted_dedup(v.blockers),
@@ -497,6 +505,27 @@ impl GuardEngine {
         leaves: &mut [&mut String],
         window_cut: usize,
     ) -> SegmentVerdict {
+        let (mut verdict, spans) =
+            self.scan_segment_deferred(policy, lane, direction, scanners, mode, leaves, window_cut);
+        if !spans.is_empty() {
+            mask::apply(leaves, &spans);
+            verdict.cut = mask::shifted(&spans, verdict.cut);
+            verdict.masked = true;
+        }
+        verdict
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_segment_deferred(
+        &self,
+        policy: &str,
+        lane: GuardLane,
+        direction: &'static str,
+        scanners: &CompiledScanners,
+        mode: PolicyMode,
+        leaves: &[&mut String],
+        window_cut: usize,
+    ) -> (SegmentVerdict, Vec<MaskSpan>) {
         let text = joined(leaves);
         let matches = scanners.pipeline.scan(&text).matches;
         let cut = settled_cut(&matches, window_cut.min(text.len()));
@@ -551,12 +580,12 @@ impl GuardEngine {
             });
         }
         verdict.cut = cut;
-        if verdict.blockers.is_empty() && verdict.effects.contains(&Effect::Mask) {
-            mask::apply(leaves, &spans);
-            verdict.cut = mask::shifted(&spans, cut);
-            verdict.masked = true;
-        }
-        verdict
+        let enforce_spans =
+            match verdict.blockers.is_empty() && verdict.effects.contains(&Effect::Mask) {
+                true => spans,
+                false => Vec::new(),
+            };
+        (verdict, enforce_spans)
     }
 }
 
@@ -958,6 +987,39 @@ mod tests {
     #[test]
     fn a2a_lane_label_is_a2a() {
         assert_eq!(GuardLane::A2a.label(), "a2a");
+    }
+
+    #[test]
+    fn screen_output_segments_does_not_mask_earlier_segment_when_later_segment_blocks() {
+        let e = engine(
+            r#"[guardrails.p]
+            scanners = []
+            output_scanners = [{ type = "secrets", action = "mask" },
+                               { type = "ban_substrings", substrings = ["halt_now"] }]"#,
+        );
+        let original_first = format!("segment one has {SECRET}");
+        let mut seg1 = original_first.clone();
+        let mut seg2 = "segment two triggers halt_now".to_string();
+
+        let scan =
+            e.screen_output_segments("p", GuardLane::A2a, vec![vec![&mut seg1], vec![&mut seg2]]);
+        assert_eq!(scan.outcome, "block");
+        assert_eq!(scan.blockers, vec!["ban_substrings".to_string()]);
+        assert_eq!(
+            seg1, original_first,
+            "earlier segment must remain unmutated when a later segment blocks"
+        );
+        assert_eq!(seg2, "segment two triggers halt_now");
+
+        // When no segment blocks, all segments are masked in place.
+        let mut ok1 = format!("first {SECRET}");
+        let mut ok2 = format!("second {SECRET}");
+        let ok_scan =
+            e.screen_output_segments("p", GuardLane::A2a, vec![vec![&mut ok1], vec![&mut ok2]]);
+        assert_eq!(ok_scan.outcome, "masked");
+        assert!(ok_scan.blockers.is_empty());
+        assert_eq!(ok1, "first [REDACTED:secrets]");
+        assert_eq!(ok2, "second [REDACTED:secrets]");
     }
 
     #[cfg(feature = "server")]
