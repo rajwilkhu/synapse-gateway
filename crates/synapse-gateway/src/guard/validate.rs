@@ -56,6 +56,72 @@ pub fn validate_guardrails(
     }
 }
 
+/// Validates `(agent_id, policy)` references from A2A agents against
+/// `guardrails`. Agents without an explicit policy are ignored by the caller;
+/// if no agent names a policy, returns `Ok(())`.
+pub fn validate_a2a_policy_refs<'a>(
+    mode: GuardrailsMode,
+    path: &str,
+    guardrails: Option<&GuardrailsConfig>,
+    agents: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> anyhow::Result<()> {
+    let agents: Vec<(&'a str, &'a str)> = agents
+        .into_iter()
+        .map(|(id, p)| (id, p.trim()))
+        .filter(|(_, p)| !p.is_empty())
+        .collect();
+    if agents.is_empty() {
+        return Ok(());
+    }
+    let Some(cfg) = guardrails else {
+        return match mode {
+            GuardrailsMode::Required => anyhow::bail!(
+                "guardrails file '{path}' not found; set SYNAPSE_GUARDRAILS=optional to run without guardrails"
+            ),
+            GuardrailsMode::Optional => {
+                tracing::warn!(path, "guardrails file absent; a2a guardrails are off");
+                Ok(())
+            }
+        };
+    };
+    let undefined: Vec<String> = agents
+        .into_iter()
+        .filter(|(_, policy)| !cfg.guardrails.contains_key(*policy))
+        .map(|(id, policy)| format!("a2a agent '{id}' names undefined policy '{policy}'"))
+        .collect();
+    match (undefined.is_empty(), mode) {
+        (true, _) => Ok(()),
+        (false, GuardrailsMode::Required) => anyhow::bail!(
+            "{} in '{path}'; define them or set SYNAPSE_GUARDRAILS=optional",
+            undefined.join("; ")
+        ),
+        (false, GuardrailsMode::Optional) => {
+            undefined
+                .iter()
+                .for_each(|u| tracing::warn!("{u}; it is not scanned"));
+            Ok(())
+        }
+    }
+}
+
+/// Validates guardrail policy references declared in an `a2a.toml` seed file.
+#[cfg(feature = "server")]
+pub fn validate_a2a_policies(
+    mode: GuardrailsMode,
+    path: &str,
+    guardrails: Option<&GuardrailsConfig>,
+    a2a_seed: Option<&synapse_a2a::A2aSeedFile>,
+) -> anyhow::Result<()> {
+    let Some(seed) = a2a_seed else {
+        return Ok(());
+    };
+    let agents = seed
+        .a2a_agents
+        .iter()
+        .filter_map(|a| a.policy.as_deref().map(|p| (a.id.as_str(), p)));
+    validate_a2a_policy_refs(mode, path, guardrails, agents)
+}
+
 const MASKABLE: [&str; 3] = ["secrets", "pii", "ban_substrings"];
 /// Scanners `output_scanners` rejects, with the reason shown in the error.
 const INPUT_ONLY: [(&str, &str); 3] = [
@@ -368,5 +434,150 @@ mod tests {
         assert!(check(&mask).unwrap_err().to_string().contains("mask"));
         let none = q("questions = {}");
         assert!(check(&none).unwrap_err().to_string().contains("questions"));
+    }
+
+    #[test]
+    fn a2a_policy_refs_validate_under_required_and_optional() {
+        let strict = cfg("[guardrails.strict]\nscanners = []");
+
+        // Empty agent policy list passes even when guardrails is None under Required.
+        assert!(validate_a2a_policy_refs(
+            GuardrailsMode::Required,
+            "guardrails.toml",
+            None,
+            std::iter::empty(),
+        )
+        .is_ok());
+
+        // Agent naming a policy when guardrails is None fails under Required, passes under Optional.
+        let err_missing_file = validate_a2a_policy_refs(
+            GuardrailsMode::Required,
+            "guardrails.toml",
+            None,
+            [("ghg-agent", "strict")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_missing_file.contains("guardrails file 'guardrails.toml' not found")
+                && err_missing_file.contains("SYNAPSE_GUARDRAILS=optional"),
+            "{err_missing_file}"
+        );
+        assert!(validate_a2a_policy_refs(
+            GuardrailsMode::Optional,
+            "guardrails.toml",
+            None,
+            [("ghg-agent", "strict")],
+        )
+        .is_ok());
+
+        // Undefined policy fails under Required naming the a2a agent and policy, passes under Optional.
+        let err_undef = validate_a2a_policy_refs(
+            GuardrailsMode::Required,
+            "guardrails.toml",
+            Some(&strict),
+            [("ok-agent", "strict"), ("bad-agent", "nonexistent")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_undef.contains("a2a agent 'bad-agent' names undefined policy 'nonexistent'")
+                && err_undef.contains("in 'guardrails.toml'"),
+            "{err_undef}"
+        );
+        assert!(validate_a2a_policy_refs(
+            GuardrailsMode::Optional,
+            "guardrails.toml",
+            Some(&strict),
+            [("bad-agent", "nonexistent")],
+        )
+        .is_ok());
+
+        // All defined policies pass under Required.
+        assert!(validate_a2a_policy_refs(
+            GuardrailsMode::Required,
+            "guardrails.toml",
+            Some(&strict),
+            [("ok-agent", "strict")],
+        )
+        .is_ok());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn validate_a2a_policies_checks_seed_file() {
+        let strict = cfg("[guardrails.strict]\nscanners = []");
+        assert!(validate_a2a_policies(GuardrailsMode::Required, "g.toml", None, None).is_ok());
+
+        let no_policy_seed = synapse_a2a::parse_seed_toml(
+            r#"
+            [[a2a_agents]]
+            id = "ghg"
+            name = "GHG"
+            description = "d"
+            endpoint_url = "http://p/a2a"
+            card_url = "http://p/card.json"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_a2a_policies(
+            GuardrailsMode::Required,
+            "g.toml",
+            None,
+            Some(&no_policy_seed),
+        )
+        .is_ok());
+
+        let seed_with_undef = synapse_a2a::parse_seed_toml(
+            r#"
+            [[a2a_agents]]
+            id = "ghg"
+            name = "GHG"
+            description = "d"
+            endpoint_url = "http://p/a2a"
+            card_url = "http://p/card.json"
+            policy = "missing_pol"
+            "#,
+        )
+        .unwrap();
+        let err = validate_a2a_policies(
+            GuardrailsMode::Required,
+            "g.toml",
+            Some(&strict),
+            Some(&seed_with_undef),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("a2a agent 'ghg' names undefined policy 'missing_pol'"),
+            "{err}"
+        );
+        assert!(validate_a2a_policies(
+            GuardrailsMode::Optional,
+            "g.toml",
+            Some(&strict),
+            Some(&seed_with_undef),
+        )
+        .is_ok());
+
+        let seed_ok = synapse_a2a::parse_seed_toml(
+            r#"
+            [[a2a_agents]]
+            id = "ghg"
+            name = "GHG"
+            description = "d"
+            endpoint_url = "http://p/a2a"
+            card_url = "http://p/card.json"
+            policy = "strict"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_a2a_policies(
+            GuardrailsMode::Required,
+            "g.toml",
+            Some(&strict),
+            Some(&seed_ok),
+        )
+        .is_ok());
     }
 }

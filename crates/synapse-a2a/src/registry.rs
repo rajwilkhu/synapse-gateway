@@ -10,7 +10,40 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+
+/// Returns `true` when `id` is a safe, non-empty A2A agent identifier
+/// (`1..=128` ASCII `[A-Za-z0-9._-]` bytes, excluding `.` and `..`).
+pub fn is_valid_agent_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Normalize an optional guardrail policy name: trims surrounding whitespace
+/// and collapses empty/whitespace-only strings to `None`.
+pub(crate) fn normalize_policy(policy: Option<String>) -> Option<String> {
+    policy.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+pub(crate) fn deserialize_policy<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(normalize_policy)
+}
 
 /// A single registered A2A agent, including its agent-card JSON.
 #[derive(Debug, Clone)]
@@ -22,6 +55,7 @@ pub struct RegisteredA2aAgent {
     pub card_url: String,
     pub tags: Vec<String>,
     pub card: Value,
+    pub policy: Option<String>,
     expires_at: Option<Instant>,
 }
 
@@ -36,6 +70,7 @@ pub struct A2aRegistration {
     pub tags: Vec<String>,
     pub card: Value,
     pub ttl: Option<Duration>,
+    pub policy: Option<String>,
 }
 
 /// Registry of A2A agents, keyed by id. Registration is insert-only:
@@ -52,8 +87,11 @@ impl A2aRegistry {
     }
 
     /// Insert-only registration. Returns `true` if inserted, `false` if `id`
-    /// already present (existing entry is left unchanged).
+    /// is invalid or already present (existing entry is left unchanged).
     pub fn try_register(&self, reg: A2aRegistration) -> bool {
+        if !is_valid_agent_id(&reg.id) {
+            return false;
+        }
         let mut guard = self.inner.write().unwrap();
         if guard.contains_key(&reg.id) {
             return false;
@@ -69,6 +107,7 @@ impl A2aRegistry {
                 card_url: reg.card_url,
                 tags: reg.tags,
                 card: reg.card,
+                policy: normalize_policy(reg.policy),
                 expires_at: expiry_from_ttl(reg.ttl),
             },
         );
@@ -141,6 +180,7 @@ mod tests {
             tags: vec![],
             card: serde_json::json!({}),
             ttl,
+            policy: None,
         }));
     }
 
@@ -157,11 +197,14 @@ mod tests {
             tags: vec!["ghg".into()],
             card,
             ttl: None,
+            policy: Some("strict-pii".into()),
         }));
+        let resolved = r.resolve("ghg-emissions");
         assert_eq!(
-            r.resolve("ghg-emissions").map(|a| a.endpoint_url.clone()),
+            resolved.as_ref().map(|a| a.endpoint_url.clone()),
             Some("http://ploutonion/a2a/agents/ghg-emissions".into())
         );
+        assert_eq!(resolved.and_then(|a| a.policy), Some("strict-pii".into()));
         assert_eq!(r.list().len(), 1);
     }
 
@@ -183,6 +226,7 @@ mod tests {
             tags: vec![],
             card: serde_json::json!({"v": 1}),
             ttl: None,
+            policy: None,
         }));
         assert!(!r.try_register(A2aRegistration {
             id: "ghg".into(),
@@ -193,6 +237,7 @@ mod tests {
             tags: vec![],
             card: serde_json::json!({"v": 2}),
             ttl: None,
+            policy: Some("other".into()),
         }));
         let agent = r.resolve("ghg").unwrap();
         assert_eq!(agent.endpoint_url, "http://old/a2a");
@@ -247,5 +292,39 @@ mod tests {
         assert_eq!(r.list_at(now + Duration::from_secs(5)).len(), 1);
         assert_eq!(r.list_at(now + Duration::from_secs(20)).len(), 0);
         assert!(!r.inner.read().unwrap().contains_key("alpha"));
+    }
+
+    #[test]
+    fn try_register_rejects_unsafe_agent_ids() {
+        let r = A2aRegistry::new();
+        for bad_id in [
+            "",
+            ".",
+            "..",
+            "../v1/chat/completions",
+            "ghg?x=1",
+            "ghg#frag",
+            "ghg agent",
+            "ghg/sub",
+            &"a".repeat(129),
+        ] {
+            assert!(!is_valid_agent_id(bad_id), "expected invalid id {bad_id:?}");
+            assert!(!r.try_register(A2aRegistration {
+                id: bad_id.into(),
+                name: "bad".into(),
+                description: "d".into(),
+                endpoint_url: "http://p/a2a".into(),
+                card_url: "http://p/card.json".into(),
+                tags: vec![],
+                card: serde_json::json!({}),
+                ttl: None,
+                policy: None,
+            }));
+        }
+        assert!(r.list().is_empty());
+
+        for good_id in ["ghg-emissions", "agent_v1.2", &"a".repeat(128)] {
+            assert!(is_valid_agent_id(good_id), "expected valid id {good_id:?}");
+        }
     }
 }

@@ -216,6 +216,11 @@ impl GatewayAuth {
         self.mode
     }
 
+    /// Configured canonical public origin URL, when set (`SYNAPSE_PUBLIC_URL`).
+    pub fn public_url(&self) -> Option<&str> {
+        self.public_url.as_deref()
+    }
+
     /// Underlying [`StsSigner`], when built-in STS is enabled.
     pub fn sts_signer(&self) -> Option<&Arc<StsSigner>> {
         self.sts_signer.as_ref()
@@ -809,6 +814,14 @@ pub async fn auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let is_tls = req.extensions().get::<TlsConnectionMarker>().is_some()
+        || req
+            .extensions()
+            .get::<PeerSpiffeId>()
+            .is_some_and(|p| p.0.is_some());
+    if is_tls {
+        req.extensions_mut().insert(synapse_a2a::A2aHttpsExtension);
+    }
     match auth
         .resolve_authenticated_ctx(req.method(), req.uri(), req.headers(), req.extensions())
         .await
@@ -1276,6 +1289,7 @@ where
 
     fn call(&mut self, mut req: axum::http::Request<B>) -> Self::Future {
         req.extensions_mut().insert(TlsConnectionMarker);
+        req.extensions_mut().insert(synapse_a2a::A2aHttpsExtension);
         req.extensions_mut()
             .insert(PeerSpiffeId(self.peer_spiffe.clone()));
         self.inner.call(req)

@@ -56,6 +56,8 @@ pub struct GatewayMetrics {
     harness_turns: Counter<u64>,
     harness_turn_duration: Histogram<f64>,
     auth_requests: Counter<u64>,
+    a2a_requests: Counter<u64>,
+    a2a_request_duration: Histogram<f64>,
 }
 
 impl Default for GatewayMetrics {
@@ -113,6 +115,8 @@ impl GatewayMetrics {
                 "synapse_harness_turn_duration_seconds",
             ),
             auth_requests: meter.u64_counter("synapse_auth_requests_total").build(),
+            a2a_requests: meter.u64_counter("synapse_a2a_requests_total").build(),
+            a2a_request_duration: seconds_histogram(meter, "synapse_a2a_request_duration_seconds"),
         }
     }
 
@@ -349,6 +353,33 @@ impl GatewayMetrics {
             ],
         );
     }
+
+    /// One proxied A2A JSON-RPC request (unary or SSE stream).
+    pub fn a2a_request(
+        &self,
+        agent: &str,
+        method: &str,
+        mode: &'static str,
+        outcome: &'static str,
+        secs: f64,
+    ) {
+        self.a2a_requests.add(
+            1,
+            &[
+                KeyValue::new("agent", agent.to_string()),
+                KeyValue::new("method", method.to_string()),
+                KeyValue::new("mode", mode),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+        self.a2a_request_duration.record(
+            secs,
+            &[
+                KeyValue::new("agent", agent.to_string()),
+                KeyValue::new("method", method.to_string()),
+            ],
+        );
+    }
 }
 
 fn lane_label(lane: &Lane) -> &'static str {
@@ -509,6 +540,7 @@ mod tests {
         m.harness_routing_decision("auto", "repo_engineering", "claude-code", "hard", "decided");
         m.harness_turn("auto", "claude-code", "claude-opus-5", "ok", 1.25);
         m.auth_request("strict", "dpop", "ok");
+        m.a2a_request("ghg-emissions", "message/send", "unary", "ok", 0.18);
     }
 
     #[cfg(feature = "server")]
@@ -543,6 +575,7 @@ mod tests {
         m.routing_decision("auto", "hard", "decided");
         m.routing_decision_duration("auto", 0.12);
         m.auth_request("strict", "dpop", "ok");
+        m.a2a_request("ghg-emissions", "message/send", "unary", "ok", 0.18);
         let text = scrape(&exporter);
         assert!(text.contains("synapse_routing_decisions_total"), "{text}");
         ["route=\"auto\"", "tier=\"hard\"", "outcome=\"decided\""]
@@ -578,6 +611,7 @@ mod tests {
         m.routing_decision("auto", "hard", "decided");
         m.routing_decision_duration("auto", 0.12);
         m.auth_request("strict", "dpop", "ok");
+        m.a2a_request("ghg-emissions", "message/send", "unary", "ok", 0.18);
         let text = scrape(&exporter);
         for line in [
             r#"synapse_requests_total{lane="standard",model="qwen-max",route="fast",system="dashscope"} 1"#,
@@ -602,6 +636,9 @@ mod tests {
             r#"synapse_routing_decisions_total{outcome="decided",route="auto",tier="hard"} 1"#,
             r#"synapse_routing_decision_duration_seconds_count{route="auto"} 1"#,
             r#"synapse_auth_requests_total{mode="strict",outcome="ok",scheme="dpop"} 1"#,
+            r#"synapse_a2a_requests_total{agent="ghg-emissions",method="message/send",mode="unary",outcome="ok"} 1"#,
+            r#"synapse_a2a_request_duration_seconds_count{agent="ghg-emissions",method="message/send"} 1"#,
+            r#"synapse_a2a_request_duration_seconds_bucket{agent="ghg-emissions",method="message/send",le="0.25"} 1"#,
         ] {
             assert!(
                 text.lines().any(|l| l == line),

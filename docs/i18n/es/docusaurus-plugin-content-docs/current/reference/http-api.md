@@ -29,9 +29,10 @@ Todos hablan HTTP sin cifrar y ninguno autentica a los clientes; consulta
 | `POST` | `/typesafe/v1/systemone` | Passthrough de Jev a TypeSafe System One. |
 | `POST` | `/internal/a2a/agents` | Registra un agente A2A (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
 | `DELETE` | `/internal/a2a/agents/{id}` | Elimina un agente A2A (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
-| `GET` | `/.well-known/a2a-agent-catalog.json` | Lista los agentes A2A registrados. |
-| `GET` | `/a2a/agents/{id}/.well-known/agent-card.json` | La agent card A2A de un agente. |
-| `GET` | `/a2a/agents/{id}/resolve` | El endpoint y la agent card de un agente. |
+| `GET` | `/.well-known/a2a-agent-catalog.json` | Lista los agentes A2A registrados (con URLs reescritas al gateway). |
+| `GET` | `/a2a/agents/{id}/.well-known/agent-card.json` | La agent card A2A de un agente (con `url` reescrita). |
+| `GET` | `/a2a/agents/{id}/resolve` | El endpoint en el gateway y la agent card de un agente. |
+| `POST` | `/a2a/agents/{id}` | Hace de proxy de una petición A2A JSON-RPC 2.0 o SSE hacia un agente registrado. |
 | `GET` | `/metrics` y `/` (puerto de métricas) | Métricas de Prometheus. |
 
 Cualquier otro path devuelve `404` con el cuerpo vacío, y un path conocido con el método
@@ -39,7 +40,7 @@ equivocado devuelve `405`.
 
 ## Encabezados de petición {#request-headers}
 
-Todos los endpoints salvo los de salud, modelos, A2A y métricas leen estos encabezados de
+Todos los endpoints salvo los de salud, modelos, descubrimiento/administración de A2A y métricas leen estos encabezados de
 atribución opcionales y los anotan en las filas del [registro de costes](../guides/cost-ledger.md)
 de la petición. [Atribución por tenant](../guides/tenant-attribution.md#attribution-headers)
 explica cada uno.
@@ -66,7 +67,7 @@ Las respuestas de los chat completions llevan el informe de enrutamiento.
 | `x-synapse-tier-decided` | El nivel que eligió Jev, cuando sirvió otro nivel. |
 | `x-synapse-reasoning-effort` | El esfuerzo del tramo que sirvió, o `client` cuando la petición fijó el suyo. |
 | `x-synapse-routing-degraded` | `timeout`, `error`, `low_confidence` o `jev_unavailable`. |
-| `x-synapse-guard` | `masked` cuando una política de guardrails reescribió texto de la petición. Aparece en chat completions (con o sin streaming), embeddings, el passthrough de Gemini y el passthrough de Jev. En una chat completion sin streaming, también `masked` cuando el escaneo de salida reescribió la respuesta, y `blocked` cuando la bloqueó. Consulta [Acciones y enmascaramiento](../configuration/guardrails-policy.md#actions-and-masking) y [Escaneo de salida](../configuration/guardrails-policy.md#output-scanning). |
+| `x-synapse-guard` | `masked` cuando una política de guardrails reescribió texto de la petición. Aparece en chat completions (con o sin streaming), embeddings, el passthrough de Gemini, el passthrough de Jev y `POST /a2a/agents/{id}`. En una chat completion sin streaming o en una respuesta unaria de `POST /a2a/agents/{id}`, también `masked` cuando el escaneo de salida reescribió la respuesta, y `blocked` cuando la bloqueó (`POST /a2a/agents/{id}` también fija `blocked` en un bloqueo de entrada `400`). Consulta [Acciones y enmascaramiento](../configuration/guardrails-policy.md#actions-and-masking) y [Escaneo de salida](../configuration/guardrails-policy.md#output-scanning). |
 
 ## Errores {#errors}
 
@@ -96,7 +97,9 @@ El `message` es legible para personas y puede cambiar entre versiones; para dist
 usa `code`. Un cuerpo que no es JSON válido, o que no encaja con el esquema del endpoint, se
 rechaza antes de llegar al gateway, con un mensaje de texto plano en lugar de esta forma: `400`
 para JSON mal formado, `415` sin un encabezado `Content-Type: application/json`, y `422` para un
-campo que falta o tiene un tipo incorrecto. Los cuerpos de más de 2 MB se rechazan con `413`.
+campo que falta o tiene un tipo incorrecto. Los cuerpos de más de 2 MB se rechazan con `413`
+(`POST /a2a/agents/{id}` admite en cambio hasta `16 MiB` y devuelve sobres de error JSON-RPC 2.0;
+consulta [`POST /a2a/agents/{id}`](#post-a2aagentsid)).
 
 Los endpoints passthrough devuelven el estado y el cuerpo del proveedor sin cambios cuando el
 proveedor responde. Consulta [Passthrough de Gemini](#gemini-passthrough) y
@@ -258,32 +261,37 @@ cambios, y el uso se anota en el registro de costes con el carril `passthrough`.
 
 ## Registro de agentes A2A {#a2a-agent-registry}
 
-El binario del gateway sirve un registro en memoria de agentes A2A, cargado al arrancar desde
-`a2a.toml` (consulta [Claves de configuración](./configuration-keys.md#a2atoml)). Cada
-instancia del gateway tiene su propio registro. Los endpoints de administración se sirven en
-`SYNAPSE_ADMIN_ADDR` (por defecto `127.0.0.1:8081`), no en el puerto de la API, salvo que se
-configure como `shared`.
+El binario del gateway sirve un registro en memoria y un proxy de plano de datos de agentes A2A,
+cargado al arrancar desde `a2a.toml` (consulta
+[Claves de configuración](./configuration-keys.md#a2atoml)). Cada instancia del gateway tiene su
+propio registro. Los endpoints de administración se sirven en `SYNAPSE_ADMIN_ADDR` (por defecto
+`127.0.0.1:8081`), no en el puerto de la API, salvo que se configure como `shared`. El
+descubrimiento público y `POST /a2a/agents/{id}` se sirven en el puerto de la API detrás de
+`GatewayAuth`.
 
 ### `POST /internal/a2a/agents` {#post-internala2aagents}
 
-Registra un agente. Todos los campos salvo `ttl_seconds` son obligatorios:
+Registra un agente. Todos los campos salvo `ttl_seconds` y `policy` son obligatorios:
 
 ```json
 {
   "id": "invoice-agent",
   "name": "Invoice agent",
   "description": "Extracts line items from invoices",
-  "endpoint_url": "https://agents.example.com/invoice",
-  "card_url": "https://agents.example.com/invoice/.well-known/agent-card.json",
+  "endpoint_url": "http://invoice-svc.internal:8000/a2a",
+  "card_url": "http://invoice-svc.internal:8000/.well-known/agent-card.json",
   "tags": ["finance"],
-  "card": { "name": "Invoice agent", "skills": [] },
-  "ttl_seconds": 3600
+  "card": { "name": "Invoice agent", "url": "http://invoice-svc.internal:8000/a2a", "skills": [] },
+  "ttl_seconds": 3600,
+  "policy": "default"
 }
 ```
 
-Devuelve `204`. Si el id ya está registrado, se conserva la entrada existente y la petición
-devuelve igualmente `204`. Con `ttl_seconds`, el agente desaparece del catálogo ese número de
-segundos después del registro.
+Devuelve `204`. `id` debe tener `1..=128` caracteres ASCII `[A-Za-z0-9._-]` (distinto de `.` y
+`..`), o el endpoint devuelve `400`. Si el id ya está registrado, se conserva la entrada
+existente y la petición devuelve igualmente `204`. Con `ttl_seconds`, el agente desaparece del
+catálogo ese número de segundos después del registro. `policy` indica la política de guardrails
+aplicada en `POST /a2a/agents/{id}` (por defecto `"default"`).
 
 ### `DELETE /internal/a2a/agents/{id}` {#delete-internala2aagentsid}
 
@@ -296,6 +304,9 @@ Los endpoints `/internal/` no tienen autenticación. Bloquéalos en tu proxy; co
 
 ### `GET /.well-known/a2a-agent-catalog.json` {#get-well-knowna2a-agent-catalogjson}
 
+Lista los agentes vigentes con `endpoint_url` y `card_url` reescritos al propio origen del gateway
+(`SYNAPSE_PUBLIC_URL`, o derivado del encabezado `Host` validado y del esquema TLS del listener):
+
 ```json
 {
   "version": "1.0",
@@ -303,8 +314,8 @@ Los endpoints `/internal/` no tienen autenticación. Bloquéalos en tu proxy; co
     "id": "invoice-agent",
     "name": "Invoice agent",
     "description": "Extracts line items from invoices",
-    "card_url": "https://agents.example.com/invoice/.well-known/agent-card.json",
-    "endpoint_url": "https://agents.example.com/invoice",
+    "card_url": "https://gateway.example.com/a2a/agents/invoice-agent/.well-known/agent-card.json",
+    "endpoint_url": "https://gateway.example.com/a2a/agents/invoice-agent",
     "tags": ["finance"]
   }]
 }
@@ -312,12 +323,45 @@ Los endpoints `/internal/` no tienen autenticación. Bloquéalos en tu proxy; co
 
 ### `GET /a2a/agents/{id}/.well-known/agent-card.json` {#get-a2aagentsidwell-knownagent-cardjson}
 
-Devuelve la agent card del agente tal como se registró, o `404` con el cuerpo vacío.
+Devuelve la agent card del agente con el campo `"url"` de nivel superior reescrito a
+`{gateway}/a2a/agents/{id}`, o `404` con el cuerpo vacío.
 
 ### `GET /a2a/agents/{id}/resolve` {#get-a2aagentsidresolve}
 
-Devuelve `{"id", "endpoint_url", "card_url", "card"}` para el agente, o `404` con el cuerpo
-vacío.
+Devuelve `{"id", "endpoint_url", "card_url", "card"}` para el agente con `endpoint_url`,
+`card_url` y `card["url"]` reescritos a la URL de proxy del gateway, o `404` con el cuerpo vacío.
+
+### `POST /a2a/agents/{id}` {#post-a2aagentsid}
+
+Reenvía una única petición JSON-RPC 2.0 al `endpoint_url` de origen registrado del agente (límite
+de cuerpo de `16 MiB`, redirecciones HTTP desactivadas) y devuelve una respuesta JSON unaria o un
+stream SSE `text/event-stream` (límite de `4 MiB` por trama, tiempo máximo de stream de `3600s`).
+
+- Elimina los encabezados entrantes `Authorization`, `DPoP`, `Cookie` y `x-synapse-*` del cliente,
+  y sella encabezados verificados `x-request-id`, `x-synapse-tenant`, `x-synapse-workspace`,
+  `x-synapse-user` y `x-synapse-agent-id` en la llamada al agente.
+- Revisa las cargas `TextPart` y `DataPart` estructuradas de entrada y salida bajo la `policy` del
+  agente (por defecto `"default"`, `lane="a2a"`), omitiendo los métodos de control de solo lectura
+  (`tasks/get`, `tasks/cancel`, `tasks/resubscribe`,
+  `tasks/pushNotificationConfig/{get,list,delete}` y `agent/authenticatedExtendedCard`) y los
+  turnos `"user"` repetidos en `result.history`.
+- Enmascara las coincidencias in situ (`x-synapse-guard: masked`).
+- Devuelve sobres de error JSON-RPC 2.0 en caso de fallo:
+  - `400 Bad Request` + `-32700` (`Parse error`) en JSON mal formado.
+  - `400 Bad Request` + `-32600` (`Invalid Request`) en un segmento de path `{id}` no válido o un
+    sobre JSON-RPC 2.0 de petición única no válido (array por lotes, falta de `"2.0"`,
+    `id`/`method`/`params` no válidos o campos desconocidos de nivel superior).
+  - `413 Payload Too Large` + `-32600` cuando el cuerpo de la petición supera `16 MiB`.
+  - `404 Not Found` + `-32004` cuando el `id` del agente es desconocido o ha caducado.
+  - `400 Bad Request` (`x-synapse-guard: blocked`) + `-32001` en bloqueo por política de entrada;
+    `200 OK` (`x-synapse-guard: blocked`) + `-32001` en bloqueo de salida unaria; trama SSE
+    terminal `-32001` en bloqueo de salida en streaming.
+  - `503 Service Unavailable` + `-32002` cuando un clasificador de guardrails no está disponible
+    con `on_error = "block"`.
+  - `502 Bad Gateway` + `-32003` cuando el agente de origen es inalcanzable, supera `16 MiB`
+    (unario) o emite una trama SSE `> 4 MiB` (trama SSE terminal `-32003`).
+- Registra métricas `synapse_a2a_*` y una fila `a2a_call` en el registro de costes. Consulta
+  [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
 
 ## Métricas {#metrics}
 

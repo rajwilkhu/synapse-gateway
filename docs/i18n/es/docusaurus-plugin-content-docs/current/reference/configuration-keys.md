@@ -116,7 +116,7 @@ Políticas de guardrails con nombre. Consulta
 | `scanners` | array | Sí | — | Nombres de escáneres de entrada, o tablas de escáner. Usa `[]` para no escanear tramos de entrada. |
 | `mode` | string | No | `"block"` | `"block"` (aplicar bloqueos y máscaras) u `"observe"` (modo dry-run). |
 | `classifier` | table | No | — | Tabla del clasificador `noul` de TypeSafe Jev. Consulta [Clasificador](#guardrailsnameclassifier). |
-| `output_scanners` | array | No | `[]` | Nombres o tablas de escáneres de salida aplicados a las respuestas del asistente en chat completions. |
+| `output_scanners` | array | No | `[]` | Nombres o tablas de escáneres de salida aplicados a las respuestas del asistente en chat completions y a las respuestas A2A en `POST /a2a/agents/{id}`. |
 | `output_holdback_chars` | integer | No | `256` | Caracteres retenidos mientras se escanea una respuesta de chat en streaming (mínimo `1`). |
 
 ### Tabla de escáner {#scanner-table}
@@ -168,26 +168,31 @@ Agentes que se registran en el registro A2A del gateway al arrancar. Cada agente
 
 | Clave | Tipo | Obligatoria | Por defecto | Descripción |
 |---|---|---|---|---|
-| `id` | string | Sí | — | Id en el registro, usado en los paths `/a2a/agents/{id}/...`. |
+| `id` | string | Sí | — | Id en el registro, usado en `/a2a/agents/{id}/...` (`1..=128` caracteres `[A-Za-z0-9._-]`, distinto de `.` y `..`). |
 | `name` | string | Sí | — | Nombre visible en el catálogo. |
 | `description` | string | Sí | — | Descripción en el catálogo. |
-| `endpoint_url` | string | Sí | — | URL absoluta donde el agente sirve A2A. |
+| `endpoint_url` | string | Sí | — | URL absoluta privada o de origen donde el agente sirve A2A. |
 | `card_url` | string | Sí | — | URL absoluta de la agent card. El gateway la descarga al arrancar. |
 | `tags` | array of strings | No | `[]` | Etiquetas del catálogo. |
 | `ttl_seconds` | integer | No | sin caducidad | Segundos tras el arranque al cabo de los cuales el agente sale del catálogo. |
+| `policy` | string | No | la política `default` | Nombre de la política de guardrails de `guardrails.toml` aplicada en `POST /a2a/agents/{id}`. |
 
 ```toml
 [[a2a_agents]]
 id = "invoice-agent"
 name = "Invoice agent"
 description = "Extracts line items from invoices"
-endpoint_url = "https://agents.example.com/invoice"
-card_url = "https://agents.example.com/invoice/.well-known/agent-card.json"
+endpoint_url = "http://invoice-svc.internal:8000/a2a"
+card_url = "http://invoice-svc.internal:8000/.well-known/agent-card.json"
 tags = ["finance"]
+policy = "default"
 ```
 
-Al arrancar, el gateway descarga la agent card de cada agente desde `card_url`, con un tiempo de
-espera de 15 segundos. Los errores de conexión y las respuestas `5xx` y `429` se reintentan dos
-veces con backoff. Un agente cuya card no se puede descargar se registra en el log y se omite, y
-el gateway arranca sin él; un `id` duplicado también se omite. El registro y sus endpoints se
-describen en [Registro de agentes A2A](./http-api.md#a2a-agent-registry).
+Con `SYNAPSE_GUARDRAILS=required`, cualquier `policy` explícita debe existir en `guardrails.toml`
+o el gateway se niega a arrancar; un `id` de agente no válido en `a2a.toml` también detiene el
+arranque. Al arrancar, el gateway descarga la agent card de cada agente desde `card_url`, con un
+tiempo de espera de 15 segundos. Los errores de conexión y las respuestas `5xx` y `429` se
+reintentan dos veces con backoff. Un agente cuya `card_url` es inaccesible o no válida se registra
+en el log y se omite, y el gateway arranca sin él; un `id` duplicado también se registra y se
+omite. El registro y sus endpoints se describen en
+[Registro de agentes A2A](./http-api.md#a2a-agent-registry).

@@ -6,19 +6,19 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use backon::{ExponentialBuilder, Retryable};
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
-use crate::registry::{A2aRegistration, A2aRegistry};
+use crate::registry::{is_valid_agent_id, normalize_policy, A2aRegistration, A2aRegistry};
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct A2aSeedFile {
     #[serde(default)]
     pub a2a_agents: Vec<A2aSeedAgent>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct A2aSeedAgent {
     pub id: String,
     pub name: String,
@@ -29,10 +29,22 @@ pub struct A2aSeedAgent {
     pub tags: Vec<String>,
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::registry::deserialize_policy"
+    )]
+    pub policy: Option<String>,
 }
 
 pub fn parse_seed_toml(raw: &str) -> Result<A2aSeedFile> {
-    toml::from_str(raw).context("parsing a2a seed TOML")
+    let file: A2aSeedFile = toml::from_str(raw).context("parsing a2a seed TOML")?;
+    for agent in &file.a2a_agents {
+        if !is_valid_agent_id(&agent.id) {
+            anyhow::bail!("invalid a2a seed agent id {:?}", agent.id);
+        }
+    }
+    Ok(file)
 }
 
 fn retryable_status(status: StatusCode) -> bool {
@@ -109,6 +121,13 @@ pub async fn seed_agents(
     client: &reqwest::Client,
 ) -> Result<()> {
     for agent in agents {
+        if !is_valid_agent_id(&agent.id) {
+            warn!(
+                id = %agent.id,
+                "skipping a2a seed agent: invalid agent id"
+            );
+            continue;
+        }
         let card = match fetch_card(client, &agent.card_url).await {
             Ok(card) => card,
             Err(error) => {
@@ -130,6 +149,7 @@ pub async fn seed_agents(
             tags: agent.tags.clone(),
             card,
             ttl: agent.ttl_seconds.map(Duration::from_secs),
+            policy: normalize_policy(agent.policy.clone()),
         });
         if inserted {
             info!(id = %agent.id, "seeded a2a agent");
@@ -185,6 +205,32 @@ ttl_seconds = 3600
         assert_eq!(file.a2a_agents.len(), 1);
         assert_eq!(file.a2a_agents[0].id, "ghg-emissions");
         assert_eq!(file.a2a_agents[0].ttl_seconds, Some(3600));
+        assert_eq!(file.a2a_agents[0].policy, None);
+    }
+
+    #[test]
+    fn parse_seed_toml_trims_policy_and_normalizes_whitespace_to_none() {
+        let raw = r#"
+[[a2a_agents]]
+id = "with-policy"
+name = "With Policy"
+description = "d"
+endpoint_url = "http://ploutonion/a2a/agents/with-policy"
+card_url = "http://ploutonion/card.json"
+policy = "  strict-pii  "
+
+[[a2a_agents]]
+id = "blank-policy"
+name = "Blank Policy"
+description = "d"
+endpoint_url = "http://ploutonion/a2a/agents/blank-policy"
+card_url = "http://ploutonion/card.json"
+policy = "   "
+"#;
+        let file = parse_seed_toml(raw).unwrap();
+        assert_eq!(file.a2a_agents.len(), 2);
+        assert_eq!(file.a2a_agents[0].policy.as_deref(), Some("strict-pii"));
+        assert_eq!(file.a2a_agents[1].policy, None);
     }
 
     #[test]
@@ -219,6 +265,7 @@ ttl_seconds = 3600
             card_url: format!("{}/card.json", server.uri()),
             tags: vec!["ghg".into()],
             ttl_seconds: None,
+            policy: None,
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -257,6 +304,7 @@ ttl_seconds = 3600
             card_url: format!("{}/card.json", server.uri()),
             tags: vec![],
             ttl_seconds: None,
+            policy: None,
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -284,6 +332,7 @@ ttl_seconds = 3600
             card_url: format!("{}/card.json", server.uri()),
             tags: vec![],
             ttl_seconds: None,
+            policy: None,
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -312,6 +361,7 @@ ttl_seconds = 3600
             card_url: format!("{}/card.json", server.uri()),
             tags: vec![],
             ttl_seconds: None,
+            policy: None,
         };
         let mut second = make();
         second.endpoint_url = "http://second/a2a".into();
@@ -353,6 +403,7 @@ ttl_seconds = 3600
             card_url: format!("{}/missing.json", server.uri()),
             tags: vec![],
             ttl_seconds: None,
+            policy: None,
         };
         let ok = A2aSeedAgent {
             id: "ghg-emissions".into(),
@@ -362,6 +413,7 @@ ttl_seconds = 3600
             card_url: format!("{}/ok.json", server.uri()),
             tags: vec![],
             ttl_seconds: None,
+            policy: None,
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
@@ -372,5 +424,59 @@ ttl_seconds = 3600
             .unwrap();
         assert!(registry.resolve("missing").is_none());
         assert!(registry.resolve("ghg-emissions").is_some());
+    }
+
+    #[tokio::test]
+    async fn parse_and_seed_reject_unsafe_agent_ids() {
+        for bad_id in [
+            "",
+            ".",
+            "..",
+            "../v1/chat/completions",
+            "ghg?x=1",
+            "ghg#frag",
+        ] {
+            let raw = format!(
+                r#"
+[[a2a_agents]]
+id = {bad_id:?}
+name = "Bad"
+description = "d"
+endpoint_url = "http://ploutonion/a2a"
+card_url = "http://ploutonion/card.json"
+"#
+            );
+            assert!(
+                parse_seed_toml(&raw).is_err(),
+                "expected parse_seed_toml to reject id {bad_id:?}"
+            );
+        }
+
+        // Direct Rust struct construction in seed_agents also skips invalid IDs without fetching.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/card.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sample_card()))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let registry = A2aRegistry::new();
+        let bad = A2aSeedAgent {
+            id: "../v1/chat/completions".into(),
+            name: "Bad".into(),
+            description: "d".into(),
+            endpoint_url: "http://p/a2a".into(),
+            card_url: format!("{}/card.json", server.uri()),
+            tags: vec![],
+            ttl_seconds: None,
+            policy: None,
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        seed_agents(&registry, &[bad], &client).await.unwrap();
+        assert!(registry.list().is_empty());
     }
 }

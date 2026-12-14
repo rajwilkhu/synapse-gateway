@@ -30,37 +30,42 @@ curl -s -X POST localhost:8081/internal/a2a/agents \
   "id": "invoice-agent",
   "name": "Invoice agent",
   "description": "Extracts line items from invoices",
-  "endpoint_url": "https://agents.example.com/invoice",
-  "card_url": "https://agents.example.com/invoice/.well-known/agent-card.json",
+  "endpoint_url": "http://invoice-svc.internal:8000/a2a",
+  "card_url": "http://invoice-svc.internal:8000/.well-known/agent-card.json",
   "tags": ["finance"],
   "card": {
     "name": "Invoice agent",
     "description": "Extracts line items from invoices",
-    "url": "https://agents.example.com/invoice",
+    "url": "http://invoice-svc.internal:8000/a2a",
     "version": "1.0",
     "skills": []
   },
-  "ttl_seconds": 3600
+  "ttl_seconds": 3600,
+  "policy": "strict-pii"
 }
 ```
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `id` | string | Yes | Registry key, used in the `/a2a/agents/{id}/...` paths. |
+| `id` | string | Yes | Registry key, used in `/a2a/agents/{id}/...` (`1..=128` `[A-Za-z0-9._-]` characters, not `.` or `..`). |
 | `name` | string | Yes | Display name in the catalogue. |
 | `description` | string | Yes | Short summary in the catalogue. |
-| `endpoint_url` | string | Yes | Absolute URL where the agent serves A2A JSON-RPC. |
-| `card_url` | string | Yes | Absolute URL of the agent's card, listed in the catalogue. |
+| `endpoint_url` | string | Yes | Private or upstream absolute URL where the agent serves A2A JSON-RPC. |
+| `card_url` | string | Yes | Upstream URL of the agent's card (rewritten in gateway discovery responses). |
 | `tags` | array of strings | Yes | Free-form tags; send `[]` for none. |
-| `card` | any JSON | Yes | The agent card, stored and served back unchanged. |
+| `card` | any JSON | Yes | The agent card (served by the gateway with top-level `"url"` rewritten to `{gateway}/a2a/agents/{id}`). |
 | `ttl_seconds` | integer | No | Seconds until the agent expires. Omit it for no expiry. |
+| `policy` | string | No | Guardrail policy name from `guardrails.toml` for `POST /a2a/agents/{id}`. Omit for `"default"`. |
 
-The gateway stores the request as it is: it doesn't fetch `card_url` or check that the card
-matches the other fields. Keep `card` a valid A2A agent card, because clients receive it
-verbatim.
+The gateway stores the registration without fetching `card_url` or checking that the card matches
+the other fields. Keep `card` a valid A2A agent card: public discovery returns it as stored
+except for rewriting its top-level `"url"` to the gateway proxy URL, and never exposes `policy`
+or the upstream `endpoint_url`.
 
-Returns `204 No Content`. A body that isn't JSON, or is missing a required field, is rejected
-by the JSON parser with a `4xx` status before anything is registered.
+Returns `204 No Content`. If `id` violates the character or length rules (`1..=128` ASCII
+`[A-Za-z0-9._-]` characters, excluding `.` and `..`), the endpoint returns `400 Bad Request`
+without modifying the registry. A body that isn't JSON, or is missing a required field, is
+rejected by the JSON parser with a `4xx` status before anything is registered.
 
 ### Duplicate ids
 
@@ -84,7 +89,7 @@ safe to call on every shutdown.
 
 ## Related
 
-- [Discovery](./discovery.md): what clients see after a registration.
+- [Discovery and proxy](./discovery.md): what clients see after a registration and how calls are proxied.
 - [Static seed](./static-seed.md): register agents at startup instead.
 - [HTTP API](../../reference/http-api.md#a2a-agent-registry): the same endpoints alongside the
   rest of the gateway's API.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add optional `policy: Option<String>` guardrail metadata field to `RegisterA2aAgentRequest`, `A2aSeedAgent`, `A2aRegistration`, and `RegisteredA2aAgent` (whitespace-trimmed; omitted from public catalog, card, and resolve responses).
+- Validate agent identifiers via `is_valid_agent_id` (`1..=128` ASCII `[A-Za-z0-9._-]` bytes, rejecting `.` and `..`) across `parse_seed_toml` / `seed_from_path` (returns `Err`), `A2aRegistry::try_register` (returns `false`), `POST /internal/a2a/agents` (`400 Bad Request`), and `seed_agents` (skips with warning).
+- Add `a2a_public_router_with_options`, `A2aPublicOptions`, `A2aHttpsExtension`, and `validate_public_base_url` to rewrite discovery `endpoint_url`, `card_url`, and `card["url"]` to `{base}/a2a/agents/{id}` (using a configured `public_base_url` or a strictly validated `Host` header and TLS scheme), while keeping `a2a_public_router` unchanged.
+- **Breaking (library):** `A2aRegistration`, `RegisteredA2aAgent`, `A2aSeedAgent`, and `RegisterA2aAgentRequest` have a new public `policy: Option<String>` field. Rust library callers constructing struct literals of these types must set `policy`.
+
 ## 1.0.0
 
 ## 0.2.3

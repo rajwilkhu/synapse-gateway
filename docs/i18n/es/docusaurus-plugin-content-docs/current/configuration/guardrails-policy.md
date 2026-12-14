@@ -179,7 +179,7 @@ scanners = ["prompt_injection", "secrets", "pii", "isolation_bypass"]
 | `mode` | No | `"block"` | `"block"` (aplicar bloqueos y máscaras) u `"observe"` (modo dry-run: no bloquear ni modificar texto, solo registrar en logs y métricas). Consulta [Modos](#modes). |
 | `action` | No | severidad del escáner | En una tabla de escáner o pregunta del clasificador: `"block"`, `"mask"` o `"log"`. Sustituye la severidad por defecto. Consulta [Acciones y enmascaramiento](#actions-and-masking). |
 | `classifier` | No | — | Preguntas `noul` de TypeSafe Jev que puntúan la entrada tras pasar los escáneres. Consulta [Clasificador](#classifier). |
-| `output_scanners` | No | `[]` | Lista ordenada de escáneres aplicados a las respuestas del asistente en chat completions. Consulta [Escaneo de salida](#output-scanning). |
+| `output_scanners` | No | `[]` | Lista ordenada de escáneres aplicados a las respuestas del asistente en chat completions y a las respuestas A2A en `POST /a2a/agents/{id}`. Consulta [Escaneo de salida](#output-scanning). |
 | `output_holdback_chars` | No | `256` | Número de caracteres finales retenidos mientras se escanea una respuesta de chat en streaming (mínimo `1`). |
 
 ## Aplicar una política a una ruta {#apply-a-policy-to-a-route}
@@ -221,6 +221,7 @@ Si no existe ninguno de los dos, el carril no se escanea.
 | Passthrough de Gemini, todas las acciones salvo `countTokens` y `computeTokens` | un alias de ruta: su `policy`; un id de modelo: la `policy` de cada ruta con un tramo `vertex` para él; `default` para una ruta sin ella | el texto de `systemInstruction` y, en todos los turnos salvo los `model` de `contents` (en cualquier caso), sus partes de texto y los valores de cadena de `functionResponse.response`; los turnos vienen de `contents` (generación) y `content` (`embedContent`), y cada entrada de `requests` en un cuerpo por lotes se lee igual; `contents` y `parts` pueden ser arrays u objetos únicos. Estos campos se leen para `generateContent`, `streamGenerateContent`, `embedContent` y `batchEmbedContents`; cualquier otra acción, como `predict`, escanea todos los valores de cadena de su cuerpo salvo los que están bajo `bytesBase64Encoded`, `gcsUri`, `inlineData` y `fileData` | turnos `model`, `functionCall`, `inlineData`, `fileData`; las acciones `countTokens` y `computeTokens` |
 | `POST /v1/embeddings` | `policy` del alias de embeddings, si no `default` | cada elemento de `input` por separado | — |
 | `POST /typesafe/v1/systemone` | `default` | los valores de cadena de `state` y `questions` | números, booleanos, claves |
+| `POST /a2a/agents/{id}` | `policy` del agente, si no `default` | hojas `TextPart`, `DataPart` estructuradas, `metadata` y cadenas personalizadas de entrada; hojas `TextPart` y `DataPart` del agente y de artefactos en salida (unaria y SSE) | métodos de control de solo lectura (`tasks/get`, `tasks/cancel`, `tasks/resubscribe`, `tasks/pushNotificationConfig/{get,list,delete}`, `agent/authenticatedExtendedCard`), campos multimedia codificados, turnos `user` repetidos en `result.history` |
 
 El escaneo de chat se hace después de encontrar la ruta y antes de una decisión de
 enrutamiento de Jev o de cualquier llamada a un proveedor. El escaneo de passthrough y de
@@ -371,9 +372,9 @@ Hojas reescritas:  [ "System prompt", "My key is [REDACTED:secrets] and email [R
 - **En modo `observe` no se reescribe nada**: Las máscaras solo se registran como coincidencias
   con `outcome = "observe"`.
 - **Cabecera de respuesta**: Una petición enmascarada recibe el encabezado de respuesta
-  `x-synapse-guard: masked`, en chat (con y sin streaming), embeddings, el passthrough de Gemini
-  y el passthrough de Jev. Las acciones de Gemini que no se escanean, como `countTokens`, nunca
-  se enmascaran.
+  `x-synapse-guard: masked`, en chat (con y sin streaming), embeddings, el passthrough de
+  Gemini, el passthrough de Jev y `POST /a2a/agents/{id}`. Las acciones de Gemini que no se
+  escanean, como `countTokens`, nunca se enmascaran.
 - **Enmascaramiento en el passthrough de Jev**: En el passthrough de Jev se escanea cada valor
   de texto de `state` y `questions`, por lo que una máscara también puede reescribir los campos
   de las preguntas además del estado.
@@ -874,6 +875,7 @@ tenant:
 | Entrada puntuada por un clasificador Jev (permitida) | `guard` | `guard_classifier` | `typesafe` / `<jev_model>` | `ok` | `input_tokens` y `output_tokens` de Jev |
 | Entrada bloqueada por un clasificador Jev | `guard` | `guard_classifier` | `typesafe` / `<jev_model>` | `blocked` | `input_tokens` y `output_tokens` de Jev |
 | Salida bloqueada en una chat completion | `standard` o `native` | `chat` | `provider` / `model` del tramo | `blocked` | tokens informados por el proveedor |
+| Salida bloqueada en una llamada A2A mediante proxy | `a2a` | `a2a_call` | `a2a` / `<id>` | `blocked` | `0` entrada, `0` salida |
 
 ## Métricas {#metrics}
 
@@ -884,7 +886,7 @@ tenant:
 | `synapse_guard_scan_duration_seconds` | Histogram | `lane`, `direction`, `policy` | Tiempo dedicado a ejecutar los escáneres y el clasificador de la política. |
 | `synapse_guard_classifier_score` | Histogram | `policy`, `question` | Cada puntuación del clasificador, de 0 a 1. |
 
-`lane` es `chat`, `passthrough`, `embeddings`, `jev` o `write`. El gateway nunca emite
+`lane` es `chat`, `passthrough`, `embeddings`, `jev`, `a2a` o `write`. El gateway nunca emite
 `write`; es para quien usa la biblioteca y protege contenido que se escribe en almacenamiento. `direction` es `input`, u `output` para
 el [escaneo de salida](#output-scanning), que registra un escaneo por respuesta con el peor
 resultado visto y el tiempo total de escaneo. Un stream lo registra cuando termina la

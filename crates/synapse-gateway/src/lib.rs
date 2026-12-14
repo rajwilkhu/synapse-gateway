@@ -1,4 +1,6 @@
 //! synapse — LLM router and gateway.
+#[cfg(feature = "server")]
+pub mod a2a_proxy;
 pub mod ai_task_type;
 #[cfg(feature = "server")]
 pub mod auth;

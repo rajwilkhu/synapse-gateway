@@ -125,12 +125,28 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let a2a_seed = if std::path::Path::new(&config.a2a_path).exists() {
+        let raw = std::fs::read_to_string(&config.a2a_path)
+            .with_context(|| format!("reading a2a seed file {}", config.a2a_path))?;
+        Some(
+            synapse_a2a::parse_seed_toml(&raw)
+                .with_context(|| format!("parsing {}", config.a2a_path))?,
+        )
+    } else {
+        None
+    };
     synapse::guard::validate_guardrails(
         config.guardrails_mode,
         &config.guardrails_path,
         guardrails.as_ref(),
         &routes,
         &embed_routes,
+    )?;
+    synapse::guard::validate_a2a_policies(
+        config.guardrails_mode,
+        &config.guardrails_path,
+        guardrails.as_ref(),
+        a2a_seed.as_ref(),
     )?;
     tracing::info!(
         guardrails = ?config.guardrails_mode,
@@ -243,8 +259,12 @@ async fn main() -> Result<()> {
     // A2A registry is a process-lifetime in-memory catalog.
     // Static seed is optional, like guardrails: absent file => empty registry.
     let a2a_registry = Arc::new(synapse_a2a::A2aRegistry::new());
-    if std::path::Path::new(&config.a2a_path).exists() {
-        synapse_a2a::seed_from_path(&a2a_registry, &config.a2a_path)
+    if let Some(ref a2a_seed) = a2a_seed {
+        let seed_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .context("building reqwest client for a2a seed")?;
+        synapse_a2a::seed_agents(&a2a_registry, &a2a_seed.a2a_agents, &seed_client)
             .await
             .with_context(|| format!("seeding A2A registry from {}", config.a2a_path))?;
     } else {

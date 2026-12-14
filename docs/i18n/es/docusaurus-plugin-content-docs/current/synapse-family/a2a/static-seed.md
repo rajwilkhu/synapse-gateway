@@ -1,7 +1,7 @@
 ---
 sidebar_position: 2
 title: Semilla estática
-description: Siembra el registro A2A al arrancar el gateway desde a2a.toml, y cómo obtiene el gateway la agent card de cada agente.
+description: Siembra el registro A2A al arrancar el gateway desde a2a.toml, asigna políticas de guardrails por agente y cómo obtiene el gateway la agent card de cada agente.
 ---
 
 Enumera agentes en un archivo semilla cuando deban estar en el catálogo desde el momento en que
@@ -18,31 +18,47 @@ es una tabla `[[a2a_agents]]`:
 id = "invoice-agent"
 name = "Invoice agent"
 description = "Extracts line items from invoices"
-endpoint_url = "https://agents.example.com/invoice"
-card_url = "https://agents.example.com/invoice/.well-known/agent-card.json"
+endpoint_url = "http://invoice-svc.internal:8000/a2a"
+card_url = "http://invoice-svc.internal:8000/.well-known/agent-card.json"
 tags = ["finance"]
+policy = "strict-pii"
 
 [[a2a_agents]]
 id = "ghg-emissions"
 name = "GHG emissions"
 description = "Estimates greenhouse gas emissions"
-endpoint_url = "https://agents.example.com/ghg"
-card_url = "https://agents.example.com/ghg/.well-known/agent-card.json"
+endpoint_url = "http://ghg-svc.internal:8000/a2a"
+card_url = "http://ghg-svc.internal:8000/.well-known/agent-card.json"
 tags = ["ghg", "emissions"]
 ttl_seconds = 86400
 ```
 
-`id`, `name`, `description`, `endpoint_url` y `card_url` son obligatorios; `tags` y
-`ttl_seconds` son opcionales. A diferencia de un registro a través de la API de administración,
-el archivo semilla no tiene campo `card`: el gateway obtiene la agent card por su cuenta. Todas
-las claves se describen en
+`id`, `name`, `description`, `endpoint_url` y `card_url` son obligatorios; `tags`, `ttl_seconds`
+y `policy` son opcionales:
+
+- `id` debe tener entre 1 y 128 caracteres ASCII de `[A-Za-z0-9._-]`, y no puede ser `.` ni `..`.
+  Una entrada en `a2a.toml` con un `id` no válido hace fallar el análisis de TOML y detiene el
+  arranque del gateway.
+- `policy` indica la política de guardrails de `guardrails.toml` que se usa para revisar
+  peticiones y respuestas en `POST /a2a/agents/{id}`. Los espacios alrededor se recortan, y si se
+  omite o queda en blanco se usa `"default"` al hacer de proxy.
+
+A diferencia de un registro a través de la API de administración, el archivo semilla no tiene
+campo `card`: el gateway obtiene la agent card al arrancar, guarda internamente el `endpoint_url`
+privado y reescribe las respuestas públicas de descubrimiento para que apunten a
+`{gateway}/a2a/agents/{id}`. Todas las claves se describen en
 [Claves de configuración](../../reference/configuration-keys.md#a2atoml).
 
 ## Qué ocurre al arrancar {#what-happens-at-startup}
 
 - **Sin archivo:** el registro arranca vacío y el gateway registra en el log que no encontró
   ningún archivo semilla.
-- **Un archivo que no se puede leer o analizar:** el gateway no arranca.
+- **Un archivo que no se puede leer o analizar (incluido un `id` de agente no válido):** el
+  gateway no arranca.
+- **`policy` no definida con `SYNAPSE_GUARDRAILS=required`:** antes de descargar ninguna agent
+  card, el gateway comprueba todas las claves `policy` explícitas de `a2a.toml` contra
+  `guardrails.toml`. Si falta el archivo de guardrails o no define alguna política nombrada, el
+  gateway se niega a arrancar (con `SYNAPSE_GUARDRAILS=optional`, registra un aviso en su lugar).
 - **En otro caso,** el gateway procesa los agentes uno tras otro, antes de empezar a servir:
   1. Obtiene la agent card con `GET card_url`, con 15 segundos por intento.
   2. Los errores de conexión, los tiempos de espera agotados y las respuestas `5xx` y `429` se

@@ -75,6 +75,24 @@ successful requests are counted, and the duration covers the serving leg alone. 
 - `synapse_jev_extraction_total` counts hybrid extraction responses; `degraded` is `true` or
   `false`. See [Jev lane](../guides/jev-lane.md#ledger-and-metrics).
 
+### A2A
+
+| Metric | Type | Unit | Labels |
+|---|---|---|---|
+| `synapse_a2a_requests_total` | Counter | requests | `agent`, `method`, `mode`, `outcome` |
+| `synapse_a2a_request_duration_seconds` | Histogram | seconds | `agent`, `method` |
+
+- `agent` is the registered A2A agent `id`, and `method` is the JSON-RPC 2.0 `method` (for
+  example `message/send`, `message/stream`, or `tasks/get`).
+- `mode` is `unary` for buffered JSON responses and `stream` for `text/event-stream` SSE
+  responses (or pre-upstream failures on streaming requests).
+- `outcome` is `ok`, `rpc_error` (upstream returned a JSON-RPC `error` object), `blocked`
+  (rejected by input or output guardrails, or unavailable classifier), or `upstream_error`
+  (transport failure, oversized payload/frame, or upstream non-`2xx` HTTP status). For SSE
+  streams, both metrics are recorded once when the stream finishes, blocks, or disconnects.
+
+See [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
+
 ### Guardrails
 
 | Metric | Type | Unit | Labels |
@@ -84,9 +102,9 @@ successful requests are counted, and the duration covers the serving leg alone. 
 | `synapse_guard_scan_duration_seconds` | Histogram | seconds | `lane`, `direction`, `policy` |
 | `synapse_guard_classifier_score` | Histogram | score | `policy`, `question` |
 
-`lane` is `chat`, `passthrough`, `embeddings`, `jev` or `write` (library users only), a different set of values from the
+`lane` is `chat`, `passthrough`, `embeddings`, `jev`, `a2a` or `write` (library users only), a different set of values from the
 `lane` label on `synapse_requests_total` (`standard`, `native` or `jev`). `direction` is `input`,
-or `output` for chat responses screened by `output_scanners`, with one scan per response. `outcome` is
+or `output` for chat and A2A responses screened by `output_scanners`, with one scan per response (or SSE stream). `outcome` is
 `pass`, `flag`, `masked`, `block`, `observe` or `classifier_error`; `severity` is `block`, `warn` or `info`.
 `question` is a classifier question name. See
 [Guardrails policy](../configuration/guardrails-policy.md#metrics).

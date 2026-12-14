@@ -77,6 +77,25 @@ cuentan las peticiones con éxito, y la duración cubre únicamente el tramo que
 - `synapse_jev_extraction_total` cuenta las respuestas de extracción híbrida; `degraded` es
   `true` o `false`. Consulta [Carril Jev](../guides/jev-lane.md#ledger-and-metrics).
 
+### A2A {#a2a}
+
+| Métrica | Tipo | Unidad | Etiquetas |
+|---|---|---|---|
+| `synapse_a2a_requests_total` | Counter | peticiones | `agent`, `method`, `mode`, `outcome` |
+| `synapse_a2a_request_duration_seconds` | Histogram | segundos | `agent`, `method` |
+
+- `agent` es el `id` del agente A2A registrado y `method` es el `method` JSON-RPC 2.0 (por ejemplo
+  `message/send`, `message/stream` o `tasks/get`).
+- `mode` es `unary` para respuestas JSON en búfer y `stream` para respuestas SSE
+  `text/event-stream` (o fallos previos al agente en peticiones de streaming).
+- `outcome` es `ok`, `rpc_error` (el agente devolvió un objeto `error` JSON-RPC), `blocked`
+  (rechazada por guardrails de entrada o salida, o clasificador no disponible) o `upstream_error`
+  (fallo de transporte, cuerpo o trama demasiado grande o estado HTTP distinto de `2xx` del
+  agente). En streams SSE, ambas métricas se registran una sola vez cuando el stream termina, se
+  bloquea o se desconecta.
+
+Consulta [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
+
 ### Guardrails {#guardrails}
 
 | Métrica | Tipo | Unidad | Etiquetas |
@@ -86,9 +105,9 @@ cuentan las peticiones con éxito, y la duración cubre únicamente el tramo que
 | `synapse_guard_scan_duration_seconds` | Histogram | segundos | `lane`, `direction`, `policy` |
 | `synapse_guard_classifier_score` | Histogram | puntuación | `policy`, `question` |
 
-`lane` es `chat`, `passthrough`, `embeddings`, `jev` o `write` (solo para quien usa la biblioteca), un conjunto de valores distinto del de
+`lane` es `chat`, `passthrough`, `embeddings`, `jev`, `a2a` o `write` (solo para quien usa la biblioteca), un conjunto de valores distinto del de
 la etiqueta `lane` de `synapse_requests_total` (`standard`, `native` o `jev`). `direction` es `input`,
-u `output` para las respuestas de chat revisadas por `output_scanners`, con un escaneo por respuesta. `outcome` es
+u `output` para las respuestas de chat y A2A revisadas por `output_scanners`, con un escaneo por respuesta (o stream SSE). `outcome` es
 `pass`, `flag`, `masked`, `block`, `observe` o `classifier_error`; `severity` es `block`, `warn` o `info`.
 `question` es el nombre de una pregunta del clasificador.
 Consulta [Política de guardrails](../configuration/guardrails-policy.md#metrics).
