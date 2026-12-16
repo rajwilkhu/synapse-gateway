@@ -1193,6 +1193,16 @@ fn sse_body(
                 let json = stream_item_to_sse_json(&it, &request_id, &model);
                 Ok(Event::default().data(json.to_string()))
             }
+            Err(crate::routing::executor::LegError::GuardUnavailable { policy }) => {
+                let err = json!({
+                    "error": {
+                        "type": "guard_unavailable",
+                        "message": format!("Guardrail policy '{policy}' is unavailable"),
+                        "code": "guard_unavailable"
+                    }
+                });
+                Ok(Event::default().data(err.to_string()))
+            }
             Err(e) => {
                 let err = json!({
                     "error": { "type": "upstream_error", "message": e.to_string(), "code": "upstream_error" }

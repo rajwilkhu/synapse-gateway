@@ -2123,6 +2123,27 @@ impl GuardedStream {
         }
     }
 
+    fn fail_armor_unavailable(&mut self, err: GatewayError) {
+        let policy = match err {
+            GatewayError::GuardUnavailable { policy } => policy,
+            _ => self.policy.clone(),
+        };
+        self.clear_armor();
+        self.guard.mark_error();
+        self.pending
+            .retain(|item| !matches!(item, Ok(StreamItem::Reasoning(_))));
+        let (input_tokens, output_tokens) = self.guard.usage();
+        self.pending.push_back(Ok(StreamItem::Done {
+            input_tokens,
+            output_tokens,
+            finish_reason: FinishReason::ContentFilter,
+        }));
+        self.pending
+            .push_back(Err(LegError::GuardUnavailable { policy }));
+        self.inner = Box::pin(futures::stream::empty());
+        self.ended = true;
+    }
+
     fn complete_armor_window(
         &mut self,
         is_reasoning: bool,
@@ -2142,12 +2163,7 @@ impl GuardedStream {
                     if let Some(ref mut o) = self.output {
                         o.record_now();
                     }
-                    self.clear_armor();
-                    self.guard.mark_error();
-                    self.pending
-                        .push_back(Err(LegError::MidStream(err.to_string())));
-                    self.inner = Box::pin(futures::stream::empty());
-                    self.ended = true;
+                    self.fail_armor_unavailable(err);
                 }
                 Ok(scan) if !scan.blockers.is_empty() => {
                     self.reasoning
@@ -2173,14 +2189,7 @@ impl GuardedStream {
                         o.record_now();
                     }
                     self.reasoning.record_now();
-                    self.clear_armor();
-                    self.guard.mark_error();
-                    self.pending
-                        .retain(|item| !matches!(item, Ok(StreamItem::Reasoning(_))));
-                    self.pending
-                        .push_back(Err(LegError::MidStream(err.to_string())));
-                    self.inner = Box::pin(futures::stream::empty());
-                    self.ended = true;
+                    self.fail_armor_unavailable(err);
                 }
                 Ok(scan) if !scan.blockers.is_empty() => {
                     if let Some(ref mut o) = self.output {
@@ -2335,9 +2344,12 @@ pub(crate) async fn collect_committed(
         stream,
     } = committed;
     stream
-        .map_err(|e: LegError| GatewayError::Upstream {
-            status: 502,
-            body: e.to_string(),
+        .map_err(|e: LegError| match e {
+            LegError::GuardUnavailable { policy } => GatewayError::GuardUnavailable { policy },
+            other => GatewayError::Upstream {
+                status: 502,
+                body: other.to_string(),
+            },
         })
         .try_fold(Accumulator::default(), |mut acc, item| async move {
             acc.push(item);
@@ -3874,5 +3886,87 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(store.entries()[0].status, "ok");
+    }
+
+    #[tokio::test]
+    async fn guarded_stream_model_armor_unavailable_on_reasoning_emits_content_filter_and_guard_unavailable(
+    ) {
+        use crate::providers::vertex_auth::VertexAuth;
+        use crate::routing::executor::LegError;
+        use crate::routing::stream::{FinishReason, StreamItem};
+        use futures::StreamExt;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let armor_mock = MockServer::start().await;
+        let resp_path = "/v1/projects/p/locations/us-central1/templates/t:sanitizeModelResponse";
+
+        Mock::given(method("POST"))
+            .and(path(resp_path))
+            .respond_with(ResponseTemplate::new(503).set_body_string("armor unavailable"))
+            .mount(&armor_mock)
+            .await;
+
+        let cfg = guardrails(&format!(
+            r#"
+            [guardrails.p]
+            mode = "block"
+            scanners = []
+            [guardrails.p.model_armor]
+            template = "projects/p/locations/us-central1/templates/t"
+            endpoint = "{}"
+            direction = "output"
+            on_error = "block"
+            stream_chunk_chars = 64
+            "#,
+            armor_mock.uri()
+        ));
+        let auth = Arc::new(VertexAuth::with_fetcher(|| {
+            Box::pin(async { Ok(("tok".to_string(), Duration::from_secs(3600))) })
+        }));
+        let engine = Arc::new(
+            GuardEngine::from_config(&cfg)
+                .unwrap()
+                .with_model_armor(&cfg, Some(auth), None, None)
+                .unwrap(),
+        );
+
+        let store = Arc::new(InMemoryLedger::default());
+        let ledger = LedgerHandle::spawn(store.clone() as Arc<dyn LedgerStore>, 16);
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("reasoning fragment")),
+            Ok(StreamItem::Delta("unscreened answer".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let armor = StreamModelArmor::new(engine.clone(), 64);
+        let gs = GuardedStream::new(
+            inner,
+            "m".into(),
+            side_effects(ledger),
+            RoutingReport::default(),
+            "p".into(),
+            Some(OutputGuard::new(engine.clone(), "p".into())),
+            ReasoningScreen::new(true, &engine, "p"),
+        )
+        .with_model_armor(Some(armor));
+
+        let items: Vec<Result<StreamItem, LegError>> = gs.collect().await;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(
+            items[0].as_ref().ok(),
+            Some(&StreamItem::Done {
+                input_tokens: 0,
+                output_tokens: 0,
+                finish_reason: FinishReason::ContentFilter,
+            })
+        );
+        assert!(
+            matches!(&items[1], Err(LegError::GuardUnavailable { policy }) if policy == "p"),
+            "{items:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(store.entries()[0].status, "error");
     }
 }

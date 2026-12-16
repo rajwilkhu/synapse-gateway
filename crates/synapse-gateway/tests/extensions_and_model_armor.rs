@@ -1240,7 +1240,7 @@ async fn model_armor_chat_unary_and_streaming_sse_blocks_masks_and_coalesces() {
         .mount(&llm_server)
         .await;
 
-    // D. Unary 503 when Model Armor fails under `on_error = "block"`
+    // D. Unary & Streaming 503 when Model Armor fails under `on_error = "block"`
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_string_contains("CLEAN_INPUT_UNARY_503"))
@@ -1248,6 +1248,18 @@ async fn model_armor_chat_unary_and_streaming_sse_blocks_masks_and_coalesces() {
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(sse_chat_ok(&["TRIGGER_ARMOR_503 secret unscreened reply"])),
+        )
+        .expect(1)
+        .mount(&llm_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("CLEAN_INPUT_STREAM_503"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_chat_ok(&["TRIGGER_ARMOR_503 secret streamed reply"])),
         )
         .expect(1)
         .mount(&llm_server)
@@ -1433,6 +1445,7 @@ async fn model_armor_chat_unary_and_streaming_sse_blocks_masks_and_coalesces() {
 
     // 5. Unary output failure under `on_error = "block"` -> 503 GuardUnavailable
     let unary_503 = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -1458,9 +1471,56 @@ async fn model_armor_chat_unary_and_streaming_sse_blocks_masks_and_coalesces() {
         "{unary_503_str}"
     );
 
+    // 6. Streaming SSE output failure under `on_error = "block"` -> content_filter + guard_unavailable + [DONE]
+    let stream_503 = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "fast",
+                        "stream": true,
+                        "messages": [{ "role": "user", "content": "CLEAN_INPUT_STREAM_503" }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_503.status(), StatusCode::OK);
+    let stream_503_bytes = stream_503.into_body().collect().await.unwrap().to_bytes();
+    let stream_503_str = String::from_utf8_lossy(&stream_503_bytes);
+    assert!(
+        !stream_503_str.contains("secret streamed reply"),
+        "unscreened streamed reply leaked on 503: {stream_503_str}"
+    );
+    assert!(
+        stream_503_str.contains(r#""finish_reason":"content_filter""#),
+        "{stream_503_str}"
+    );
+    assert!(
+        stream_503_str.contains(r#""type":"guard_unavailable""#),
+        "{stream_503_str}"
+    );
+    assert!(
+        stream_503_str.contains(r#""code":"guard_unavailable""#),
+        "{stream_503_str}"
+    );
+    assert!(
+        stream_503_str.contains("Guardrail policy 'strict' is unavailable"),
+        "{stream_503_str}"
+    );
+    assert!(stream_503_str.contains("[DONE]"), "{stream_503_str}");
+
     let blocked_chat_rows =
         wait_for_ledger_rows(&store, 1, |e| e.op == "chat" && e.status == "blocked").await;
     assert_eq!(blocked_chat_rows.len(), 1);
+    let error_chat_rows =
+        wait_for_ledger_rows(&store, 1, |e| e.op == "chat" && e.status == "error").await;
+    assert_eq!(error_chat_rows.len(), 1);
 }
 
 #[tokio::test]
