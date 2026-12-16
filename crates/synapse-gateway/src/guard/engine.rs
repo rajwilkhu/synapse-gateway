@@ -457,6 +457,12 @@ impl GuardEngine {
         })
     }
 
+    pub fn has_local_output(&self, policy: &str) -> bool {
+        self.policies
+            .get(policy)
+            .is_some_and(|p| p.output.is_some())
+    }
+
     pub fn has_output_model_armor(&self, policy: &str) -> bool {
         self.policies.get(policy).is_some_and(|p| {
             p.model_armor
@@ -723,6 +729,90 @@ impl GuardEngine {
     ) -> Result<OutputScan, GatewayError> {
         self.screen_output_segments_async(policy_name, lane, vec![vec![text]])
             .await
+    }
+
+    /// Screen an already-locally-screened chunk window through ONLY
+    /// `policy.model_armor` `:sanitizeModelResponse` (used by `GuardedStream`
+    /// so local `output_scanners` in `OutputGuard` are never run twice on the
+    /// same text). Does not record a scan metric; `OutputGuard` folds the
+    /// returned `OutputScan` into the stream's single output scan metric.
+    pub async fn screen_window_model_armor(
+        &self,
+        policy_name: &str,
+        lane: GuardLane,
+        window: &mut String,
+    ) -> Result<OutputScan, GatewayError> {
+        let Some(policy) = self.policies.get(policy_name) else {
+            return Ok(OutputScan {
+                outcome: "pass",
+                ..OutputScan::default()
+            });
+        };
+        let Some(ma) = policy
+            .model_armor
+            .as_ref()
+            .filter(|ma| ma.direction().applies_to_output())
+        else {
+            return Ok(OutputScan {
+                outcome: "pass",
+                ..OutputScan::default()
+            });
+        };
+        if window.is_empty() {
+            return Ok(OutputScan {
+                outcome: "pass",
+                ..OutputScan::default()
+            });
+        }
+
+        let snapshot = window.clone();
+        let text = snapshot.clone();
+        let mut segments: Vec<Segment<'_>> = vec![vec![window]];
+        let mut v = SegmentVerdict::default();
+        let mut model_armor_error = false;
+
+        match self
+            .run_model_armor(
+                policy_name,
+                lane,
+                "output",
+                policy.mode,
+                ma,
+                &text,
+                &mut segments,
+                &mut v,
+            )
+            .await
+        {
+            ModelArmorStep::Ok => {}
+            ModelArmorStep::SoftError => model_armor_error = true,
+            ModelArmorStep::Unavailable => {
+                *segments[0][0] = snapshot;
+                return Err(GatewayError::GuardUnavailable {
+                    policy: policy_name.to_string(),
+                });
+            }
+        }
+
+        if !v.blockers.is_empty() {
+            *segments[0][0] = snapshot;
+            v.masked = false;
+        }
+
+        let outcome = if !v.blockers.is_empty() {
+            "block"
+        } else if model_armor_error {
+            "model_armor_error"
+        } else {
+            outcome_label(&v.wanted, &v.effects)
+        };
+
+        Ok(OutputScan {
+            outcome,
+            blockers: sorted_dedup(v.blockers),
+            matched: sorted_dedup(v.matched),
+            masked: v.masked,
+        })
     }
 
     pub fn record_lane_output_scan(

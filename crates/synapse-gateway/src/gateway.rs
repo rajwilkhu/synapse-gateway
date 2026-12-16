@@ -790,6 +790,12 @@ impl Gateway {
         let screened = lane_str != "jev" && self.guard.has_output(&policy);
         let output = screened.then(|| OutputGuard::new(self.guard.clone(), policy.clone()));
         let reasoning = ReasoningScreen::new(screened, &self.guard, &policy);
+        let armor = (lane_str != "jev" && self.guard.has_output_model_armor(&policy)).then(|| {
+            StreamModelArmor::new(
+                self.guard.clone(),
+                self.guard.model_armor_stream_chunk_chars(&policy),
+            )
+        });
         Ok(GuardedStream::new(
             committed.stream,
             model,
@@ -798,7 +804,8 @@ impl Gateway {
             policy,
             output,
             reasoning,
-        ))
+        )
+        .with_model_armor(armor))
     }
 
     /// Buffered in-process chat: stream the chain internally, aggregate, fire
@@ -906,7 +913,27 @@ impl Gateway {
         let mut status = "ok";
         if lane_str != "jev" && self.guard.has_output(&policy) {
             let scan_started = Instant::now();
-            let scan = self.guard.screen_output(&policy, &mut completion.content);
+            let scan = match self
+                .guard
+                .screen_output_async(
+                    &policy,
+                    crate::guard::GuardLane::Chat,
+                    &mut completion.content,
+                )
+                .await
+            {
+                Ok(scan) => scan,
+                Err(err @ GatewayError::GuardUnavailable { .. }) => {
+                    self.guard.record_output_scan_with_scanners(
+                        &policy,
+                        "model_armor_error",
+                        scan_started.elapsed().as_secs_f64(),
+                        &[],
+                    );
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             self.guard.record_output_scan_with_scanners(
                 &policy,
                 scan.outcome,
@@ -922,7 +949,7 @@ impl Gateway {
                 completion.finish_reason = FinishReason::ContentFilter;
                 guard_signal = Some("blocked");
                 status = "blocked";
-            } else if scan.outcome == "masked" {
+            } else if scan.masked || scan.outcome == "masked" {
                 guard_signal = Some("masked");
             }
             // Reasoning rides the same policy on its own scan. A blocking
@@ -930,7 +957,7 @@ impl Gateway {
             // `guard_signal` stay exactly as the answer's own scan left them,
             // so a blocked reasoning can never fail the request.
             completion.reasoning =
-                screen_reasoning(&self.guard, &policy, completion.reasoning.take());
+                screen_reasoning_async(&self.guard, &policy, completion.reasoning.take()).await?;
         }
         self.record(
             ctx,
@@ -1552,22 +1579,39 @@ impl Drop for StreamSideEffects {
 /// `content`, `status`, `guard_signal` and `finish_reason` are untouched, so a
 /// blocked reasoning can never fail a request. `None` in is `None` out, and
 /// records nothing.
-fn screen_reasoning(
+async fn screen_reasoning_async(
     engine: &GuardEngine,
     policy: &str,
     reasoning: Option<String>,
-) -> Option<String> {
-    reasoning.and_then(|mut text| {
-        let scan_started = Instant::now();
-        let scan = engine.screen_output(policy, &mut text);
-        engine.record_output_scan_with_scanners(
-            policy,
-            scan.outcome,
-            scan_started.elapsed().as_secs_f64(),
-            &scan.matched,
-        );
-        scan.blockers.is_empty().then_some(text)
-    })
+) -> Result<Option<String>, GatewayError> {
+    let Some(mut text) = reasoning else {
+        return Ok(None);
+    };
+    let scan_started = Instant::now();
+    match engine
+        .screen_output_async(policy, crate::guard::GuardLane::Chat, &mut text)
+        .await
+    {
+        Ok(scan) => {
+            engine.record_output_scan_with_scanners(
+                policy,
+                scan.outcome,
+                scan_started.elapsed().as_secs_f64(),
+                &scan.matched,
+            );
+            Ok(scan.blockers.is_empty().then_some(text))
+        }
+        Err(err @ GatewayError::GuardUnavailable { .. }) => {
+            engine.record_output_scan_with_scanners(
+                policy,
+                "model_armor_error",
+                scan_started.elapsed().as_secs_f64(),
+                &[],
+            );
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// The reasoning channel's output screening, held beside — never merged with —
@@ -1671,6 +1715,110 @@ impl ReasoningScreen {
             Release::Blocked(_) => None,
         }
     }
+
+    fn record_external_scan(&mut self, outcome: &'static str, secs: f64, matched: &[String]) {
+        if let Self::On(ref mut guard) = self {
+            guard.record_external_scan(outcome, secs, matched);
+        }
+    }
+
+    fn drop_after_external_block(&mut self, secs: f64, matched: &[String]) {
+        if let Self::On(mut guard) = std::mem::replace(self, Self::Dropped) {
+            guard.record_external_scan("block", secs, matched);
+            guard.record_now();
+        }
+    }
+
+    fn record_now(&mut self) {
+        if let Self::On(ref mut guard) = self {
+            guard.record_now();
+        }
+    }
+}
+
+type ArmorWindowFuture = futures::future::BoxFuture<
+    'static,
+    (
+        bool,
+        f64,
+        String,
+        Result<crate::guard::OutputScan, GatewayError>,
+    ),
+>;
+
+enum ArmorStep {
+    ScreenAnswer(String),
+    ScreenReasoning(String),
+    Emit(Result<StreamItem, LegError>),
+    FinishStream,
+}
+
+pub(crate) struct StreamModelArmor {
+    engine: Arc<GuardEngine>,
+    chunk_chars: usize,
+    answer_buf: String,
+    reasoning_buf: String,
+    steps: VecDeque<ArmorStep>,
+    in_flight: Option<ArmorWindowFuture>,
+}
+
+impl StreamModelArmor {
+    fn new(engine: Arc<GuardEngine>, chunk_chars: usize) -> Self {
+        Self {
+            engine,
+            chunk_chars: chunk_chars.max(64),
+            answer_buf: String::new(),
+            reasoning_buf: String::new(),
+            steps: VecDeque::new(),
+            in_flight: None,
+        }
+    }
+
+    fn flush_reasoning_buf(&mut self) {
+        if !self.reasoning_buf.is_empty() {
+            self.steps
+                .push_back(ArmorStep::ScreenReasoning(std::mem::take(
+                    &mut self.reasoning_buf,
+                )));
+        }
+    }
+
+    fn flush_answer_buf(&mut self) {
+        if !self.answer_buf.is_empty() {
+            self.steps.push_back(ArmorStep::ScreenAnswer(std::mem::take(
+                &mut self.answer_buf,
+            )));
+        }
+    }
+
+    fn push_reasoning(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.flush_answer_buf();
+        self.reasoning_buf.push_str(text);
+        if self.reasoning_buf.chars().count() >= self.chunk_chars {
+            self.flush_reasoning_buf();
+        }
+    }
+
+    fn push_answer(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.flush_reasoning_buf();
+        self.answer_buf.push_str(text);
+        if self.answer_buf.chars().count() >= self.chunk_chars {
+            self.flush_answer_buf();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.answer_buf.clear();
+        self.reasoning_buf.clear();
+        self.steps.clear();
+        self.in_flight = None;
+    }
 }
 
 /// A streaming response that yields normalized `StreamItem`s and fires
@@ -1687,6 +1835,7 @@ pub struct GuardedStream {
     policy: String,
     output: Option<OutputGuard>,
     reasoning: ReasoningScreen,
+    armor: Option<StreamModelArmor>,
     pending: VecDeque<Result<StreamItem, LegError>>,
     ended: bool,
 }
@@ -1709,9 +1858,15 @@ impl GuardedStream {
             policy,
             output,
             reasoning,
+            armor: None,
             pending: VecDeque::new(),
             ended: false,
         }
+    }
+
+    pub(crate) fn with_model_armor(mut self, armor: Option<StreamModelArmor>) -> Self {
+        self.armor = armor;
+        self
     }
 
     /// Queue `item`. A `Reasoning` fragment goes through the reasoning guard
@@ -1843,6 +1998,294 @@ impl GuardedStream {
     pub fn routing(&self) -> &RoutingReport {
         &self.routing
     }
+
+    fn clear_armor(&mut self) {
+        if let Some(ref mut armor) = self.armor {
+            armor.clear();
+        }
+    }
+
+    fn screen_with_armor(&mut self, item: StreamItem) {
+        match item {
+            StreamItem::Reasoning(text) => {
+                if let Some(released) = self.reasoning.push(text) {
+                    if let Some(ref mut armor) = self.armor {
+                        armor.push_reasoning(&released);
+                    }
+                }
+            }
+            StreamItem::Done { .. } => {
+                let r_tail = self.reasoning.release(OutputGuard::flush);
+                if let Some(ref mut armor) = self.armor {
+                    if let Some(ref r) = r_tail {
+                        armor.push_reasoning(r);
+                    }
+                    armor.flush_reasoning_buf();
+                }
+                self.screen_answer_with_armor(item);
+            }
+            item => self.screen_answer_with_armor(item),
+        }
+    }
+
+    fn screen_answer_with_armor(&mut self, item: StreamItem) {
+        let Some(output) = self.output.as_mut() else {
+            if let Some(ref mut armor) = self.armor {
+                armor.flush_reasoning_buf();
+                armor.flush_answer_buf();
+                armor.steps.push_back(ArmorStep::Emit(Ok(item)));
+            }
+            return;
+        };
+        let release = match &item {
+            StreamItem::Delta(t) => output.push(t),
+            _ => output.flush(),
+        };
+        match release {
+            Release::Blocked(scanners) => {
+                self.clear_armor();
+                self.block(scanners);
+            }
+            Release::Text(t) => {
+                if let Some(ref mut armor) = self.armor {
+                    armor.push_answer(&t);
+                    if !matches!(item, StreamItem::Delta(_)) {
+                        armor.flush_reasoning_buf();
+                        armor.flush_answer_buf();
+                        armor.steps.push_back(ArmorStep::Emit(Ok(item)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn fail_with_armor(&mut self, e: LegError) {
+        self.guard.mark_error();
+        let r_tail = self.reasoning.release(OutputGuard::flush);
+        if let Some(ref mut armor) = self.armor {
+            if let Some(ref r) = r_tail {
+                armor.push_reasoning(r);
+            }
+            armor.flush_reasoning_buf();
+        }
+        match self.output.as_mut().map(OutputGuard::flush) {
+            Some(Release::Blocked(scanners)) => {
+                self.clear_armor();
+                self.block(scanners);
+            }
+            Some(Release::Text(t)) => {
+                if let Some(ref mut armor) = self.armor {
+                    armor.push_answer(&t);
+                    armor.flush_answer_buf();
+                    armor.steps.push_back(ArmorStep::Emit(Err(e)));
+                    armor.steps.push_back(ArmorStep::FinishStream);
+                }
+                self.inner = Box::pin(futures::stream::empty());
+            }
+            None => {
+                if let Some(ref mut armor) = self.armor {
+                    armor.flush_answer_buf();
+                    armor.steps.push_back(ArmorStep::Emit(Err(e)));
+                    armor.steps.push_back(ArmorStep::FinishStream);
+                }
+                self.inner = Box::pin(futures::stream::empty());
+            }
+        }
+    }
+
+    fn eof_with_armor(&mut self) {
+        self.inner = Box::pin(futures::stream::empty());
+        let r_tail = self.reasoning.release(OutputGuard::flush);
+        if let Some(ref mut armor) = self.armor {
+            if let Some(ref r) = r_tail {
+                armor.push_reasoning(r);
+            }
+            armor.flush_reasoning_buf();
+        }
+        match self.output.as_mut().map(OutputGuard::flush) {
+            Some(Release::Blocked(scanners)) => {
+                self.clear_armor();
+                self.block(scanners);
+            }
+            Some(Release::Text(t)) => {
+                if let Some(ref mut armor) = self.armor {
+                    armor.push_answer(&t);
+                    armor.flush_answer_buf();
+                    armor.steps.push_back(ArmorStep::FinishStream);
+                }
+            }
+            None => {
+                if let Some(ref mut armor) = self.armor {
+                    armor.flush_answer_buf();
+                    armor.steps.push_back(ArmorStep::FinishStream);
+                }
+            }
+        }
+    }
+
+    fn complete_armor_window(
+        &mut self,
+        is_reasoning: bool,
+        secs: f64,
+        window: String,
+        res: Result<crate::guard::OutputScan, GatewayError>,
+    ) {
+        if is_reasoning {
+            if matches!(self.reasoning, ReasoningScreen::Dropped) {
+                return;
+            }
+            match res {
+                Err(err) => {
+                    self.reasoning
+                        .record_external_scan("model_armor_error", secs, &[]);
+                    self.reasoning.record_now();
+                    if let Some(ref mut o) = self.output {
+                        o.record_now();
+                    }
+                    self.clear_armor();
+                    self.guard.mark_error();
+                    self.pending
+                        .push_back(Err(LegError::MidStream(err.to_string())));
+                    self.inner = Box::pin(futures::stream::empty());
+                    self.ended = true;
+                }
+                Ok(scan) if !scan.blockers.is_empty() => {
+                    self.reasoning
+                        .drop_after_external_block(secs, &scan.matched);
+                    if let Some(ref mut armor) = self.armor {
+                        armor.reasoning_buf.clear();
+                        armor
+                            .steps
+                            .retain(|s| !matches!(s, ArmorStep::ScreenReasoning(_)));
+                    }
+                }
+                Ok(scan) => {
+                    self.reasoning
+                        .record_external_scan(scan.outcome, secs, &scan.matched);
+                    self.push_reasoning(Some(window));
+                }
+            }
+        } else {
+            match res {
+                Err(err) => {
+                    if let Some(ref mut o) = self.output {
+                        o.record_external_scan("model_armor_error", secs, &[]);
+                        o.record_now();
+                    }
+                    self.reasoning.record_now();
+                    self.clear_armor();
+                    self.guard.mark_error();
+                    self.pending
+                        .retain(|item| !matches!(item, Ok(StreamItem::Reasoning(_))));
+                    self.pending
+                        .push_back(Err(LegError::MidStream(err.to_string())));
+                    self.inner = Box::pin(futures::stream::empty());
+                    self.ended = true;
+                }
+                Ok(scan) if !scan.blockers.is_empty() => {
+                    if let Some(ref mut o) = self.output {
+                        o.record_external_scan("block", secs, &scan.matched);
+                        o.record_now();
+                    }
+                    self.reasoning.record_now();
+                    self.clear_armor();
+                    self.block(scan.blockers);
+                }
+                Ok(scan) => {
+                    if let Some(ref mut o) = self.output {
+                        o.record_external_scan(scan.outcome, secs, &scan.matched);
+                    }
+                    self.push_text(window);
+                }
+            }
+        }
+    }
+
+    fn poll_next_with_armor(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<StreamItem, LegError>>> {
+        loop {
+            if let Some(item) = self.pending.pop_front() {
+                return Poll::Ready(Some(item));
+            }
+            if let Some(ref mut armor) = self.armor {
+                if let Some(ref mut fut) = armor.in_flight {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready((is_reasoning, secs, window, res)) => {
+                            armor.in_flight = None;
+                            self.complete_armor_window(is_reasoning, secs, window, res);
+                            continue;
+                        }
+                    }
+                }
+                if let Some(step) = armor.steps.pop_front() {
+                    match step {
+                        ArmorStep::Emit(item) => {
+                            self.pending.push_back(item);
+                            continue;
+                        }
+                        ArmorStep::FinishStream => {
+                            if let Some(ref mut o) = self.output {
+                                o.record_now();
+                            }
+                            self.reasoning.record_now();
+                            self.ended = true;
+                            continue;
+                        }
+                        ArmorStep::ScreenAnswer(mut window) => {
+                            let engine = armor.engine.clone();
+                            let policy = self.policy.clone();
+                            armor.in_flight = Some(Box::pin(async move {
+                                let started = Instant::now();
+                                let res = engine
+                                    .screen_window_model_armor(
+                                        &policy,
+                                        crate::guard::GuardLane::Chat,
+                                        &mut window,
+                                    )
+                                    .await;
+                                (false, started.elapsed().as_secs_f64(), window, res)
+                            }));
+                            continue;
+                        }
+                        ArmorStep::ScreenReasoning(mut window) => {
+                            if matches!(self.reasoning, ReasoningScreen::Dropped) {
+                                continue;
+                            }
+                            let engine = armor.engine.clone();
+                            let policy = self.policy.clone();
+                            armor.in_flight = Some(Box::pin(async move {
+                                let started = Instant::now();
+                                let res = engine
+                                    .screen_window_model_armor(
+                                        &policy,
+                                        crate::guard::GuardLane::Chat,
+                                        &mut window,
+                                    )
+                                    .await;
+                                (true, started.elapsed().as_secs_f64(), window, res)
+                            }));
+                            continue;
+                        }
+                    }
+                }
+            }
+            if self.ended {
+                return Poll::Ready(None);
+            }
+            match self.inner.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(item))) => {
+                    self.guard.observe(&item);
+                    self.screen_with_armor(item);
+                }
+                Poll::Ready(Some(Err(e))) => self.fail_with_armor(e),
+                Poll::Ready(None) => self.eof_with_armor(),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
 }
 
 impl Stream for GuardedStream {
@@ -1850,6 +2293,9 @@ impl Stream for GuardedStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         // Every field is Unpin (BoxStream is Pin<Box<..>>; the rest is plain data).
         let this = self.get_mut();
+        if this.armor.is_some() {
+            return this.poll_next_with_armor(cx);
+        }
         loop {
             if let Some(item) = this.pending.pop_front() {
                 return Poll::Ready(Some(item));
@@ -2568,8 +3014,8 @@ mod tests {
     /// The buffered path mirrors the stream: a blocking match clears
     /// `reasoning` and touches nothing else — the answer, its tool calls and
     /// its `finish_reason` are exactly as the answer's own scan left them.
-    #[test]
-    fn buffered_blocked_reasoning_clears_only_the_field() {
+    #[tokio::test]
+    async fn buffered_blocked_reasoning_clears_only_the_field() {
         let mut completion = Completion {
             provider: "p".into(),
             model: "m".into(),
@@ -2581,15 +3027,20 @@ mod tests {
             output_tokens: 1,
         };
         // Exactly the expression the buffered path runs.
-        completion.reasoning = screen_reasoning(&ban_forbidden(), "p", completion.reasoning.take());
+        completion.reasoning =
+            screen_reasoning_async(&ban_forbidden(), "p", completion.reasoning.take())
+                .await
+                .unwrap();
         assert_eq!(completion.reasoning, None);
         assert_eq!(completion.content, "fine");
         assert_eq!(completion.finish_reason, FinishReason::Stop);
     }
 
-    #[test]
-    fn buffered_clean_reasoning_survives_screening() {
-        let screened = screen_reasoning(&ban_forbidden(), "p", Some("harmless".into()));
+    #[tokio::test]
+    async fn buffered_clean_reasoning_survives_screening() {
+        let screened = screen_reasoning_async(&ban_forbidden(), "p", Some("harmless".into()))
+            .await
+            .unwrap();
         assert_eq!(screened, Some("harmless".into()));
     }
 
@@ -3320,5 +3771,108 @@ mod tests {
             .build()
             .unwrap();
         assert!(gw_global_override.guard.has_output_model_armor("strict"));
+    }
+
+    #[tokio::test]
+    async fn guarded_stream_model_armor_drops_blocked_reasoning_without_failing_answer() {
+        use crate::providers::vertex_auth::VertexAuth;
+        use crate::routing::stream::StreamItem;
+        use futures::StreamExt;
+        use std::time::Duration;
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let armor_mock = MockServer::start().await;
+        let resp_path = "/v1/projects/p/locations/us-central1/templates/t:sanitizeModelResponse";
+
+        Mock::given(method("POST"))
+            .and(path(resp_path))
+            .and(body_string_contains("TOXIC_THOUGHT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "rai": { "raiFilterResult": { "matchState": "MATCH_FOUND" } }
+                    }
+                }
+            })))
+            .mount(&armor_mock)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(resp_path))
+            .and(body_string_contains("safe answer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "safe [SDP_MASKED] answer" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .mount(&armor_mock)
+            .await;
+
+        let cfg = guardrails(&format!(
+            r#"
+            [guardrails.p]
+            mode = "block"
+            scanners = []
+            output_scanners = [{{ type = "ban_substrings", substrings = ["LOCAL_MASK"], action = "mask" }}]
+            [guardrails.p.model_armor]
+            template = "projects/p/locations/us-central1/templates/t"
+            endpoint = "{}"
+            direction = "output"
+            sdp_action = "mask"
+            stream_chunk_chars = 64
+            "#,
+            armor_mock.uri()
+        ));
+        let auth = Arc::new(VertexAuth::with_fetcher(|| {
+            Box::pin(async { Ok(("tok".to_string(), Duration::from_secs(3600))) })
+        }));
+        let engine = Arc::new(
+            GuardEngine::from_config(&cfg)
+                .unwrap()
+                .with_model_armor(&cfg, Some(auth), None, None)
+                .unwrap(),
+        );
+
+        let store = Arc::new(InMemoryLedger::default());
+        let ledger = LedgerHandle::spawn(store.clone() as Arc<dyn LedgerStore>, 16);
+        let inner = futures::stream::iter(vec![
+            Ok(reasoning("TOXIC_THOUGHT")),
+            Ok(StreamItem::Delta("safe answer with LOCAL_MASK".into())),
+            Ok(done()),
+        ])
+        .boxed();
+        let armor = StreamModelArmor::new(engine.clone(), 64);
+        let gs = GuardedStream::new(
+            inner,
+            "m".into(),
+            side_effects(ledger),
+            RoutingReport::default(),
+            "p".into(),
+            Some(OutputGuard::new(engine.clone(), "p".into())),
+            ReasoningScreen::new(true, &engine, "p"),
+        )
+        .with_model_armor(Some(armor));
+
+        let items: Vec<StreamItem> = gs.map(Result::unwrap).collect().await;
+        assert_eq!(
+            items,
+            vec![StreamItem::Delta("safe [SDP_MASKED] answer".into()), done(),]
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(store.entries()[0].status, "ok");
     }
 }

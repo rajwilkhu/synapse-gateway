@@ -158,6 +158,11 @@ async fn main() -> Result<()> {
     };
     let access_policy =
         synapse::rbac::AccessPolicy::load(config.access_policy_mode, &config.access_policy_path)?;
+    let extensions = synapse::extensions::ExtensionChain::load_with_env(
+        config.extensions_mode,
+        &config.extensions_path,
+        &env,
+    )?;
     synapse::guard::validate_guardrails(
         config.guardrails_mode,
         &config.guardrails_path,
@@ -181,6 +186,8 @@ async fn main() -> Result<()> {
         guardrails = ?config.guardrails_mode,
         access_policy_mode = ?config.access_policy_mode,
         access_policy_enforcing = access_policy.is_enforcing(),
+        extensions_mode = ?config.extensions_mode,
+        extensions_count = extensions.len(),
         passthrough_models = ?config.passthrough_models,
         admin_addr = ?config.admin_addr,
         "guard settings"
@@ -262,6 +269,11 @@ async fn main() -> Result<()> {
     let store = synapse::ledger::connect::build_store(&config, metrics.clone()).await;
     let ledger = LedgerHandle::spawn_with_metrics(store, 10_000, metrics.clone());
 
+    let needs_model_armor_auth = guardrails
+        .as_ref()
+        .is_some_and(|g| g.guardrails.values().any(|p| p.model_armor.is_some()));
+    let has_vertex_native = vertex_native.is_some();
+
     let mut builder = synapse::gateway::Gateway::builder()
         .routes(routes)
         .catalog(catalog)
@@ -279,7 +291,15 @@ async fn main() -> Result<()> {
         .embed_routes(embed_routes)
         .embed_default_input_per_mtok(config.embed_default_input_per_mtok)
         .access_policy(access_policy)
+        .extensions(extensions)
         .metrics(metrics);
+    if needs_model_armor_auth && !has_vertex_native {
+        builder = builder.model_armor_auth(
+            Arc::new(VertexAuth::from_adc()),
+            vertex_project_from_env(&env),
+            Some(vertex_location.clone()).filter(|l| !l.eq_ignore_ascii_case("global")),
+        );
+    }
     if let Some(cfg) = guardrails {
         builder = builder.guardrails(cfg);
     }
