@@ -38,6 +38,8 @@ pub enum GatewayError {
     },
     #[error("guard classifier for policy '{policy}' is unavailable")]
     GuardUnavailable { policy: String },
+    #[error("service extension '{extension}' is unavailable")]
+    ExtensionUnavailable { extension: String },
     #[error("session belongs to harness '{expected}', cannot switch to '{requested}'")]
     HarnessMismatch { expected: String, requested: String },
     #[error("session '{0}' already has an in-flight turn")]
@@ -76,9 +78,9 @@ impl GatewayError {
             GatewayError::AllCircuitsOpen(_) => StatusCode::SERVICE_UNAVAILABLE,
             GatewayError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             GatewayError::ContentBlocked { .. } => StatusCode::BAD_REQUEST,
-            GatewayError::GuardUnavailable { .. } | GatewayError::HarnessUnavailable(_) => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            GatewayError::GuardUnavailable { .. }
+            | GatewayError::ExtensionUnavailable { .. }
+            | GatewayError::HarnessUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             GatewayError::HarnessMismatch { .. } | GatewayError::SessionBusy(_) => {
                 StatusCode::CONFLICT
             }
@@ -100,6 +102,7 @@ impl GatewayError {
             GatewayError::Upstream { .. } => "upstream_error",
             GatewayError::ContentBlocked { .. } => "content_blocked",
             GatewayError::GuardUnavailable { .. } => "guard_unavailable",
+            GatewayError::ExtensionUnavailable { .. } => "extension_unavailable",
             GatewayError::HarnessMismatch { .. } => "harness_mismatch",
             GatewayError::SessionBusy(_) => "session_busy",
             GatewayError::ModelUnavailable(_) => "model_unavailable",
@@ -289,5 +292,30 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["code"], "forbidden");
+    }
+
+    #[tokio::test]
+    async fn extension_unavailable_maps_to_503_service_unavailable() {
+        use http_body_util::BodyExt;
+
+        let err = GatewayError::ExtensionUnavailable {
+            extension: "opa-policy".into(),
+        };
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.code(), "extension_unavailable");
+        assert_eq!(
+            err.to_string(),
+            "service extension 'opa-policy' is unavailable"
+        );
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "extension_unavailable");
+        assert_eq!(body["error"]["type"], "extension_unavailable");
+        assert_eq!(
+            body["error"]["message"],
+            "service extension 'opa-policy' is unavailable"
+        );
     }
 }

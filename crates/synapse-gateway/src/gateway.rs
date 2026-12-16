@@ -56,11 +56,12 @@ pub struct Gateway {
     pub(crate) uhp_sessions: Arc<crate::harness_planner::UhpSessionStore>,
     pub(crate) uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
     pub(crate) access_policy: Arc<crate::rbac::AccessPolicy>,
+    pub(crate) extensions: Arc<crate::extensions::ExtensionChain>,
     pub(crate) metrics: Arc<GatewayMetrics>,
 }
 
 /// Per-call identity for an in-process request (replaces HTTP headers).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestCtx {
     pub tenant: Option<String>,
     pub workspace: Option<String>,
@@ -192,6 +193,7 @@ pub struct GatewayBuilder {
     harnesses: Option<crate::routing::harness_table::HarnessRouteTable>,
     uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
     access_policy: Option<Arc<crate::rbac::AccessPolicy>>,
+    extensions: Option<Arc<crate::extensions::ExtensionChain>>,
     metrics: Option<Arc<GatewayMetrics>>,
 }
 
@@ -203,6 +205,11 @@ impl Gateway {
     /// Active RBAC [`crate::rbac::AccessPolicy`] governing MCP and A2A surfaces.
     pub fn access_policy(&self) -> &Arc<crate::rbac::AccessPolicy> {
         &self.access_policy
+    }
+
+    /// Active [`crate::extensions::ExtensionChain`] governing Model, MCP, and A2A surfaces.
+    pub fn extensions(&self) -> &Arc<crate::extensions::ExtensionChain> {
+        &self.extensions
     }
 
     /// Client-facing model aliases (for `/v1/models` and discovery).
@@ -1266,6 +1273,18 @@ impl GatewayBuilder {
         self.access_policy = Some(policy);
         self
     }
+    /// External synchronous policy callout chain governing Model, MCP, and A2A surfaces.
+    /// Defaults to [`crate::extensions::ExtensionChain::noop`].
+    pub fn extensions(mut self, extensions: crate::extensions::ExtensionChain) -> Self {
+        self.extensions = Some(Arc::new(extensions));
+        self
+    }
+    /// Shared [`crate::extensions::ExtensionChain`] handle. Defaults to
+    /// [`crate::extensions::ExtensionChain::noop`].
+    pub fn extensions_arc(mut self, extensions: Arc<crate::extensions::ExtensionChain>) -> Self {
+        self.extensions = Some(extensions);
+        self
+    }
     /// Where every gateway metric is recorded. Defaults to a no-op. The guard
     /// engine always records here, whatever was attached to it before.
     pub fn metrics(mut self, metrics: Arc<GatewayMetrics>) -> Self {
@@ -1329,6 +1348,9 @@ impl GatewayBuilder {
             access_policy: self
                 .access_policy
                 .unwrap_or_else(|| Arc::new(crate::rbac::AccessPolicy::permissive())),
+            extensions: self
+                .extensions
+                .unwrap_or_else(|| Arc::new(crate::extensions::ExtensionChain::noop())),
             routes: Arc::new(routes),
             metrics,
         })
@@ -1887,6 +1909,7 @@ mod tests {
         let gw = test_gateway();
         assert_eq!(gw.model_aliases(), vec!["fast".to_string()]);
         assert_eq!(gw.default_tenant, "acme");
+        assert!(gw.extensions().is_empty());
     }
 
     #[test]

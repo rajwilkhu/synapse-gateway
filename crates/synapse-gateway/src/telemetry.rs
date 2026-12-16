@@ -61,6 +61,10 @@ pub struct GatewayMetrics {
     mcp_requests: Counter<u64>,
     mcp_request_duration: Histogram<f64>,
     rbac_decisions: Counter<u64>,
+    extension_calls: Counter<u64>,
+    extension_call_duration: Histogram<f64>,
+    model_armor_calls: Counter<u64>,
+    model_armor_call_duration: Histogram<f64>,
 }
 
 impl Default for GatewayMetrics {
@@ -123,6 +127,16 @@ impl GatewayMetrics {
             mcp_requests: meter.u64_counter("synapse_mcp_requests_total").build(),
             mcp_request_duration: seconds_histogram(meter, "synapse_mcp_request_duration_seconds"),
             rbac_decisions: meter.u64_counter("synapse_rbac_decisions_total").build(),
+            extension_calls: meter.u64_counter("synapse_extension_calls_total").build(),
+            extension_call_duration: seconds_histogram(
+                meter,
+                "synapse_extension_call_duration_seconds",
+            ),
+            model_armor_calls: meter.u64_counter("synapse_model_armor_calls_total").build(),
+            model_armor_call_duration: seconds_histogram(
+                meter,
+                "synapse_model_armor_call_duration_seconds",
+            ),
         }
     }
 
@@ -416,6 +430,58 @@ impl GatewayMetrics {
             ],
         );
     }
+
+    /// One external service extension callout (`webhook` or `envoy_http`).
+    pub fn extension_call(
+        &self,
+        extension: &str,
+        surface: &'static str,
+        mode: &'static str,
+        outcome: &'static str,
+        secs: f64,
+    ) {
+        self.extension_calls.add(
+            1,
+            &[
+                KeyValue::new("extension", extension.to_string()),
+                KeyValue::new("surface", surface),
+                KeyValue::new("mode", mode),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+        self.extension_call_duration.record(
+            secs,
+            &[
+                KeyValue::new("extension", extension.to_string()),
+                KeyValue::new("surface", surface),
+            ],
+        );
+    }
+
+    /// One Google Cloud Model Armor `:sanitizeUserPrompt` or `:sanitizeModelResponse` call.
+    pub fn model_armor_call(
+        &self,
+        policy: &str,
+        direction: &'static str,
+        outcome: &'static str,
+        secs: f64,
+    ) {
+        self.model_armor_calls.add(
+            1,
+            &[
+                KeyValue::new("policy", policy.to_string()),
+                KeyValue::new("direction", direction),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+        self.model_armor_call_duration.record(
+            secs,
+            &[
+                KeyValue::new("policy", policy.to_string()),
+                KeyValue::new("direction", direction),
+            ],
+        );
+    }
 }
 
 fn lane_label(lane: &Lane) -> &'static str {
@@ -579,6 +645,8 @@ mod tests {
         m.a2a_request("ghg-emissions", "message/send", "unary", "ok", 0.18);
         m.mcp_request("erp", "read_invoice", "ok", 0.15);
         m.rbac_decision("mcp", "allow");
+        m.extension_call("opa-policy", "mcp", "webhook", "allow", 0.015);
+        m.model_armor_call("enterprise", "input", "pass", 0.042);
     }
 
     #[cfg(feature = "server")]
@@ -616,6 +684,8 @@ mod tests {
         m.a2a_request("ghg-emissions", "message/send", "unary", "ok", 0.18);
         m.mcp_request("erp", "read_invoice", "ok", 0.15);
         m.rbac_decision("mcp", "allow");
+        m.extension_call("opa-policy", "mcp", "webhook", "allow", 0.015);
+        m.model_armor_call("enterprise", "input", "pass", 0.042);
         let text = scrape(&exporter);
         assert!(text.contains("synapse_routing_decisions_total"), "{text}");
         ["route=\"auto\"", "tier=\"hard\"", "outcome=\"decided\""]
@@ -654,6 +724,8 @@ mod tests {
         m.a2a_request("ghg-emissions", "message/send", "unary", "ok", 0.18);
         m.mcp_request("erp", "read_invoice", "ok", 0.15);
         m.rbac_decision("mcp", "allow");
+        m.extension_call("opa-policy", "mcp", "webhook", "allow", 0.015);
+        m.model_armor_call("enterprise", "input", "pass", 0.042);
         let text = scrape(&exporter);
         for line in [
             r#"synapse_requests_total{lane="standard",model="qwen-max",route="fast",system="dashscope"} 1"#,
@@ -685,6 +757,12 @@ mod tests {
             r#"synapse_mcp_request_duration_seconds_count{server="erp",tool="read_invoice"} 1"#,
             r#"synapse_mcp_request_duration_seconds_bucket{server="erp",tool="read_invoice",le="0.25"} 1"#,
             r#"synapse_rbac_decisions_total{effect="allow",surface="mcp"} 1"#,
+            r#"synapse_extension_calls_total{extension="opa-policy",mode="webhook",outcome="allow",surface="mcp"} 1"#,
+            r#"synapse_extension_call_duration_seconds_count{extension="opa-policy",surface="mcp"} 1"#,
+            r#"synapse_extension_call_duration_seconds_bucket{extension="opa-policy",surface="mcp",le="0.025"} 1"#,
+            r#"synapse_model_armor_calls_total{direction="input",outcome="pass",policy="enterprise"} 1"#,
+            r#"synapse_model_armor_call_duration_seconds_count{direction="input",policy="enterprise"} 1"#,
+            r#"synapse_model_armor_call_duration_seconds_bucket{direction="input",policy="enterprise",le="0.05"} 1"#,
         ] {
             assert!(
                 text.lines().any(|l| l == line),

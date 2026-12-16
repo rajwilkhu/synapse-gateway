@@ -14,6 +14,8 @@ pub struct Config {
     pub mcp_path: String,
     pub access_policy_path: String,
     pub access_policy_mode: AccessPolicyMode,
+    pub extensions_path: String,
+    pub extensions_mode: crate::extensions::ExtensionsMode,
     pub ai_task_types_path: String,
     pub ledger_backends: Vec<LedgerBackend>,
     pub default_tenant: String,
@@ -458,6 +460,8 @@ impl Config {
             mcp_path: get_or("SYNAPSE_MCP_PATH", "config/mcp.toml"),
             access_policy_path: get_or("SYNAPSE_ACCESS_POLICY_PATH", "config/access_policy.toml"),
             access_policy_mode: AccessPolicyMode::from_env(env)?,
+            extensions_path: get_or("SYNAPSE_EXTENSIONS_PATH", "config/extensions.toml"),
+            extensions_mode: crate::extensions::ExtensionsMode::from_env(env)?,
             ai_task_types_path: get_or("SYNAPSE_AI_TASK_TYPES_PATH", "config/ai_task_types.toml"),
             ledger_backends,
             default_tenant: get_or("SYNAPSE_DEFAULT_TENANT", "unattributed"),
@@ -706,6 +710,44 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(Config::from_env_map(&env(&[("SYNAPSE_ACCESS_POLICY_MODE", "strict")])).is_err());
+    }
+
+    #[test]
+    fn extensions_path_and_mode_default_override_and_fail_fast_on_typo() {
+        use crate::extensions::ExtensionsMode;
+
+        let def = Config::from_env_map(&env(&[])).unwrap();
+        assert_eq!(def.extensions_path, "config/extensions.toml");
+        assert_eq!(def.extensions_mode, ExtensionsMode::Optional);
+
+        let blank = Config::from_env_map(&env(&[
+            ("SYNAPSE_EXTENSIONS_PATH", "   "),
+            ("SYNAPSE_EXTENSIONS_MODE", "   "),
+        ]))
+        .unwrap();
+        assert_eq!(blank.extensions_path, "config/extensions.toml");
+        assert_eq!(blank.extensions_mode, ExtensionsMode::Optional);
+
+        let custom = Config::from_env_map(&env(&[
+            ("SYNAPSE_EXTENSIONS_PATH", "/etc/synapse/extensions.toml"),
+            ("SYNAPSE_EXTENSIONS_MODE", " REQUIRED "),
+        ]))
+        .unwrap();
+        assert_eq!(custom.extensions_path, "/etc/synapse/extensions.toml");
+        assert_eq!(custom.extensions_mode, ExtensionsMode::Required);
+
+        let disabled =
+            Config::from_env_map(&env(&[("SYNAPSE_EXTENSIONS_MODE", "disabled")])).unwrap();
+        assert_eq!(disabled.extensions_mode, ExtensionsMode::Disabled);
+
+        let err =
+            Config::from_env_map(&env(&[("SYNAPSE_EXTENSIONS_MODE", "requried")])).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "unknown SYNAPSE_EXTENSIONS_MODE 'requried' (disabled|optional|required)"
+            ),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

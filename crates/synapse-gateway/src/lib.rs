@@ -7,6 +7,7 @@ pub mod auth;
 pub mod config;
 pub mod embeddings;
 pub mod error;
+pub mod extensions;
 pub mod gateway;
 pub mod guard;
 pub mod harness_planner;
