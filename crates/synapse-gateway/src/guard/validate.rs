@@ -196,6 +196,9 @@ pub(crate) fn check_policy(name: &str, p: &Policy) -> anyhow::Result<()> {
     if p.output_holdback_chars == 0 {
         anyhow::bail!("policy '{name}': output_holdback_chars must be at least 1");
     }
+    if let Some(ma) = &p.model_armor {
+        super::model_armor::check_model_armor_config(name, ma)?;
+    }
     Ok(())
 }
 
@@ -768,5 +771,94 @@ mod tests {
             Some(&seed_ok),
         )
         .is_ok());
+    }
+
+    #[test]
+    fn model_armor_static_validation_accepts_valid_and_rejects_invalid_configs() {
+        // Short template without project/location is statically valid (resolved at wiring time).
+        check(
+            r#"[guardrails.ma]
+            scanners = []
+            [guardrails.ma.model_armor]
+            template = "enterprise-v1""#,
+        )
+        .unwrap();
+
+        // Full resource template with matching project/location is valid.
+        check(
+            r#"[guardrails.ma]
+            scanners = []
+            [guardrails.ma.model_armor]
+            template = "projects/my-proj/locations/us-central1/templates/t1"
+            project = "my-proj"
+            location = "us-central1"
+            endpoint = "https://modelarmor.us-central1.rep.googleapis.com"
+            timeout_ms = 60000
+            stream_chunk_chars = 64"#,
+        )
+        .unwrap();
+
+        for (bad_toml, expected_substr) in [
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"t1\"\ntimeout_ms = 0",
+                "timeout_ms",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"t1\"\ntimeout_ms = 60001",
+                "timeout_ms",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"t1\"\nstream_chunk_chars = 63",
+                "stream_chunk_chars",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"   \"",
+                "template",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"projects/p1/templates/t1\"",
+                "template",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"projects/p1/locations/GLOBAL/templates/t1\"",
+                "global",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"t1\"\nlocation = \"Global\"",
+                "global",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"projects/p1/locations/us-central1/templates/t1\"\nproject = \"other-proj\"",
+                "other-proj",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"projects/p1/locations/us-central1/templates/t1\"\nlocation = \"europe-west4\"",
+                "europe-west4",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"t1\"\nendpoint = \"ftp://example.com\"",
+                "http",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"t1\"\nendpoint = \"https://user:pass@example.com\"",
+                "userinfo",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"t1\"\nendpoint = \"https://example.com#frag\"",
+                "fragment",
+            ),
+            (
+                "[guardrails.ma]\nscanners = []\n[guardrails.ma.model_armor]\ntemplate = \"t1\"\nendpoint = \"https://example.com\\\\bad\"",
+                "backslash",
+            ),
+        ] {
+            let err = check(bad_toml)
+                .expect_err(&format!("expected error for:\n{bad_toml}"))
+                .to_string();
+            assert!(
+                err.contains("'ma'") && err.to_ascii_lowercase().contains(&expected_substr.to_ascii_lowercase()),
+                "expected `{expected_substr}` in error `{err}` for:\n{bad_toml}"
+            );
+        }
     }
 }

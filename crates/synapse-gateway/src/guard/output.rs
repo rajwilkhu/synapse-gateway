@@ -107,7 +107,8 @@ impl Drop for OutputGuard {
 
 fn rank(outcome: &str) -> u8 {
     match outcome {
-        "block" => 4,
+        "block" => 5,
+        "model_armor_error" => 4,
         "masked" => 3,
         "observe" => 2,
         "flag" => 1,

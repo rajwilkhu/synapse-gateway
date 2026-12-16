@@ -23,13 +23,73 @@ pub enum Action {
     Log,
 }
 
-/// What a classifier failure does to the request.
+/// What a classifier or Model Armor failure does to the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OnError {
     #[default]
     Allow,
     Block,
+}
+
+/// Direction(s) screened by Google Cloud Model Armor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelArmorDirection {
+    Input,
+    Output,
+    #[default]
+    Both,
+}
+
+impl ModelArmorDirection {
+    pub fn applies_to_input(self) -> bool {
+        matches!(self, Self::Input | Self::Both)
+    }
+
+    pub fn applies_to_output(self) -> bool {
+        matches!(self, Self::Output | Self::Both)
+    }
+}
+
+/// Action taken when Google Cloud Model Armor's SDP filter matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SdpAction {
+    #[default]
+    Block,
+    Mask,
+}
+
+fn default_model_armor_timeout_ms() -> u64 {
+    5000
+}
+
+fn default_model_armor_stream_chunk_chars() -> usize {
+    1024
+}
+
+/// Google Cloud Model Armor v1 configuration for a guardrail policy.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelArmorConfig {
+    pub template: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub direction: ModelArmorDirection,
+    #[serde(default)]
+    pub sdp_action: SdpAction,
+    #[serde(default)]
+    pub on_error: OnError,
+    #[serde(default = "default_model_armor_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_model_armor_stream_chunk_chars")]
+    pub stream_chunk_chars: usize,
 }
 
 /// One `noul` question; a value at or above `threshold` is a match.
@@ -102,6 +162,8 @@ pub struct Policy {
     pub scanners: Vec<ScannerSpec>,
     #[serde(default)]
     pub classifier: Option<ClassifierConfig>,
+    #[serde(default)]
+    pub model_armor: Option<ModelArmorConfig>,
     #[serde(default)]
     pub output_scanners: Vec<ScannerSpec>,
     #[serde(default = "default_holdback")]
@@ -219,5 +281,71 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("threshold"), "{err}");
+    }
+
+    #[test]
+    fn parses_model_armor_defaults_overrides_and_denies_unknown_fields() {
+        let minimal = GuardrailsConfig::from_toml_str(
+            r#"
+            [guardrails.ma]
+            scanners = []
+            [guardrails.ma.model_armor]
+            template = "enterprise-safety"
+            "#,
+        )
+        .unwrap();
+        let ma = minimal.guardrails["ma"].model_armor.as_ref().unwrap();
+        assert_eq!(ma.template, "enterprise-safety");
+        assert_eq!(ma.project, None);
+        assert_eq!(ma.location, None);
+        assert_eq!(ma.endpoint, None);
+        assert_eq!(ma.direction, ModelArmorDirection::Both);
+        assert!(ma.direction.applies_to_input());
+        assert!(ma.direction.applies_to_output());
+        assert_eq!(ma.sdp_action, SdpAction::Block);
+        assert_eq!(ma.on_error, OnError::Allow);
+        assert_eq!(ma.timeout_ms, 5000);
+        assert_eq!(ma.stream_chunk_chars, 1024);
+
+        let full = GuardrailsConfig::from_toml_str(
+            r#"
+            [guardrails.ma_full]
+            scanners = ["secrets"]
+            [guardrails.ma_full.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t1"
+            project = "p1"
+            location = "us-central1"
+            endpoint = "https://modelarmor.us-central1.rep.googleapis.com"
+            direction = "input"
+            sdp_action = "mask"
+            on_error = "block"
+            timeout_ms = 2500
+            stream_chunk_chars = 512
+            "#,
+        )
+        .unwrap();
+        let ma_full = full.guardrails["ma_full"].model_armor.as_ref().unwrap();
+        assert_eq!(ma_full.direction, ModelArmorDirection::Input);
+        assert!(ma_full.direction.applies_to_input());
+        assert!(!ma_full.direction.applies_to_output());
+        assert!(ModelArmorDirection::Output.applies_to_output());
+        assert!(!ModelArmorDirection::Output.applies_to_input());
+        assert_eq!(ma_full.sdp_action, SdpAction::Mask);
+        assert_eq!(ma_full.on_error, OnError::Block);
+        assert_eq!(ma_full.timeout_ms, 2500);
+        assert_eq!(ma_full.stream_chunk_chars, 512);
+
+        let unknown = GuardrailsConfig::from_toml_str(
+            r#"
+            [guardrails.bad]
+            scanners = []
+            [guardrails.bad.model_armor]
+            template = "t1"
+            bogus_field = true
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unknown.contains("bogus_field"), "{unknown}");
     }
 }

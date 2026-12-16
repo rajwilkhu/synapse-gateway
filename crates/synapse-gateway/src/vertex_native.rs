@@ -72,6 +72,18 @@ impl VertexNativeProvider {
         }
     }
 
+    pub fn auth(&self) -> &Arc<VertexAuth> {
+        &self.auth
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    pub fn location(&self) -> &str {
+        &self.region
+    }
+
     /// Resolve the API host for a region: the explicit override if configured,
     /// else Vertex's host for that location (`global`, multi-region `us`/`eu`,
     /// or a single region).

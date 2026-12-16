@@ -188,6 +188,11 @@ pub struct GatewayBuilder {
     embed_default_input_per_mtok: Option<f64>,
     guard: Option<GuardEngine>,
     guardrails: Option<crate::guard::GuardrailsConfig>,
+    model_armor_auth: Option<(
+        Arc<crate::providers::vertex_auth::VertexAuth>,
+        Option<String>,
+        Option<String>,
+    )>,
     passthrough_models: Option<crate::config::PassthroughModels>,
     ai_task_types: Option<crate::ai_task_type::AiTaskTypeTable>,
     harnesses: Option<crate::routing::harness_table::HarnessRouteTable>,
@@ -1244,6 +1249,17 @@ impl GatewayBuilder {
         self.guardrails = Some(cfg);
         self
     }
+    /// Explicit Google Cloud credentials and optional default `(project, location)`
+    /// for `[guardrails.<name>.model_armor]` policies.
+    pub fn model_armor_auth(
+        mut self,
+        auth: Arc<crate::providers::vertex_auth::VertexAuth>,
+        default_project: Option<String>,
+        default_location: Option<String>,
+    ) -> Self {
+        self.model_armor_auth = Some((auth, default_project, default_location));
+        self
+    }
     /// Which models the Gemini passthrough forwards. Defaults to `Routed`.
     pub fn passthrough_models(mut self, m: crate::config::PassthroughModels) -> Self {
         self.passthrough_models = Some(m);
@@ -1302,17 +1318,33 @@ impl GatewayBuilder {
                 anyhow::bail!("Gateway: set either guard or guardrails, not both")
             }
             (Some(cfg), None) => {
+                let (ma_auth, ma_project, ma_location) = match &self.model_armor_auth {
+                    Some((auth, proj, loc)) => {
+                        (Some(auth.clone()), proj.as_deref(), loc.as_deref())
+                    }
+                    None => match &self.vertex_native {
+                        Some(v) => (
+                            Some(v.auth().clone()),
+                            Some(v.project()),
+                            Some(v.location()).filter(|l| !l.eq_ignore_ascii_case("global")),
+                        ),
+                        None => (None, None, None),
+                    },
+                };
                 crate::guard::validate_policy_keys(cfg, &routes)?;
-                GuardEngine::from_config(cfg)?.with_classifiers(
-                    cfg,
-                    &routes,
-                    self.jev_native.as_ref(),
-                )?
+                GuardEngine::from_config(cfg)?
+                    .with_classifiers(cfg, &routes, self.jev_native.as_ref())?
+                    .with_model_armor(cfg, ma_auth, ma_project, ma_location)?
             }
             (None, Some(g)) => {
                 if let Some(policy) = g.unwired_classifier() {
                     anyhow::bail!(
                         "policy '{policy}': its classifier is not wired; use GatewayBuilder::guardrails"
+                    );
+                }
+                if let Some(policy) = g.unwired_model_armor() {
+                    anyhow::bail!(
+                        "policy '{policy}': its model_armor is not wired; use GatewayBuilder::guardrails"
                     );
                 }
                 g
@@ -3186,5 +3218,107 @@ mod tests {
             .build()
             .unwrap();
         assert!(Arc::ptr_eq(gw_arc.access_policy(), &shared));
+    }
+
+    #[tokio::test]
+    async fn gateway_builder_wires_model_armor_via_explicit_auth_or_vertex_native_and_rejects_unwired(
+    ) {
+        use crate::providers::vertex_auth::VertexAuth;
+        use std::time::Duration;
+
+        let auth = Arc::new(VertexAuth::with_fetcher(|| {
+            Box::pin(async { Ok(("tok".to_string(), Duration::from_secs(3600))) })
+        }));
+
+        let ma_policy = r#"
+            [guardrails.strict]
+            scanners = []
+            [guardrails.strict.model_armor]
+            template = "safety-v1"
+        "#;
+
+        // 1. Prebuilt GuardEngine with unwired model_armor is rejected by `.guard(...)`.
+        let unwired = GuardEngine::from_config(&guardrails(ma_policy)).unwrap();
+        let err_unwired = guarded_builder()
+            .guard(unwired)
+            .build()
+            .err()
+            .expect("unwired model_armor must fail")
+            .to_string();
+        assert!(
+            err_unwired.contains("'strict'")
+                && err_unwired.contains("model_armor")
+                && err_unwired.contains("GatewayBuilder::guardrails"),
+            "{err_unwired}"
+        );
+
+        // 2. `.guardrails(...)` without auth fails when policy sets model_armor.
+        let err_no_auth = guarded_builder()
+            .guardrails(guardrails(ma_policy))
+            .build()
+            .err()
+            .expect("missing auth must fail")
+            .to_string();
+        assert!(err_no_auth.contains("'strict'"), "{err_no_auth}");
+
+        // 3. `.model_armor_auth(...)` wires Model Armor without vertex_native.
+        let gw_explicit = guarded_builder()
+            .guardrails(guardrails(ma_policy))
+            .model_armor_auth(
+                auth.clone(),
+                Some("proj-explicit".to_string()),
+                Some("us-central1".to_string()),
+            )
+            .build()
+            .unwrap();
+        assert!(gw_explicit.guard.has_output_model_armor("strict"));
+
+        // 4. `.vertex_native(...)` with regional location auto-wires Model Armor.
+        let v_regional = VertexNativeProvider::new(
+            auth.clone(),
+            "proj-vertex".to_string(),
+            "europe-west4".to_string(),
+            Duration::from_secs(5),
+            None,
+        );
+        let gw_vertex = guarded_builder()
+            .vertex_native(Some(v_regional))
+            .guardrails(guardrails(ma_policy))
+            .build()
+            .unwrap();
+        assert!(gw_vertex.guard.has_output_model_armor("strict"));
+
+        // 5. `.vertex_native(...)` with location = "global" filters out default_location,
+        // so short template without explicit location fails fast!
+        let v_global = VertexNativeProvider::new(
+            auth,
+            "proj-vertex".to_string(),
+            "global".to_string(),
+            Duration::from_secs(5),
+            None,
+        );
+        let err_global = guarded_builder()
+            .vertex_native(Some(v_global.clone()))
+            .guardrails(guardrails(ma_policy))
+            .build()
+            .err()
+            .expect("global vertex location without policy location must fail")
+            .to_string();
+        assert!(err_global.contains("location"), "{err_global}");
+
+        // While setting explicit regional location on the policy succeeds even when vertex_native is global!
+        let ma_with_loc = r#"
+            [guardrails.strict]
+            scanners = []
+            [guardrails.strict.model_armor]
+            template = "safety-v1"
+            location = "us-east4"
+        "#;
+        let gw_global_override = guarded_builder()
+            .vertex_native(Some(v_global))
+            .guardrails(guardrails(ma_with_loc))
+            .build()
+            .unwrap();
+        assert!(gw_global_override.guard.has_output_model_armor("strict"));
     }
 }
