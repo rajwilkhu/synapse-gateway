@@ -239,9 +239,10 @@ pub fn a2a_result_leaves(result: &mut Value) -> Vec<Segment<'_>> {
 
 /// Encoded-binary or media-type metadata keys skipped in MCP tool arguments
 /// and structured outputs in addition to [`MEDIA_KEYS`]. Notably, `"uri"`,
-/// `"url"`, `"fileWithUri"`, and `"data"` are intentionally NOT skipped so
-/// target URLs, `cortex://` URIs (`isolation_bypass` / `data_exfil`), and
-/// structured records in `"data"` are scanned.
+/// `"url"`, `"fileWithUri"`, and `"data"` are intentionally NOT in this list
+/// so target URLs, `cortex://` URIs (`isolation_bypass` / `data_exfil`), and
+/// structured/textual records in `"data"` are scanned (while binary `"data"`
+/// strings and `data:...;base64,...` URIs are filtered contextually).
 const MCP_BINARY_KEYS: &[&str] = &[
     "bytes",
     "raw",
@@ -254,20 +255,99 @@ const MCP_BINARY_KEYS: &[&str] = &[
     "media_type",
 ];
 
+const MCP_MIME_KEYS: &[&str] = &["mimeType", "mime_type", "mediaType", "media_type"];
+
+const MCP_TEXTUAL_MIME_MARKERS: &[&str] = &[
+    "json",
+    "xml",
+    "yaml",
+    "yml",
+    "csv",
+    "html",
+    "javascript",
+    "ecmascript",
+    "graphql",
+    "sql",
+    "markdown",
+    "x-www-form-urlencoded",
+];
+
 fn is_mcp_binary_key(k: &str) -> bool {
     MEDIA_KEYS.contains(&k) || MCP_BINARY_KEYS.contains(&k)
 }
 
+fn is_textual_mime(raw: &str) -> bool {
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("text/")
+        || MCP_TEXTUAL_MIME_MARKERS
+            .iter()
+            .any(|marker| mime.contains(marker))
+}
+
+fn map_has_binary_data_context(map: &Map<String, Value>) -> bool {
+    if map
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|t| t.eq_ignore_ascii_case("image") || t.eq_ignore_ascii_case("audio"))
+    {
+        return true;
+    }
+    if map
+        .get("encoding")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|e| e.eq_ignore_ascii_case("base64"))
+    {
+        return true;
+    }
+    MCP_MIME_KEYS.iter().any(|key| {
+        map.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|m| !m.is_empty() && !is_textual_mime(m))
+    })
+}
+
+fn is_base64_data_uri(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() <= 12 || !bytes[..5].eq_ignore_ascii_case(b"data:") {
+        return false;
+    }
+    let header_window = &bytes[..bytes.len().min(128)];
+    let Some(comma_idx) = header_window.iter().position(|&b| b == b',') else {
+        return false;
+    };
+    header_window[..comma_idx]
+        .windows(b";base64".len())
+        .any(|w| w.eq_ignore_ascii_case(b";base64"))
+}
+
+#[cfg(feature = "server")]
+fn push_mcp_str_leaf<'a>(out: &mut Vec<&'a mut String>, s: &'a mut String) {
+    if !is_base64_data_uri(s) {
+        out.push(s);
+    }
+}
+
 fn mcp_map_leaves(map: &mut Map<String, Value>) -> Vec<&mut String> {
+    let binary_data = map_has_binary_data_context(map);
     map.iter_mut()
-        .filter(|(k, _)| !is_mcp_binary_key(k))
+        .filter(|(k, v)| {
+            !is_mcp_binary_key(k) && !(k.as_str() == "data" && binary_data && v.is_string())
+        })
         .flat_map(|(_, v)| mcp_value_leaves(v))
         .collect()
 }
 
 fn mcp_value_leaves(v: &mut Value) -> Vec<&mut String> {
     match v {
-        Value::String(s) => vec![s],
+        Value::String(s) if !is_base64_data_uri(s) => vec![s],
         Value::Array(items) => items.iter_mut().flat_map(mcp_value_leaves).collect(),
         Value::Object(map) => mcp_map_leaves(map),
         _ => Vec::new(),
@@ -276,8 +356,8 @@ fn mcp_value_leaves(v: &mut Value) -> Vec<&mut String> {
 
 /// Input segment for an MCP `tools/call` `arguments` map. Extracts mutable
 /// string leaves across strings, arrays, and nested objects (including `"url"`,
-/// `"uri"`, `"fileWithUri"`, and `"data"`), skipping only encoded binary
-/// payload and media-type keys.
+/// `"uri"`, `"fileWithUri"`, and non-binary `"data"`), skipping encoded binary
+/// payloads, media-type metadata keys, and `data:...;base64,...` data URIs.
 pub fn mcp_argument_leaves(arguments: &mut Option<Map<String, Value>>) -> Vec<Segment<'_>> {
     match arguments {
         Some(map) => vec![mcp_map_leaves(map)],
@@ -292,21 +372,35 @@ pub fn mcp_structured_leaves(value: &mut Value) -> Vec<Segment<'_>> {
 }
 
 /// Output segment for an MCP `CallToolResult`, combining text blocks,
-/// embedded `TextResourceContents`, and non-binary string leaves of
+/// embedded resource URIs + `TextResourceContents`, `ResourceLink` metadata
+/// (`uri`, `name`, `title`, `description`), and non-binary string leaves of
 /// `structured_content` into a single segment so screening and masking happen
-/// atomically in place while skipping `Image`, `Audio`, `ResourceLink`, and
-/// `BlobResourceContents`.
+/// atomically in place while skipping `Image`, `Audio`, and
+/// `BlobResourceContents.blob`.
 #[cfg(feature = "server")]
 pub fn mcp_call_result_leaves(result: &mut rmcp::model::CallToolResult) -> Vec<Segment<'_>> {
     let mut leaves = Vec::new();
     for block in &mut result.content {
         match block {
-            rmcp::model::ContentBlock::Text(t) => leaves.push(&mut t.text),
-            rmcp::model::ContentBlock::Resource(r) => {
-                if let rmcp::model::ResourceContents::TextResourceContents { text, .. } =
-                    &mut r.resource
-                {
-                    leaves.push(text);
+            rmcp::model::ContentBlock::Text(t) => push_mcp_str_leaf(&mut leaves, &mut t.text),
+            rmcp::model::ContentBlock::Resource(r) => match &mut r.resource {
+                rmcp::model::ResourceContents::TextResourceContents { uri, text, .. } => {
+                    push_mcp_str_leaf(&mut leaves, uri);
+                    push_mcp_str_leaf(&mut leaves, text);
+                }
+                rmcp::model::ResourceContents::BlobResourceContents { uri, .. } => {
+                    push_mcp_str_leaf(&mut leaves, uri);
+                }
+                _ => {}
+            },
+            rmcp::model::ContentBlock::ResourceLink(link) => {
+                push_mcp_str_leaf(&mut leaves, &mut link.uri);
+                push_mcp_str_leaf(&mut leaves, &mut link.name);
+                if let Some(ref mut title) = link.title {
+                    push_mcp_str_leaf(&mut leaves, title);
+                }
+                if let Some(ref mut desc) = link.description {
+                    push_mcp_str_leaf(&mut leaves, desc);
                 }
             }
             _ => {}
@@ -1232,9 +1326,84 @@ mod tests {
         assert_eq!(structured["blob"], "QUJDBLOB");
     }
 
+    #[test]
+    fn mcp_argument_leaves_skips_base64_media_objects_and_data_uris_while_scanning_text_data() {
+        let png_data_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUAAAAFCAYAAACNbybl";
+        let pdf_data_uri = "DATA:application/pdf;BASE64,JVBERi0xLjQKJcfsj6IKNSAwIG9iago=";
+        let multibyte_boundary_data_uri = format!("data:text/plain,{}🦀tail", "x".repeat(110));
+        let mut args = json!({
+            "imageBlock": { "type": "image", "mimeType": "image/png", "data": "QUJD_IMG_TYPE" },
+            "audioBlock": { "type": "AUDIO", "mime_type": "audio/wav", "data": "QUJD_AUDIO_TYPE" },
+            "pdfAttachment": { "mimeType": "application/pdf", "data": "QUJD_PDF_MIME" },
+            "octetPayload": { "media_type": "application/octet-stream", "data": "QUJD_OCTET" },
+            "encodedText": { "mimeType": "text/plain", "encoding": "base64", "data": "QUJD_B64_ENCODING" },
+            "inlineDataUri": png_data_uri,
+            "nestedDataUri": { "uri": pdf_data_uri },
+            "plainDataUri": "data:text/plain,hello_plain_data_uri",
+            "multibytePlainUri": multibyte_boundary_data_uri,
+            "plainTextObj": { "mimeType": "text/plain; charset=utf-8", "data": "SCAN_TEXT_PLAIN" },
+            "jsonTextObj": { "mediaType": "application/problem+json", "data": "SCAN_APP_JSON" },
+            "plainDataNote": { "data": "SCAN_BARE_DATA_STRING" },
+            "structuredInPdf": { "mimeType": "application/pdf", "data": { "nested": "SCAN_STRUCTURED_DATA" } }
+        })
+        .as_object()
+        .cloned();
+
+        let segs = mcp_argument_leaves(&mut args);
+        assert_eq!(segs.len(), 1);
+        let s = joined(&segs[0]);
+        for want in [
+            "data:text/plain,hello_plain_data_uri",
+            "SCAN_TEXT_PLAIN",
+            "SCAN_APP_JSON",
+            "SCAN_BARE_DATA_STRING",
+            "SCAN_STRUCTURED_DATA",
+        ] {
+            assert!(s.contains(want), "missing {want} in {s}");
+        }
+        for skip in [
+            "QUJD_IMG_TYPE",
+            "QUJD_AUDIO_TYPE",
+            "QUJD_PDF_MIME",
+            "QUJD_OCTET",
+            "QUJD_B64_ENCODING",
+            "iVBORw0KGgo",
+            "JVBERi0xLjQ",
+        ] {
+            assert!(!s.contains(skip), "should not scan {skip} in {s}");
+        }
+
+        for leaf in segs.into_iter().flatten() {
+            if leaf.starts_with("SCAN_") || leaf.starts_with("data:text/plain,") {
+                *leaf = format!("[MASKED:{leaf}]");
+            }
+        }
+        let mutated = args.unwrap();
+        assert_eq!(mutated["imageBlock"]["data"], "QUJD_IMG_TYPE");
+        assert_eq!(mutated["audioBlock"]["data"], "QUJD_AUDIO_TYPE");
+        assert_eq!(mutated["pdfAttachment"]["data"], "QUJD_PDF_MIME");
+        assert_eq!(mutated["encodedText"]["data"], "QUJD_B64_ENCODING");
+        assert_eq!(mutated["inlineDataUri"], png_data_uri);
+        assert_eq!(mutated["nestedDataUri"]["uri"], pdf_data_uri);
+        assert_eq!(
+            mutated["plainDataUri"],
+            "[MASKED:data:text/plain,hello_plain_data_uri]"
+        );
+        assert_eq!(mutated["plainTextObj"]["data"], "[MASKED:SCAN_TEXT_PLAIN]");
+        assert_eq!(mutated["jsonTextObj"]["data"], "[MASKED:SCAN_APP_JSON]");
+        assert_eq!(
+            mutated["plainDataNote"]["data"],
+            "[MASKED:SCAN_BARE_DATA_STRING]"
+        );
+        assert_eq!(
+            mutated["structuredInPdf"]["data"]["nested"],
+            "[MASKED:SCAN_STRUCTURED_DATA]"
+        );
+    }
+
     #[cfg(feature = "server")]
     #[test]
-    fn mcp_call_result_leaves_extracts_text_embedded_resource_and_structured_content() {
+    fn mcp_call_result_leaves_extracts_text_embedded_resource_links_and_structured_content() {
         use rmcp::model::{CallToolResult, ContentBlock, Resource, ResourceContents};
 
         let mut result = CallToolResult::success(vec![
@@ -1243,11 +1412,16 @@ mod tests {
             ContentBlock::audio("QUJDAUDIO", "audio/wav"),
             ContentBlock::embedded_text("file:///notes.txt", "embedded resource text"),
             ContentBlock::resource(ResourceContents::blob("QUJDBLOBRES", "file:///raw.bin")),
-            ContentBlock::resource_link(Resource::new("file:///linked.txt", "linked_name")),
+            ContentBlock::resource_link(
+                Resource::new("file:///linked.txt", "linked_name")
+                    .with_title("linked title")
+                    .with_description("linked description"),
+            ),
         ]);
         result.structured_content = Some(json!({
             "summary": "structured summary",
             "data": { "url": "https://erp.example/inv/1" },
+            "media": { "type": "image", "mimeType": "image/png", "data": "QUJDSTRUCTIMG" },
             "blob": "QUJDSTRUCTBLOB",
             "inlineData": { "data": "QUJDINLINE" }
         }));
@@ -1256,7 +1430,7 @@ mod tests {
         assert_eq!(segs.len(), 1);
         assert_eq!(
             joined(&segs[0]),
-            "first text block\nembedded resource text\nstructured summary\nhttps://erp.example/inv/1"
+            "first text block\nfile:///notes.txt\nembedded resource text\nfile:///raw.bin\nfile:///linked.txt\nlinked_name\nlinked title\nlinked description\nstructured summary\nhttps://erp.example/inv/1\nimage"
         );
 
         for leaf in segs.into_iter().flatten() {
@@ -1268,23 +1442,32 @@ mod tests {
         );
         assert_eq!(result.content[1].as_image().unwrap().data, "QUJDIMG");
         assert_eq!(result.content[2].as_audio().unwrap().data, "QUJDAUDIO");
-        assert_eq!(
-            result.content[3].as_resource().unwrap().get_text(),
-            "[REDACTED:embedded resource text]"
-        );
+        match &result.content[3].as_resource().unwrap().resource {
+            ResourceContents::TextResourceContents { uri, text, .. } => {
+                assert_eq!(uri, "[REDACTED:file:///notes.txt]");
+                assert_eq!(text, "[REDACTED:embedded resource text]");
+            }
+            other => panic!("expected TextResourceContents, got {other:?}"),
+        }
         match &result.content[4].as_resource().unwrap().resource {
-            ResourceContents::BlobResourceContents { blob, .. } => {
+            ResourceContents::BlobResourceContents { uri, blob, .. } => {
+                assert_eq!(uri, "[REDACTED:file:///raw.bin]");
                 assert_eq!(blob, "QUJDBLOBRES");
             }
             other => panic!("expected BlobResourceContents, got {other:?}"),
         }
+        let link = result.content[5].as_resource_link().unwrap();
+        assert_eq!(link.uri, "[REDACTED:file:///linked.txt]");
+        assert_eq!(link.name, "[REDACTED:linked_name]");
+        assert_eq!(link.title.as_deref(), Some("[REDACTED:linked title]"));
         assert_eq!(
-            result.content[5].as_resource_link().unwrap().uri,
-            "file:///linked.txt"
+            link.description.as_deref(),
+            Some("[REDACTED:linked description]")
         );
         let sc = result.structured_content.as_ref().unwrap();
         assert_eq!(sc["summary"], "[REDACTED:structured summary]");
         assert_eq!(sc["data"]["url"], "[REDACTED:https://erp.example/inv/1]");
+        assert_eq!(sc["media"]["data"], "QUJDSTRUCTIMG");
         assert_eq!(sc["blob"], "QUJDSTRUCTBLOB");
     }
 }

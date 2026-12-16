@@ -1233,16 +1233,23 @@ mod tests {
         let mut result = CallToolResult::success(vec![
             ContentBlock::text(format!("invoice token {SECRET}")),
             ContentBlock::embedded_text(
-                "file:///inv.txt",
+                "file:///tenants/alice@example.com/inv.txt",
                 "billing contact: alice@example.com".to_string(),
             ),
-            ContentBlock::resource(ResourceContents::blob(blob_b64.clone(), "file:///raw.bin")),
+            ContentBlock::resource(ResourceContents::blob(
+                blob_b64.clone(),
+                format!("https://files.example/{SECRET}/raw.bin"),
+            )),
             ContentBlock::image(image_b64.clone(), "image/png"),
             ContentBlock::audio(image_b64.clone(), "audio/wav"),
-            ContentBlock::resource_link(Resource::new(
-                format!("https://internal.example/{SECRET}"),
-                format!("link-{SECRET}"),
-            )),
+            ContentBlock::resource_link(
+                Resource::new(
+                    format!("https://internal.example/{SECRET}"),
+                    format!("link-{SECRET}"),
+                )
+                .with_title("owner carol@example.com")
+                .with_description(format!("desc {SECRET}")),
+            ),
         ]);
         result.structured_content = Some(serde_json::json!({
             "summary": format!("approver bob@example.com key {SECRET}"),
@@ -1265,16 +1272,27 @@ mod tests {
             result.content[0].as_text().unwrap().text,
             "invoice token [REDACTED:secrets]"
         );
-        assert_eq!(
-            result.content[1].as_resource().unwrap().get_text(),
-            "billing contact: [REDACTED:pii_patterns]"
-        );
+        match &result.content[1].as_resource().unwrap().resource {
+            ResourceContents::TextResourceContents { uri, text, .. } => {
+                assert_eq!(uri, "file:///tenants/[REDACTED:pii_patterns]/inv.txt");
+                assert_eq!(text, "billing contact: [REDACTED:pii_patterns]");
+            }
+            other => panic!("expected TextResourceContents, got {other:?}"),
+        }
         match &result.content[2].as_resource().unwrap().resource {
-            ResourceContents::BlobResourceContents { blob, .. } => assert_eq!(blob, &blob_b64),
+            ResourceContents::BlobResourceContents { uri, blob, .. } => {
+                assert_eq!(uri, "https://files.example/[REDACTED:secrets]/raw.bin");
+                assert_eq!(blob, &blob_b64);
+            }
             other => panic!("expected BlobResourceContents, got {other:?}"),
         }
         assert_eq!(result.content[3].as_image().unwrap().data, image_b64);
         assert_eq!(result.content[4].as_audio().unwrap().data, image_b64);
+        let link = result.content[5].as_resource_link().unwrap();
+        assert_eq!(link.uri, "https://internal.example/[REDACTED:secrets]");
+        assert_eq!(link.name, "link-[REDACTED:secrets]");
+        assert_eq!(link.title.as_deref(), Some("owner [REDACTED:pii_patterns]"));
+        assert_eq!(link.description.as_deref(), Some("desc [REDACTED:secrets]"));
         let structured = result.structured_content.as_ref().unwrap();
         assert_eq!(
             structured["summary"],
@@ -1320,8 +1338,8 @@ mod tests {
         for line in [
             r#"synapse_guard_scans_total{direction="output",lane="mcp",outcome="masked",policy="mcp_out"} 1"#,
             r#"synapse_guard_scans_total{direction="output",lane="mcp",outcome="block",policy="mcp_out"} 1"#,
-            r#"synapse_guard_matches_total{direction="output",lane="mcp",policy="mcp_out",scanner="secrets",severity="block"} 3"#,
-            r#"synapse_guard_matches_total{direction="output",lane="mcp",policy="mcp_out",scanner="pii_patterns",severity="warn"} 2"#,
+            r#"synapse_guard_matches_total{direction="output",lane="mcp",policy="mcp_out",scanner="secrets",severity="block"} 7"#,
+            r#"synapse_guard_matches_total{direction="output",lane="mcp",policy="mcp_out",scanner="pii_patterns",severity="warn"} 4"#,
             r#"synapse_guard_matches_total{direction="output",lane="mcp",policy="mcp_out",scanner="ban_substrings",severity="block"} 1"#,
             r#"synapse_guard_scan_duration_seconds_count{direction="output",lane="mcp",policy="mcp_out"} 2"#,
         ] {
