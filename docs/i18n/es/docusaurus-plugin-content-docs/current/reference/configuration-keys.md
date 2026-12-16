@@ -9,9 +9,10 @@ para consultarlas. Las [páginas de configuración](../configuration/environment
 explican qué hacen las claves y cómo se combinan; cada sección de abajo enlaza a su página.
 
 El gateway lee cada archivo una sola vez al arrancar; reinícialo para aplicar un cambio. Salvo en
-`access_policy.toml` (que usa `deny_unknown_fields` y rechaza claves desconocidas al arrancar), las
-claves que el gateway no conoce se ignoran sin error, así que una clave opcional mal escrita no
-tiene ningún efecto sin que nada te avise.
+`access_policy.toml`, `extensions.toml` y `[guardrails.<name>.model_armor]` (que usan
+`deny_unknown_fields` y rechazan claves desconocidas al arrancar), las claves que el gateway no
+conoce se ignoran sin error, así que una clave opcional mal escrita no tiene ningún efecto sin que
+nada te avise.
 
 ## Archivos {#files}
 
@@ -24,6 +25,7 @@ tiene ningún efecto sin que nada te avise.
 | `a2a.toml` | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | El registro A2A arranca vacío. |
 | `mcp.toml` | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | El registro MCP arranca vacío. |
 | `access_policy.toml` | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Permisivo con `SYNAPSE_ACCESS_POLICY_MODE=optional` (por defecto) o `disabled`; se niega a arrancar con `required`. |
+| `extensions.toml` | `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | Arranca sin extensiones con `SYNAPSE_EXTENSIONS_MODE=optional` (por defecto) o `disabled`; se niega a arrancar con `required` (y falla en cerrado ante enlaces simbólicos rotos, directorios o errores de permisos). |
 
 Un archivo que existe pero no se puede analizar, o que no supera la validación, detiene el
 gateway al arrancar con un mensaje que indica el problema. Las variables de entorno se listan en
@@ -119,6 +121,7 @@ Políticas de guardrails con nombre. Consulta
 | `scanners` | array | Sí | — | Nombres de escáneres de entrada, o tablas de escáner. Usa `[]` para no escanear tramos de entrada. |
 | `mode` | string | No | `"block"` | `"block"` (aplicar bloqueos y máscaras) u `"observe"` (modo dry-run). |
 | `classifier` | table | No | — | Tabla del clasificador `noul` de TypeSafe Jev. Consulta [Clasificador](#guardrailsnameclassifier). |
+| `model_armor` | table | No | — | Tabla de saneamiento v1 de Google Cloud Model Armor. Consulta [Model Armor](#guardrailsnamemodel_armor). |
 | `output_scanners` | array | No | `[]` | Nombres o tablas de escáneres de salida aplicados a las respuestas del asistente en chat completions, a las respuestas A2A en `POST /a2a/agents/{id}` y a los resultados de herramientas MCP en `/mcp/{server}`. |
 | `output_holdback_chars` | integer | No | `256` | Caracteres retenidos mientras se escanea una respuesta de chat en streaming (mínimo `1`). |
 
@@ -147,6 +150,23 @@ Un escáner es un nombre sin más, como `"secrets"`, o una tabla:
 
 Consulta [Escáneres](../configuration/guardrails-policy.md#scanners) y
 [Clasificador](../configuration/guardrails-policy.md#classifier).
+
+### `[guardrails.<name>.model_armor]` {#guardrailsnamemodel_armor}
+
+Usa `deny_unknown_fields`: las claves desconocidas detienen el arranque. Consulta
+[Google Cloud Model Armor](../configuration/guardrails-policy.md#google-cloud-model-armor).
+
+| Clave | Tipo | Obligatoria | Por defecto | Descripción |
+|---|---|---|---|---|
+| `template` | string | Sí | — | ID corto de plantilla (`[A-Za-z0-9._-]+`) o nombre de recurso completo `"projects/<p>/locations/<l>/templates/<t>"`. |
+| `project` | string | Condicional | `VERTEX_PROJECT_ID` / `VERTEX_PROJECT` | ID de proyecto de GCP cuando `template` es un ID corto (si también se define junto a un nombre completo, debe coincidir). |
+| `location` | string | Condicional | `VERTEX_LOCATION` | Ubicación regional de GCP (`!= "global"`). |
+| `endpoint` | string | No | `"https://modelarmor.<location>.rep.googleapis.com"` | URL base `http://` o `https://` alternativa (host no vacío, sin userinfo, query ni fragmento). |
+| `direction` | string | No | `"both"` | `"input"`, `"output"` o `"both"`. |
+| `sdp_action` | string | No | `"block"` | `"block"` o `"mask"` (aplica `deidentifyResult.data.text` de SDP in situ cuando solo coincidió SDP). |
+| `on_error` | string | No | `"allow"` | `"allow"` o `"block"` (`503` `guard_unavailable` / SSE `guard_unavailable` / JSON-RPC `-32002` en modo `block`). |
+| `timeout_ms` | integer | No | `5000` | Tiempo de espera HTTP por RPC en milisegundos (`1..=60000`). |
+| `stream_chunk_chars` | integer | No | `1024` | Tamaño de ventana agrupada de caracteres (`>= 64`) en salida SSE de chat en streaming. |
 
 ## `ai_task_types.toml` {#ai_task_typestoml}
 
@@ -253,4 +273,37 @@ a2a_agents = ["invoice-agent"]
 name = "deny-destructive-tools"
 effect = "deny"
 mcp = [{ server = "*", tools = ["delete_*", "drop_*"] }]
+```
+
+## `extensions.toml` {#extensionstoml}
+
+Llamadas síncronas de políticas externas (`webhook` JSON v1.0 y Envoy HTTP `ext_authz`) evaluadas en
+las superficies de Modelos, MCP y A2A. Usa `deny_unknown_fields`, de modo que las claves
+desconocidas detienen el arranque. Consulta
+[Extensiones de servicio](../configuration/service-extensions.md).
+
+### `[[extensions]]` {#extensions}
+
+| Clave | Tipo | Obligatoria | Por defecto | Descripción |
+|---|---|---|---|---|
+| `name` | string | Sí | — | Identificador único de la extensión (`1..=128` bytes ASCII `[A-Za-z0-9._-]`, distinto de `.` y `..`). |
+| `mode` | string | No | `"webhook"` | `"webhook"` o `"envoy_http"`. |
+| `url` | string | Sí | — | URL `http://` o `https://` de llamada (host no vacío, sin userinfo ni fragmento; redirecciones desactivadas). |
+| `surfaces` | array of strings | Sí | — | Subconjunto no vacío de `["model", "mcp", "a2a"]`. |
+| `timeout_ms` | integer | No | `1000` | Tiempo máximo por llamada en milisegundos (`1..=60000`). |
+| `on_error` | string | No | `"deny"` | `"deny"` (`503` `extension_unavailable` / JSON-RPC `-32002`) o `"allow"` (continuar + aviso). |
+| `allow_context_override` | boolean | No | `false` | Permite sobrescribir `tenant`, `workspace` y `user` en `RequestCtx` (`agent_id` y `scopes` nunca se modifican). |
+| `forward_headers` | array of strings | No | `[]` | Lista blanca de encabezados entrantes reenviados a la extensión (rechaza `authorization`, `proxy-authorization`, `dpop`, `cookie`, `set-cookie` y encabezados hop-by-hop). |
+| `headers` | table | No | `{}` | Encabezados HTTP de salida estáticos con expansión `${ENV_VAR}` (escape `$${LITERAL}`; redactados en `Debug`; rechaza encabezados reservados `x-synapse-*`, `x-forwarded-*` y `x-request-id`). |
+
+```toml title="config/extensions.toml"
+[[extensions]]
+name = "opa-agent-policy"
+mode = "webhook"
+url = "https://opa.internal/v1/synapse"
+surfaces = ["model", "mcp", "a2a"]
+timeout_ms = 1000
+on_error = "deny"
+allow_context_override = false
+headers = { Authorization = "Bearer ${OPA_TOKEN}" }
 ```

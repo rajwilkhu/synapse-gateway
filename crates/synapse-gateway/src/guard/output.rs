@@ -26,8 +26,13 @@ pub struct OutputGuard {
 
 impl OutputGuard {
     pub fn new(engine: Arc<GuardEngine>, policy: String) -> Self {
+        let holdback = if engine.has_local_output(&policy) {
+            engine.holdback(&policy)
+        } else {
+            0
+        };
         Self {
-            holdback: engine.holdback(&policy),
+            holdback,
             engine,
             policy,
             held: String::new(),
@@ -66,6 +71,19 @@ impl OutputGuard {
         let release = self.flush();
         self.record();
         release
+    }
+
+    /// Fold an external async scan verdict (e.g. Google Cloud Model Armor on a
+    /// coalesced stream window) into this stream's aggregated output scan.
+    pub fn record_external_scan(&mut self, outcome: &'static str, secs: f64, matched: &[String]) {
+        self.scan_secs += secs;
+        self.worst = worse_outcome(self.worst, outcome);
+        self.matched.extend(matched.iter().cloned());
+    }
+
+    /// Emit the stream's aggregated output scan metric once (idempotent).
+    pub fn record_now(&mut self) {
+        self.record();
     }
 
     fn release(&mut self, window_cut: usize) -> Release {
@@ -107,7 +125,8 @@ impl Drop for OutputGuard {
 
 fn rank(outcome: &str) -> u8 {
     match outcome {
-        "block" => 4,
+        "block" => 5,
+        "model_armor_error" => 4,
         "masked" => 3,
         "observe" => 2,
         "flag" => 1,

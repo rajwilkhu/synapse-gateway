@@ -4,13 +4,17 @@ pub mod classifier;
 pub mod engine;
 pub mod leaves;
 pub mod mask;
+pub mod model_armor;
 pub mod output;
 pub mod policy;
 pub mod scanners;
 pub mod validate;
 
 pub use engine::{GuardDecision, GuardEngine, GuardLane, OutputScan, Screened};
-pub use policy::{Action, GuardrailsConfig, OnError};
+pub use model_armor::{ModelArmor, ModelArmorFailure, ModelArmorRawResult};
+pub use policy::{
+    Action, GuardrailsConfig, ModelArmorConfig, ModelArmorDirection, OnError, SdpAction,
+};
 #[cfg(feature = "server")]
 pub use validate::{validate_a2a_policies, validate_mcp_policies};
 pub use validate::{

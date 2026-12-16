@@ -14,8 +14,10 @@ El binario del gateway sirve tres listeners:
   `shared`.
 
 La autenticación de entrada (`SPIFFE mTLS`, `STS RFC 8693` + `DPoP RFC 9449` y JWTs `OIDC`) se
-controla con `SYNAPSE_AUTH_MODE=disabled|permissive|strict`, y la autorización MCP/A2A se controla
-con [`access_policy.toml`](../configuration/access-policy.md); consulta
+controla con `SYNAPSE_AUTH_MODE=disabled|permissive|strict`, la autorización estática MCP/A2A se
+controla con [`access_policy.toml`](../configuration/access-policy.md) y las llamadas externas de
+políticas en rutas de Modelos, MCP y A2A se controlan con
+[`extensions.toml`](../configuration/service-extensions.md); consulta
 [Seguridad](../operating/security.md).
 
 ## Endpoints {#endpoints}
@@ -54,9 +56,9 @@ explica cada uno.
 
 | Encabezado | Efecto |
 |---|---|
-| `x-synapse-tenant` | Tenant. Sin él, `SYNAPSE_DEFAULT_TENANT` (por defecto `unattributed`). |
-| `x-synapse-workspace` | Workspace dentro del tenant. |
-| `x-synapse-user` | Usuario final. |
+| `x-synapse-tenant` | Tenant. Sin él, `SYNAPSE_DEFAULT_TENANT` (por defecto `unattributed`). Puede ser sobrescrito por claims verificadas del token o por una [Extensión de Servicio](../configuration/service-extensions.md#context-enrichment) con `allow_context_override = true`. |
+| `x-synapse-workspace` | Workspace dentro del tenant (también sobrescribible mediante `allow_context_override = true`). |
+| `x-synapse-user` | Usuario final (sobrescrito por el `sub` verificado bajo `GatewayAuth`, y sobrescribible mediante `allow_context_override = true`). |
 | `x-synapse-thread` | Conversación o hilo de agente. |
 | `x-synapse-message` | Id de mensaje. En los chat completions y en los passthroughs también se convierte en el id de la petición. |
 | `x-synapse-user-task-type` | Tu propia etiqueta para el trabajo, registrada tal como se envía. |
@@ -94,11 +96,13 @@ Los errores del gateway son JSON con la forma de OpenAI:
 |---|---|---|
 | `400` | `invalid_request_error` | La petición no es válida para su ruta, por ejemplo un `routing_strategy` desconocido, un bloque `jev` en el tipo de ruta equivocado, un `dimensions` de embeddings que no coincide, o un `4xx` de Vertex nativo que detiene la cadena. También lo devuelve un passthrough cuyo proveedor no está configurado. |
 | `400` | `native_feature_unsupported` | La petición usa funcionalidades de Vertex nativo y la ruta no tiene ningún tramo `vertex`. |
-| `400` | `content_blocked` | Una política de guardrails bloqueó la petición. `type` es `content_policy_violation` y un array `scanners` nombra los escáneres. Consulta [Respuesta de bloqueo](../configuration/guardrails-policy.md#block-response). |
+| `400` | `content_blocked` | Una política de guardrails bloqueó la petición. `type` es `content_policy_violation` y un array `scanners` nombra los escáneres (incluidos `model_armor.<filter>`). Consulta [Respuesta de bloqueo](../configuration/guardrails-policy.md#block-response). |
+| `403` | `forbidden` | Falló la vinculación de carga de trabajo de entrada, o una [Extensión de Servicio](../configuration/service-extensions.md) denegó la petición de modelo (`PERMISSION_DENIED` en el passthrough de Gemini). |
 | `404` | `model_not_found` | El `model` no es un alias de ruta de chat (chat) ni un alias de embeddings (embeddings). |
 | `502` | `all_legs_failed` | Fallaron todos los tramos. Un array `failures` lista el `provider`, el `model` y el `message` de cada tramo. Consulta [Cuando fallan todos los tramos](../guides/fallback-chains.md#when-every-leg-fails). |
 | `502` | `upstream_error` | Un proveedor falló donde no era posible ningún fallback más, como el último tramo de Vertex nativo o un tramo de embeddings. |
-| `503` | `guard_unavailable` | Un clasificador de guardrails no dio respuesta con `on_error = "block"` en modo `block`. Consulta [Clasificador](../configuration/guardrails-policy.md#classifier). |
+| `503` | `guard_unavailable` | Un clasificador Jev o una comprobación de Google Cloud Model Armor falló con `on_error = "block"` en modo `block`. Consulta [Clasificador](../configuration/guardrails-policy.md#classifier) y [Google Cloud Model Armor](../configuration/guardrails-policy.md#google-cloud-model-armor). |
+| `503` | `extension_unavailable` | Una [Extensión de Servicio](../configuration/service-extensions.md) agotó su timeout, falló en transporte o devolvió una respuesta no válida con `on_error = "deny"`. |
 
 El `message` es legible para personas y puede cambiar entre versiones; para distinguir errores,
 usa `code`. Un cuerpo que no es JSON válido, o que no encaja con el esquema del endpoint, se
@@ -212,7 +216,10 @@ fragmento llega como un evento cuyo cuerpo es un objeto de error, seguido de `[D
 Cuando el escaneo de salida bloquea una respuesta en streaming, el stream termina con un
 fragmento cuyo `finish_reason` es `content_filter`, después un evento de error con `type`
 `content_policy_violation`, `code` `content_blocked` y los `scanners` que bloquearon, y después
-`[DONE]`. Consulta [Escaneo de salida](../configuration/guardrails-policy.md#streaming-responses).
+`[DONE]` (o un evento de error con `type` / `code` `guard_unavailable` si el escaneo de salida en
+streaming con Google Cloud Model Armor falla bajo `on_error = "block"`). Consulta
+[Escaneo de salida](../configuration/guardrails-policy.md#streaming-responses) y
+[Google Cloud Model Armor](../configuration/guardrails-policy.md#google-cloud-model-armor).
 
 ## `POST /v1/embeddings` {#post-v1embeddings}
 
@@ -313,7 +320,9 @@ Los endpoints `/internal/` no tienen autenticación. Bloquéalos en tu proxy; co
 ### `GET /.well-known/a2a-agent-catalog.json` {#get-well-knowna2a-agent-catalogjson}
 
 Lista los agentes vigentes (filtrados por [`access_policy.toml`](../configuration/access-policy.md)
-cuando está activa) con `endpoint_url` y `card_url` reescritos al propio origen del gateway
+cuando está activa, y protegidos por [Extensiones de Servicio](../configuration/service-extensions.md)
+con `surface = "a2a"`, que devuelven `403` al denegar o `503` si no están disponibles) con
+`endpoint_url` y `card_url` reescritos al propio origen del gateway
 (`SYNAPSE_PUBLIC_URL`, o derivado del encabezado `Host` validado y del esquema TLS del listener):
 
 ```json
@@ -333,14 +342,17 @@ cuando está activa) con `endpoint_url` y `card_url` reescritos al propio origen
 ### `GET /a2a/agents/{id}/.well-known/agent-card.json` {#get-a2aagentsidwell-knownagent-cardjson}
 
 Devuelve la agent card del agente con el campo `"url"` de nivel superior reescrito a
-`{gateway}/a2a/agents/{id}`, `403 Forbidden` cuando lo deniega `access_policy.toml` (evaluado
-antes de consultar el registro), o `404` con el cuerpo vacío cuando es desconocido o ha caducado.
+`{gateway}/a2a/agents/{id}`, `403 Forbidden` cuando lo deniega `access_policy.toml` o una Extensión
+de Servicio, `503 Service Unavailable` cuando una Extensión de Servicio falla con
+`on_error = "deny"`, o `404` con el cuerpo vacío cuando es desconocido o ha caducado.
 
 ### `GET /a2a/agents/{id}/resolve` {#get-a2aagentsidresolve}
 
 Devuelve `{"id", "endpoint_url", "card_url", "card"}` para el agente con `endpoint_url`,
 `card_url` y `card["url"]` reescritos a la URL de proxy del gateway, `403 Forbidden` cuando lo
-deniega `access_policy.toml`, o `404` con el cuerpo vacío cuando es desconocido o ha caducado.
+deniega `access_policy.toml` o una Extensión de Servicio, `503 Service Unavailable` cuando una
+Extensión de Servicio falla con `on_error = "deny"`, o `404` con el cuerpo vacío cuando es
+desconocido o ha caducado.
 
 ### `POST /a2a/agents/{id}` {#post-a2aagentsid}
 
@@ -363,14 +375,15 @@ stream SSE `text/event-stream` (límite de `4 MiB` por trama, tiempo máximo de 
     sobre JSON-RPC 2.0 de petición única no válido (array por lotes, falta de `"2.0"`,
     `id`/`method`/`params` no válidos o campos desconocidos de nivel superior).
   - `413 Payload Too Large` + `-32600` cuando el cuerpo de la petición supera `16 MiB`.
-  - `403 Forbidden` + `-32005` cuando `access_policy.toml` deniega el acceso del cliente a `{id}`
-    (`"Access to A2A agent '<id>' denied by policy"`).
+  - `403 Forbidden` + `-32005` cuando `access_policy.toml` o una Extensión de Servicio con
+    `surface = "a2a"` deniega el acceso del cliente a `{id}`.
   - `404 Not Found` + `-32004` cuando el `id` del agente es desconocido o ha caducado.
   - `400 Bad Request` (`x-synapse-guard: blocked`) + `-32001` en bloqueo por política de entrada;
     `200 OK` (`x-synapse-guard: blocked`) + `-32001` en bloqueo de salida unaria; trama SSE
     terminal `-32001` en bloqueo de salida en streaming.
-  - `503 Service Unavailable` + `-32002` cuando un clasificador de guardrails no está disponible
-    con `on_error = "block"`.
+  - `503 Service Unavailable` + `-32002` cuando un clasificador Jev o Google Cloud Model Armor
+    falla con `on_error = "block"` (o como trama SSE terminal `-32002` en salida en streaming), o
+    cuando una Extensión de Servicio con `surface = "a2a"` falla con `on_error = "deny"`.
   - `502 Bad Gateway` + `-32003` cuando el agente de origen es inalcanzable, supera `16 MiB`
     (unario) o emite una trama SSE `> 4 MiB` (trama SSE terminal `-32003`).
 - Registra métricas `synapse_a2a_*` y una fila `a2a_call` en el registro de costes. Consulta
@@ -412,10 +425,12 @@ Elimina el registro del servidor. Devuelve `204 No Content` existiera o no `name
 
 ### `GET /mcp/servers` {#get-mcpservers}
 
-Lista los servidores MCP vigentes que el cliente tiene permitido usar según `access_policy.toml`,
-reescribiendo cada `endpoint_url` a `{gateway}/mcp/{name}` (`SYNAPSE_PUBLIC_URL`, o `Host`
-validado + esquema TLS del listener) sin exponer nunca las URLs upstream, `policy` ni los
-`headers` de salida:
+Lista los servidores MCP vigentes que el cliente tiene permitido usar según `access_policy.toml`
+(tras ejecutar cualquier [Extensión de Servicio](../configuration/service-extensions.md) con
+`surface = "mcp"`, que devuelve `403 Forbidden` si deniega o `503 Service Unavailable` con
+`on_error = "deny"`), reescribiendo cada `endpoint_url` a `{gateway}/mcp/{name}`
+(`SYNAPSE_PUBLIC_URL`, o `Host` validado + esquema TLS del listener) sin exponer nunca las URLs
+upstream, `policy` ni los `headers` de salida:
 
 ```json
 {
@@ -450,9 +465,9 @@ encima de `16 MiB`, `400 Bad Request` ante segmentos `{server}` mal formados o e
   `arguments` y `CallToolResult` (`Text`, `EmbeddedResource`, `ResourceLink`, `structured_content`)
   bajo la `policy` de `guardrails.toml` del servidor (`"default"` por defecto).
 - **Códigos de error JSON-RPC de MCP:**
-  - `-32003`: acceso denegado por RBAC (`"Access denied to MCP server '<server>'"` o `"Access denied for tool '<tool>' on MCP server '<server>'"`).
+  - `-32003`: acceso denegado por RBAC o por una Extensión de Servicio con `surface = "mcp"` (`tools/list` o `tools/call`).
   - `-32001`: argumentos de entrada o salida de la herramienta bloqueados por `guardrails.toml` (`data.type = "content_policy_violation"`).
-  - `-32002`: clasificador de guardrails no disponible con `on_error = "block"`.
+  - `-32002`: clasificador Jev o Google Cloud Model Armor no disponible con `on_error = "block"`, o Extensión de Servicio no disponible con `on_error = "deny"`.
   - `-32004`: servidor MCP desconocido o caducado (`"Unknown or expired MCP server '<server>'"`).
   - `-32603`: servidor MCP upstream no disponible o con timeout (`"upstream MCP server unavailable"`).
 - Registra métricas `synapse_mcp_*` y `synapse_rbac_decisions_total` y escribe filas `mcp_call` en

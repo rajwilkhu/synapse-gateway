@@ -19,12 +19,14 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
+use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
 use synapse_a2a::{is_valid_agent_id, A2aRegistry};
 
 use crate::auth::AuthenticatedCtx;
 use crate::error::GatewayError;
+use crate::extensions::{ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict};
 use crate::gateway::{Gateway, RequestCtx};
 use crate::guard::leaves::{a2a_request_leaves, a2a_result_leaves};
 use crate::guard::output::worse_outcome;
@@ -97,7 +99,9 @@ pub async fn a2a_discovery_rbac_middleware(
     next: Next,
 ) -> Response {
     let policy = gateway.access_policy();
-    if !policy.is_enforcing() {
+    let extensions = gateway.extensions();
+    let ext_active = extensions.is_active_for(ExtensionSurface::A2a);
+    if !policy.is_enforcing() && !ext_active {
         return next.run(req).await;
     }
 
@@ -106,9 +110,9 @@ pub async fn a2a_discovery_rbac_middleware(
         .get::<AuthenticatedCtx>()
         .cloned()
         .map(axum::Extension);
-    let (mut ctx, _request_id) = stamped_ctx(auth_ctx, req.headers());
+    let (mut ctx, request_id) = stamped_ctx(auth_ctx, req.headers());
     ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
-    let tenant = ctx
+    let mut tenant = ctx
         .tenant
         .as_deref()
         .unwrap_or(&gateway.default_tenant)
@@ -117,6 +121,38 @@ pub async fn a2a_discovery_rbac_middleware(
     if matches!(*req.method(), Method::GET | Method::HEAD)
         && req.uri().path() == "/.well-known/a2a-agent-catalog.json"
     {
+        if ext_active {
+            let ext_req = ExtensionRequest {
+                request_id: &request_id,
+                surface: ExtensionSurface::A2a,
+                operation: "catalog",
+                method: req.method().as_str(),
+                path: "/.well-known/a2a-agent-catalog.json",
+                default_tenant: &gateway.default_tenant,
+                target: ExtensionTarget::default(),
+                inbound_headers: req.headers(),
+            };
+            match extensions.evaluate(ctx, &ext_req, &gateway.metrics).await {
+                ExtensionVerdict::Allow(mut updated_ctx) => {
+                    updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                    tenant = updated_ctx
+                        .tenant
+                        .as_deref()
+                        .unwrap_or(&gateway.default_tenant)
+                        .to_string();
+                    ctx = updated_ctx;
+                }
+                ExtensionVerdict::Deny { .. } => return StatusCode::FORBIDDEN.into_response(),
+                ExtensionVerdict::Unavailable { .. } => {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
+            }
+        }
+
+        if !policy.is_enforcing() {
+            return next.run(req).await;
+        }
+
         let is_head = req.method() == Method::HEAD;
         let mut resp = next.run(req).await;
         if resp.status() != StatusCode::OK {
@@ -145,18 +181,44 @@ pub async fn a2a_discovery_rbac_middleware(
     }
 
     if matches!(*req.method(), Method::GET | Method::HEAD) {
-        if let Some(raw_id) = extract_a2a_discovery_agent_id(req.uri().path()) {
+        if let Some((raw_id, op)) = extract_a2a_discovery_target(req.uri().path()) {
             let Some(id) = percent_decode_segment(raw_id) else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
             if !is_valid_agent_id(&id) {
                 return StatusCode::BAD_REQUEST.into_response();
             }
-            if !policy.allows_a2a_agent(&ctx, &tenant, &id) {
-                gateway.metrics.rbac_decision("a2a", "deny");
-                return StatusCode::FORBIDDEN.into_response();
+            if policy.is_enforcing() {
+                if !policy.allows_a2a_agent(&ctx, &tenant, &id) {
+                    gateway.metrics.rbac_decision("a2a", "deny");
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                gateway.metrics.rbac_decision("a2a", "allow");
             }
-            gateway.metrics.rbac_decision("a2a", "allow");
+            if ext_active {
+                let req_path = req.uri().path().to_string();
+                let req_method = req.method().as_str().to_string();
+                let ext_req = ExtensionRequest {
+                    request_id: &request_id,
+                    surface: ExtensionSurface::A2a,
+                    operation: op,
+                    method: &req_method,
+                    path: &req_path,
+                    default_tenant: &gateway.default_tenant,
+                    target: ExtensionTarget {
+                        agent_id: Some(id),
+                        ..Default::default()
+                    },
+                    inbound_headers: req.headers(),
+                };
+                match extensions.evaluate(ctx, &ext_req, &gateway.metrics).await {
+                    ExtensionVerdict::Allow(_) => {}
+                    ExtensionVerdict::Deny { .. } => return StatusCode::FORBIDDEN.into_response(),
+                    ExtensionVerdict::Unavailable { .. } => {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                }
+            }
             return next.run(req).await;
         }
     }
@@ -164,11 +226,15 @@ pub async fn a2a_discovery_rbac_middleware(
     next.run(req).await
 }
 
-fn extract_a2a_discovery_agent_id(path: &str) -> Option<&str> {
+fn extract_a2a_discovery_target(path: &str) -> Option<(&str, &'static str)> {
     let rest = path.strip_prefix("/a2a/agents/")?;
-    rest.strip_suffix("/.well-known/agent-card.json")
-        .or_else(|| rest.strip_suffix("/resolve"))
-        .filter(|seg| !seg.contains('/'))
+    if let Some(seg) = rest.strip_suffix("/.well-known/agent-card.json") {
+        return (!seg.contains('/')).then_some((seg, "agent_card"));
+    }
+    if let Some(seg) = rest.strip_suffix("/resolve") {
+        return (!seg.contains('/')).then_some((seg, "resolve"));
+    }
+    None
 }
 
 fn percent_decode_segment(raw: &str) -> Option<String> {
@@ -210,7 +276,7 @@ async fn proxy_a2a_agent(
     let started = Instant::now();
     let (mut ctx, request_id) = stamped_ctx(auth_ctx, &headers);
     ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
-    let tenant = ctx
+    let mut tenant = ctx
         .tenant
         .as_deref()
         .unwrap_or(&state.gateway.default_tenant)
@@ -297,22 +363,26 @@ async fn proxy_a2a_agent(
     let initial_mode = if wants_stream { "stream" } else { "unary" };
 
     let route = format!("a2a:{id}");
-    let telemetry = A2aTelemetryCtx {
-        gateway: &state.gateway,
-        ctx: &ctx,
-        tenant: &tenant,
-        agent_id: &id,
-        route: &route,
-        method: &method,
-        request_id: &request_id,
-        started,
-    };
-
     let access_policy = state.gateway.access_policy();
     if access_policy.is_enforcing() {
         if !access_policy.allows_a2a_agent(&ctx, &tenant, &id) {
             state.gateway.metrics.rbac_decision("a2a", "deny");
-            telemetry.record(initial_mode, "denied", "denied");
+            state.gateway.metrics.a2a_request(
+                &id,
+                &method,
+                initial_mode,
+                "denied",
+                started.elapsed().as_secs_f64(),
+            );
+            enqueue_a2a_usage(
+                &state.gateway,
+                &ctx,
+                &tenant,
+                &id,
+                &route,
+                &request_id,
+                "denied",
+            );
             return jsonrpc_error_response(
                 StatusCode::FORBIDDEN,
                 &request_id,
@@ -325,6 +395,108 @@ async fn proxy_a2a_agent(
         }
         state.gateway.metrics.rbac_decision("a2a", "allow");
     }
+
+    if state
+        .gateway
+        .extensions()
+        .is_active_for(ExtensionSurface::A2a)
+    {
+        let req_path = format!("/a2a/agents/{id}");
+        let ext_req = ExtensionRequest {
+            request_id: &request_id,
+            surface: ExtensionSurface::A2a,
+            operation: &method,
+            method: "POST",
+            path: &req_path,
+            default_tenant: &state.gateway.default_tenant,
+            target: ExtensionTarget {
+                agent_id: Some(id.clone()),
+                ..Default::default()
+            },
+            inbound_headers: &headers,
+        };
+        match state
+            .gateway
+            .extensions()
+            .evaluate(ctx.clone(), &ext_req, &state.gateway.metrics)
+            .await
+        {
+            ExtensionVerdict::Allow(mut updated_ctx) => {
+                updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                tenant = updated_ctx
+                    .tenant
+                    .as_deref()
+                    .unwrap_or(&state.gateway.default_tenant)
+                    .to_string();
+                ctx = updated_ctx;
+            }
+            ExtensionVerdict::Deny { reason, .. } => {
+                state.gateway.metrics.a2a_request(
+                    &id,
+                    &method,
+                    initial_mode,
+                    "denied",
+                    started.elapsed().as_secs_f64(),
+                );
+                enqueue_a2a_usage(
+                    &state.gateway,
+                    &ctx,
+                    &tenant,
+                    &id,
+                    &route,
+                    &request_id,
+                    "denied",
+                );
+                return jsonrpc_error_response(
+                    StatusCode::FORBIDDEN,
+                    &request_id,
+                    rpc_id,
+                    -32005,
+                    &reason,
+                    None,
+                    None,
+                );
+            }
+            ExtensionVerdict::Unavailable { extension } => {
+                state.gateway.metrics.a2a_request(
+                    &id,
+                    &method,
+                    initial_mode,
+                    "blocked",
+                    started.elapsed().as_secs_f64(),
+                );
+                enqueue_a2a_usage(
+                    &state.gateway,
+                    &ctx,
+                    &tenant,
+                    &id,
+                    &route,
+                    &request_id,
+                    "error",
+                );
+                return jsonrpc_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &request_id,
+                    rpc_id,
+                    -32002,
+                    &format!("Service extension '{extension}' unavailable"),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    let telemetry = A2aTelemetryCtx {
+        gateway: &state.gateway,
+        ctx: &ctx,
+        tenant: &tenant,
+        agent_id: &id,
+        route: &route,
+        method: &method,
+        request_id: &request_id,
+        started,
+    };
 
     let Some(agent) = state.registry.resolve(&id) else {
         return jsonrpc_error_response(
@@ -530,6 +702,7 @@ async fn proxy_a2a_agent(
 
     if status.is_success() && media_type == "text/event-stream" {
         let has_output = state.gateway.guard.has_output(policy);
+        let has_output_model_armor = state.gateway.guard.has_output_model_armor(policy);
         let finalizer = A2aStreamFinalizer {
             gateway: state.gateway.clone(),
             ctx,
@@ -540,6 +713,7 @@ async fn proxy_a2a_agent(
             request_id: request_id.clone(),
             policy: policy.to_string(),
             has_output,
+            has_output_model_armor,
             started,
             agg_outcome: "pass",
             total_scan_secs: 0.0,
@@ -638,11 +812,49 @@ async fn handle_unary_response(
                 if telemetry.gateway.guard.has_output(policy) {
                     if let Some(result_mut) = resp_obj.get_mut("result") {
                         let scan_started = Instant::now();
-                        let scan = telemetry.gateway.guard.screen_output_segments(
-                            policy,
-                            GuardLane::A2a,
-                            a2a_result_leaves(result_mut),
-                        );
+                        let scan = match telemetry
+                            .gateway
+                            .guard
+                            .screen_output_segments_async(
+                                policy,
+                                GuardLane::A2a,
+                                a2a_result_leaves(result_mut),
+                            )
+                            .await
+                        {
+                            Ok(scan) => scan,
+                            Err(GatewayError::GuardUnavailable { policy }) => {
+                                telemetry.gateway.guard.record_lane_output_scan(
+                                    &policy,
+                                    GuardLane::A2a,
+                                    "model_armor_error",
+                                    scan_started.elapsed().as_secs_f64(),
+                                    &[],
+                                );
+                                telemetry.record("unary", "blocked", "error");
+                                return jsonrpc_error_response(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    telemetry.request_id,
+                                    rpc_id,
+                                    -32002,
+                                    &format!("Guardrail policy '{policy}' unavailable"),
+                                    None,
+                                    None,
+                                );
+                            }
+                            Err(_) => {
+                                telemetry.record("unary", "blocked", "error");
+                                return jsonrpc_error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    telemetry.request_id,
+                                    rpc_id,
+                                    -32603,
+                                    "Internal guardrail error",
+                                    None,
+                                    None,
+                                );
+                            }
+                        };
                         telemetry.gateway.guard.record_lane_output_scan(
                             policy,
                             GuardLane::A2a,
@@ -666,7 +878,7 @@ async fn handle_unary_response(
                                 Some("blocked"),
                             );
                         }
-                        if scan.outcome == "masked" {
+                        if scan.masked || scan.outcome == "masked" {
                             output_masked = true;
                             if let Ok(serialized) = serde_json::to_vec(&Value::Object(resp_obj)) {
                                 final_bytes = serialized;
@@ -931,6 +1143,7 @@ struct A2aStreamFinalizer {
     request_id: String,
     policy: String,
     has_output: bool,
+    has_output_model_armor: bool,
     started: Instant,
     agg_outcome: &'static str,
     total_scan_secs: f64,
@@ -1086,6 +1299,178 @@ enum FrameVerdict {
     Block(Bytes),
 }
 
+enum QueuedSseStep {
+    Frame {
+        frame_bytes: Vec<u8>,
+        delimiter: Vec<u8>,
+    },
+    FinalizeEof,
+    UpstreamError(&'static str),
+}
+
+enum AsyncFrameVerdict {
+    Forward(Bytes),
+    Block {
+        bytes: Bytes,
+        ledger_status: &'static str,
+    },
+}
+
+struct AsyncFrameInspection {
+    saw_rpc_error: bool,
+    scan_secs: f64,
+    scan_outcome: Option<&'static str>,
+    matched: Vec<String>,
+    verdict: AsyncFrameVerdict,
+}
+
+async fn inspect_frame_async(
+    gateway: Arc<Gateway>,
+    policy: String,
+    rpc_id: Value,
+    frame_bytes: Vec<u8>,
+    delimiter: Vec<u8>,
+) -> AsyncFrameInspection {
+    let forward_untouched = || AsyncFrameInspection {
+        saw_rpc_error: false,
+        scan_secs: 0.0,
+        scan_outcome: None,
+        matched: Vec::new(),
+        verdict: AsyncFrameVerdict::Forward(concat_frame(&frame_bytes, &delimiter)),
+    };
+
+    let frame_text = String::from_utf8_lossy(&frame_bytes);
+    let mut preserved_lines: Vec<String> = Vec::new();
+    let mut data_lines: Vec<&str> = Vec::new();
+
+    for raw_line in frame_text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(rest) = line.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            data_lines.push(payload);
+        } else if line == "data" {
+            data_lines.push("");
+        } else {
+            preserved_lines.push(line.to_string());
+        }
+    }
+
+    if data_lines.is_empty() {
+        return forward_untouched();
+    }
+
+    let joined_data = data_lines.join("\n");
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(joined_data.trim()) else {
+        return forward_untouched();
+    };
+
+    let saw_rpc_error = obj.get("error").is_some_and(|e| !e.is_null());
+
+    if let Some(result_mut) = obj.get_mut("result") {
+        let scan_started = Instant::now();
+        let res = gateway
+            .guard
+            .screen_output_segments_async(&policy, GuardLane::A2a, a2a_result_leaves(result_mut))
+            .await;
+        let scan_secs = scan_started.elapsed().as_secs_f64();
+
+        match res {
+            Err(GatewayError::GuardUnavailable { policy: pol }) => {
+                let msg = format!("Guardrail policy '{pol}' unavailable");
+                return AsyncFrameInspection {
+                    saw_rpc_error,
+                    scan_secs,
+                    scan_outcome: Some("model_armor_error"),
+                    matched: Vec::new(),
+                    verdict: AsyncFrameVerdict::Block {
+                        bytes: format_terminal_error_event(&rpc_id, -32002, &msg, None),
+                        ledger_status: "error",
+                    },
+                };
+            }
+            Err(_) => {
+                return AsyncFrameInspection {
+                    saw_rpc_error,
+                    scan_secs,
+                    scan_outcome: Some("model_armor_error"),
+                    matched: Vec::new(),
+                    verdict: AsyncFrameVerdict::Block {
+                        bytes: format_terminal_error_event(
+                            &rpc_id,
+                            -32603,
+                            "Internal guardrail error",
+                            None,
+                        ),
+                        ledger_status: "error",
+                    },
+                };
+            }
+            Ok(scan) => {
+                if !scan.blockers.is_empty() {
+                    let msg = format!("Response blocked by content policy '{policy}'");
+                    let data = json!({
+                        "type": "content_policy_violation",
+                        "policy": policy,
+                        "scanners": scan.blockers,
+                    });
+                    return AsyncFrameInspection {
+                        saw_rpc_error,
+                        scan_secs,
+                        scan_outcome: Some(scan.outcome),
+                        matched: scan.matched,
+                        verdict: AsyncFrameVerdict::Block {
+                            bytes: format_terminal_error_event(&rpc_id, -32001, &msg, Some(data)),
+                            ledger_status: "blocked",
+                        },
+                    };
+                }
+
+                if scan.masked || scan.outcome == "masked" {
+                    if let Ok(masked_json) = serde_json::to_string(&Value::Object(obj)) {
+                        let line_sep = if delimiter.starts_with(b"\r\n") {
+                            "\r\n"
+                        } else {
+                            "\n"
+                        };
+                        let mut out = String::new();
+                        for l in &preserved_lines {
+                            out.push_str(l);
+                            out.push_str(line_sep);
+                        }
+                        out.push_str("data: ");
+                        out.push_str(&masked_json);
+                        let mut bytes_out = out.into_bytes();
+                        bytes_out.extend_from_slice(&delimiter);
+                        return AsyncFrameInspection {
+                            saw_rpc_error,
+                            scan_secs,
+                            scan_outcome: Some(scan.outcome),
+                            matched: scan.matched,
+                            verdict: AsyncFrameVerdict::Forward(Bytes::from(bytes_out)),
+                        };
+                    }
+                }
+
+                return AsyncFrameInspection {
+                    saw_rpc_error,
+                    scan_secs,
+                    scan_outcome: Some(scan.outcome),
+                    matched: scan.matched,
+                    verdict: AsyncFrameVerdict::Forward(concat_frame(&frame_bytes, &delimiter)),
+                };
+            }
+        }
+    }
+
+    AsyncFrameInspection {
+        saw_rpc_error,
+        scan_secs: 0.0,
+        scan_outcome: None,
+        matched: Vec::new(),
+        verdict: AsyncFrameVerdict::Forward(concat_frame(&frame_bytes, &delimiter)),
+    }
+}
+
 fn format_terminal_error_event(
     rpc_id: &Value,
     code: i64,
@@ -1110,6 +1495,8 @@ fn format_terminal_error_event(
 struct A2aSseStream<S> {
     upstream: Option<S>,
     raw_buf: Vec<u8>,
+    queued_steps: VecDeque<QueuedSseStep>,
+    in_flight: Option<BoxFuture<'static, AsyncFrameInspection>>,
     pending_out: VecDeque<Bytes>,
     rpc_id: Value,
     done: bool,
@@ -1121,6 +1508,8 @@ impl<S> A2aSseStream<S> {
         Self {
             upstream: Some(upstream),
             raw_buf: Vec::new(),
+            queued_steps: VecDeque::new(),
+            in_flight: None,
             pending_out: VecDeque::new(),
             rpc_id,
             done: false,
@@ -1130,6 +1519,8 @@ impl<S> A2aSseStream<S> {
 
     fn abort_with_upstream_error(&mut self, message: &str) {
         self.raw_buf.clear();
+        self.queued_steps.clear();
+        self.in_flight = None;
         self.upstream = None;
         self.done = true;
         self.finalizer.finalize("upstream_error", "error");
@@ -1160,6 +1551,16 @@ impl<S> A2aSseStream<S> {
                 let raw_slice = &self.raw_buf[consumed..consumed + raw_total];
                 let frame_bytes = &raw_slice[..frame_end];
                 let delimiter = &raw_slice[frame_end..];
+
+                if self.finalizer.has_output_model_armor {
+                    self.queued_steps.push_back(QueuedSseStep::Frame {
+                        frame_bytes: frame_bytes.to_vec(),
+                        delimiter: delimiter.to_vec(),
+                    });
+                    consumed += raw_total;
+                    search_from = 0;
+                    continue;
+                }
 
                 match self.finalizer.inspect_frame(
                     &self.rpc_id,
@@ -1196,10 +1597,26 @@ impl<S> A2aSseStream<S> {
 
     fn handle_eof(&mut self) {
         self.upstream = None;
-        self.done = true;
 
         let trailing = std::mem::take(&mut self.raw_buf);
         let trimmed = trim_trailing_crlf(&trailing);
+
+        if self.finalizer.has_output_model_armor {
+            if !trimmed.is_empty() {
+                if trimmed.len() > MAX_SSE_FRAME_BYTES {
+                    self.abort_with_upstream_error("Upstream SSE frame exceeds 4 MiB limit");
+                    return;
+                }
+                self.queued_steps.push_back(QueuedSseStep::Frame {
+                    frame_bytes: trimmed.to_vec(),
+                    delimiter: b"\n\n".to_vec(),
+                });
+            }
+            self.queued_steps.push_back(QueuedSseStep::FinalizeEof);
+            return;
+        }
+
+        self.done = true;
         if !trimmed.is_empty() {
             if trimmed.len() > MAX_SSE_FRAME_BYTES {
                 self.abort_with_upstream_error("Upstream SSE frame exceeds 4 MiB limit");
@@ -1259,6 +1676,77 @@ where
             if let Some(next_bytes) = this.pending_out.pop_front() {
                 return Poll::Ready(Some(Ok(next_bytes)));
             }
+
+            if let Some(ref mut fut) = this.in_flight {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(insp) => {
+                        this.in_flight = None;
+                        if insp.saw_rpc_error {
+                            this.finalizer.saw_rpc_error = true;
+                        }
+                        this.finalizer.total_scan_secs += insp.scan_secs;
+                        this.finalizer.matched_scanners.extend(insp.matched);
+                        if let Some(out) = insp.scan_outcome {
+                            this.finalizer.agg_outcome =
+                                worse_outcome(this.finalizer.agg_outcome, out);
+                        }
+                        match insp.verdict {
+                            AsyncFrameVerdict::Forward(bytes) => {
+                                this.pending_out.push_back(bytes);
+                            }
+                            AsyncFrameVerdict::Block {
+                                bytes,
+                                ledger_status,
+                            } => {
+                                this.raw_buf.clear();
+                                this.queued_steps.clear();
+                                this.upstream = None;
+                                this.done = true;
+                                this.finalizer.finalize("blocked", ledger_status);
+                                this.pending_out.push_back(bytes);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(step) = this.queued_steps.pop_front() {
+                match step {
+                    QueuedSseStep::Frame {
+                        frame_bytes,
+                        delimiter,
+                    } => {
+                        let gw = this.finalizer.gateway.clone();
+                        let pol = this.finalizer.policy.clone();
+                        let rpc_id = this.rpc_id.clone();
+                        this.in_flight = Some(Box::pin(inspect_frame_async(
+                            gw,
+                            pol,
+                            rpc_id,
+                            frame_bytes,
+                            delimiter,
+                        )));
+                        continue;
+                    }
+                    QueuedSseStep::FinalizeEof => {
+                        this.done = true;
+                        let (outcome, status) = if this.finalizer.saw_rpc_error {
+                            ("rpc_error", "error")
+                        } else {
+                            ("ok", "ok")
+                        };
+                        this.finalizer.finalize(outcome, status);
+                        continue;
+                    }
+                    QueuedSseStep::UpstreamError(msg) => {
+                        this.abort_with_upstream_error(msg);
+                        continue;
+                    }
+                }
+            }
+
             if this.done {
                 return Poll::Ready(None);
             }
@@ -1281,7 +1769,14 @@ where
                         error = %err,
                         "upstream A2A SSE stream read failed"
                     );
-                    this.abort_with_upstream_error("Upstream stream interrupted");
+                    if this.finalizer.has_output_model_armor && !this.queued_steps.is_empty() {
+                        this.upstream = None;
+                        this.raw_buf.clear();
+                        this.queued_steps
+                            .push_back(QueuedSseStep::UpstreamError("Upstream stream interrupted"));
+                    } else {
+                        this.abort_with_upstream_error("Upstream stream interrupted");
+                    }
                 }
                 Poll::Ready(None) => {
                     this.handle_eof();
@@ -1371,6 +1866,7 @@ mod tests {
             request_id: "req-multi".into(),
             policy: "default".into(),
             has_output: false,
+            has_output_model_armor: false,
             started: Instant::now(),
             agg_outcome: "pass",
             total_scan_secs: 0.0,
@@ -1403,6 +1899,7 @@ mod tests {
             request_id: "req-trickle".into(),
             policy: "default".into(),
             has_output: false,
+            has_output_model_armor: false,
             started: Instant::now(),
             agg_outcome: "pass",
             total_scan_secs: 0.0,
@@ -1445,6 +1942,7 @@ mod tests {
             request_id: "req-ovf".into(),
             policy: "default".into(),
             has_output: false,
+            has_output_model_armor: false,
             started: Instant::now(),
             agg_outcome: "pass",
             total_scan_secs: 0.0,
@@ -1504,6 +2002,7 @@ mod tests {
             request_id: "req-tail".into(),
             policy: "mask_out".into(),
             has_output: true,
+            has_output_model_armor: false,
             started: Instant::now(),
             agg_outcome: "pass",
             total_scan_secs: 0.0,
@@ -1542,6 +2041,7 @@ mod tests {
                 request_id: "req-drop".into(),
                 policy: "mask_out".into(),
                 has_output: true,
+                has_output_model_armor: false,
                 started: Instant::now(),
                 agg_outcome: "pass",
                 total_scan_secs: 0.0,

@@ -1,15 +1,17 @@
 ---
 sidebar_position: 5
 title: Guardrails policy
-description: Reference for guardrails.toml — input and output scanners, in-place masking, Jev semantic classification, observe (dry-run) mode, and per-scanner actions.
+description: Reference for guardrails.toml — input and output scanners, in-place masking, Jev semantic classification, Google Cloud Model Armor, observe (dry-run) mode, and per-scanner actions.
 ---
 
 Guardrails screen request and response text across every lane using in-process deterministic
-scanners from [`llm-guard`](https://crates.io/crates/llm-guard) and optional semantic
-classification via TypeSafe System One (Jev). Use them to block or redact prompt injection,
-leaked credentials, personal data (PII), tenant-isolation bypasses, data exfiltration patterns,
-or oversized inputs before they reach a model — or run them in **observe (dry-run) mode** to
-log and measure what they would have caught without blocking live traffic.
+scanners from [`llm-guard`](https://crates.io/crates/llm-guard), optional semantic
+classification via TypeSafe System One (Jev), and optional managed safety screening via
+**Google Cloud Model Armor** (`:sanitizeUserPrompt` and `:sanitizeModelResponse`). Use them to
+block or redact prompt injection, leaked credentials, personal data (PII / SDP), malicious URIs,
+tenant-isolation bypasses, data exfiltration patterns, or oversized inputs before they reach a
+model — or run them in **observe (dry-run) mode** to log and measure what they would have caught
+without blocking live traffic.
 
 The gateway reads policies from `SYNAPSE_GUARDRAILS_PATH` (default `config/guardrails.toml`)
 at startup. The file is required unless `SYNAPSE_GUARDRAILS=optional`; with `optional` and no
@@ -19,18 +21,21 @@ refuses to start.
 
 ## How guardrails work
 
-A policy can combine three independent mechanisms in a single pipeline:
+A policy can combine four independent mechanisms in a single pipeline:
 
 1. **Input span scanners (`scanners`)** — fast, deterministic, in-process regex and Aho-Corasick
    scanners that inspect extracted request text segments and can **block**, **mask** (`[REDACTED:<scanner>]` in place), or **log** matches.
 2. **Semantic classifier (`classifier`)** — optional TypeSafe Jev `noul` questions that score the
    post-mask input from `0.0` to `1.0` when no span scanner blocked.
-3. **Output span scanners (`output_scanners`)** — deterministic scanners that screen assistant
-   replies on buffered and streaming chat completions (using a sliding character holdback window
-   on streams).
+3. **Google Cloud Model Armor (`model_armor`)** — optional managed v1 REST callouts to
+   `:sanitizeUserPrompt` (after local input scanners and Jev classifier) and
+   `:sanitizeModelResponse` (after local `output_scanners`), supporting blocking and Sensitive
+   Data Protection (`sdp`) in-place de-identification.
+4. **Output span scanners (`output_scanners`)** — deterministic scanners that screen assistant,
+   A2A, and MCP tool outputs (using a sliding character holdback window on streamed chat replies).
 
 ```text
-Incoming request (chat / passthrough / embeddings / jev)
+Incoming request (chat / passthrough / embeddings / jev / a2a / mcp)
   │
   ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -41,7 +46,7 @@ Incoming request (chat / passthrough / embeddings / jev)
 └───────────────┬───────────────────────────────┬─────────────────────────┘
                 │ Effect::Block                 │ No blocker
                 ▼                               ▼
-     400 content_blocked             Apply Effect::Mask spans in place
+     400 / JSON-RPC -32001           Apply Effect::Mask spans in place
      + WARN synapse::guard           (unless mode = "observe")
      + ledger row (status="blocked")            │
                                                 ▼
@@ -53,14 +58,23 @@ Incoming request (chat / passthrough / embeddings / jev)
 └───────────────┬───────────────────────────────┬─────────────────────────┘
                 │ Effect::Block                 │ Pass / Masked / Observe / Flag
                 ▼                               ▼
-     400 content_blocked             Forward request to route legs
+     400 / JSON-RPC -32001                      │
+     + WARN synapse::guard                      ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ 3. Google Cloud Model Armor — input (:sanitizeUserPrompt, optional)     │
+│    • Screens post-mask text via VertexAuth ADC                          │
+│    • Blocks model_armor.<filter> or masks SDP in place (sdp_action)     │
+└───────────────┬───────────────────────────────┬─────────────────────────┘
+                │ Match (block)                 │ Pass / SDP Masked / Observe
+                ▼                               ▼
+     400 / JSON-RPC -32001           Forward to upstream route / MCP / A2A
      + WARN synapse::guard                      │
                                                 ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ 3. Output span scanners (optional output_scanners on chat completions)  │
-│    • Buffered: scan full reply once; mask in place or filter content    │
-│    • Streaming: hold back output_holdback_chars; release clean prefix,  │
-│      mask crossing spans whole, or halt stream with content_filter      │
+│ 4. Output span scanners + Google Cloud Model Armor (:sanitizeModelResp) │
+│    • Buffered / MCP / A2A: local output_scanners → Model Armor output   │
+│    • Streamed Chat SSE: OutputGuard holdback → stream_chunk_chars       │
+│      coalesced Model Armor windows (zero unscreened tokens emitted)     │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -174,6 +188,7 @@ scanners = ["prompt_injection", "secrets", "pii", "isolation_bypass"]
 | `mode` | No | `"block"` | `"block"` (enforce blocks and masks) or `"observe"` (dry-run: never block or mutate, only log and record metrics). See [Modes](#modes). |
 | `action` | No | scanner severity | On a scanner table or classifier question: `"block"`, `"mask"`, or `"log"`. Overrides the scanner's default severity. See [Actions and masking](#actions-and-masking). |
 | `classifier` | No | — | TypeSafe Jev `noul` questions that score the input after span scanners pass. See [Classifier](#classifier). |
+| `model_armor` | No | — | Google Cloud Model Armor v1 configuration (`:sanitizeUserPrompt` and `:sanitizeModelResponse`). See [Google Cloud Model Armor](#google-cloud-model-armor). |
 | `output_scanners` | No | `[]` | Ordered list of scanners applied to assistant replies on chat completions, A2A responses on `POST /a2a/agents/{id}`, and MCP tool results on `/mcp/{server}`. See [Output scanning](#output-scanning). |
 | `output_holdback_chars` | No | `256` | Number of trailing characters held back while scanning a streamed chat reply (minimum `1`). |
 
@@ -222,8 +237,9 @@ exists, the lane is not scanned.
 
 Chat scanning runs after the route is found and before a Jev routing decision or any
 provider call. Passthrough and embedding scanning runs before the first leg, once per
-request: fallback legs are not scanned again. Responses are scanned only by a policy with
-`output_scanners`; see [Output scanning](#output-scanning).
+request: fallback legs are not scanned again. Responses are scanned by a policy with
+`output_scanners` or `model_armor` (`direction = "output"` or `"both"`); see
+[Output scanning](#output-scanning) and [Google Cloud Model Armor](#google-cloud-model-armor).
 
 A passthrough request whose model is a route alias uses that route's legs and policy. A
 request that names a model id is scanned under the policy of every route with a `vertex` leg
@@ -544,6 +560,88 @@ Key classifier behaviours:
 Every request under a policy with a classifier makes a Jev round trip: it adds latency and
 billed usage, and the (post-mask) request text is sent to TypeSafe's API.
 :::
+
+## Google Cloud Model Armor {#google-cloud-model-armor}
+
+`[guardrails.<name>.model_armor]` integrates Google Cloud **Model Armor** v1 REST endpoints
+(`:sanitizeUserPrompt` and `:sanitizeModelResponse`) natively into `GuardEngine`, reusing
+`VertexAuth` Application Default Credentials (`cloud-platform` OAuth 2.0 tokens) without any gRPC
+or OpenSSL dependency. `[guardrails.<name>.model_armor]` uses `deny_unknown_fields`, so misspelled
+keys fail fast at startup.
+
+```toml title="config/guardrails.toml"
+[guardrails.enterprise]
+mode = "block"
+scanners = [{ type = "secrets", action = "mask" }]
+output_scanners = [{ type = "secrets", action = "mask" }]
+
+[guardrails.enterprise.model_armor]
+template = "projects/my-gcp-project/locations/us-central1/templates/enterprise-safety"
+direction = "both"
+sdp_action = "mask"
+on_error = "block"
+timeout_ms = 5000
+stream_chunk_chars = 1024
+```
+
+| Key | Required | Default | Description |
+|---|---|---|---|
+| `template` | Yes | — | Either a short template ID (`"enterprise-safety"`, `[A-Za-z0-9._-]+`) or a full resource name (`"projects/<p>/locations/<l>/templates/<t>"`). |
+| `project` | Conditional | `VERTEX_PROJECT_ID` / `VERTEX_PROJECT` | GCP project ID. Required when `template` is a short ID and `VERTEX_PROJECT_ID` / `VERTEX_PROJECT` are unset; if `template` is a full resource name and `project` is also set, they must match. |
+| `location` | Conditional | `VERTEX_LOCATION` | Regional GCP location (for example `"us-central1"`). Model Armor templates are strictly regional: `location = "global"` (or falling back to `VERTEX_LOCATION=global`) is rejected at startup. |
+| `endpoint` | No | `"https://modelarmor.<location>.rep.googleapis.com"` | Optional base URL override (`http://` or `https://`, non-empty host, no userinfo, query, or fragment) for VPC-SC private endpoints or local testing. |
+| `direction` | No | `"both"` | `"input"` (`:sanitizeUserPrompt` only), `"output"` (`:sanitizeModelResponse` only), or `"both"`. |
+| `sdp_action` | No | `"block"` | `"block"` or `"mask"`. When `"mask"`, SDP-only matches with `deidentifyResult.data.text` rewrite text in place instead of blocking. |
+| `on_error` | No | `"allow"` | `"allow"` (keep local scanners' verdict and record `outcome = "model_armor_error"`) or `"block"` (fail closed in `mode = "block"` with `503` `guard_unavailable` / SSE `guard_unavailable` / JSON-RPC `-32002`). |
+| `timeout_ms` | No | `5000` | Per-RPC HTTP timeout in milliseconds (`1..=60000`, redirects disabled, `2 MiB` response cap). |
+| `stream_chunk_chars` | No | `1024` | Coalesced character window size (`>= 64`) before calling `:sanitizeModelResponse` on streamed Chat SSE replies. |
+
+### Pipeline composition and lanes {#model-armor-pipeline-composition}
+
+- **Input (`direction = "input"` or `"both"`)**: runs across **all 6 `GuardLane`s** (`chat`,
+  `passthrough`, `embeddings`, `jev`, `a2a`, `mcp`) **after** local `scanners` and any Jev
+  `classifier`. If a local span scanner or Jev classifier already blocked the request, Model Armor
+  is skipped. When local `action = "mask"` scanners redacted secrets or PII first, Model Armor
+  receives the post-mask text.
+- **Output (`direction = "output"` or `"both"`)**: runs **after** local `output_scanners` (if
+  unblocked) across:
+  - **Buffered Chat completions** (`POST /v1/chat/completions`, both assistant `content` and
+    `reasoning_content`),
+  - **Streamed Chat SSE** (`POST /v1/chat/completions` with `stream: true`), coalescing text
+    released by `OutputGuard` into windows of `stream_chunk_chars` (plus a final flush on stream
+    completion) and awaiting `:sanitizeModelResponse` **before** emitting any SSE delta downstream
+    so zero unscreened tokens ever reach the client (a blocking match or `on_error = "block"`
+    failure emits `finish_reason: "content_filter"` followed by a `content_blocked` or
+    `guard_unavailable` SSE error event and `[DONE]`; a blocked `reasoning_content` window drops
+    only the reasoning unless `on_error = "block"` fails),
+  - **A2A unary and streaming SSE** (`POST /a2a/agents/{id}`, screening each JSON-RPC `result`
+    frame asynchronously before forwarding; blocks emit `-32001` and `on_error = "block"` failures
+    return `503` / terminal SSE `-32002`),
+  - **Governed MCP `tools/call`** (`/mcp/{server}`, screening `CallToolResult` leaves; blocks
+    return `-32001` and `on_error = "block"` failures return `-32002`).
+
+### Filter verdicts and in-place SDP de-identification {#model-armor-verdicts-and-sdp}
+
+Model Armor evaluates `sanitizationResult.filterResults` and reports matched categories under the
+`model_armor.<filter>` namespace in block responses, `synapse::guard` logs, and
+`synapse_guard_matches_total`:
+
+- Built-in categories include `model_armor.pi_and_jailbreak`, `model_armor.rai`,
+  `model_armor.sdp`, `model_armor.malicious_uris`, `model_armor.csam`, and
+  `model_armor.virus_scan` (any other filter reporting `MATCH_FOUND` is reported as
+  `model_armor.<key>`, or `model_armor.policy` if top-level `filterMatchState == "MATCH_FOUND"`
+  without a sub-filter key).
+- **In-place SDP masking (`sdp_action = "mask"`)**: when `matched_filters == ["model_armor.sdp"]`
+  and `sdpFilterResult.deidentifyResult.data.text` is present:
+  - In `mode = "block"`: single-leaf segments are replaced directly with `data.text`; multi-leaf
+    segments with `2..=16` non-empty leaves sanitize each non-empty leaf individually so every leaf
+    receives its exact de-identified text without delimiter ambiguity (segments with `> 16`
+    non-empty leaves block safely as `model_armor.sdp` to bound RPC fan-out). Responses carry
+    `x-synapse-guard: masked` and record `synapse_model_armor_calls_total{outcome="masked"}`.
+  - If any non-SDP filter also matched, or `sdp_action = "block"`, or `deidentifyResult.data.text`
+    is absent, the match is treated as a block (`outcome = "match"`).
+- **Dry-run (`mode = "observe"`)**: never mutates text and never blocks or returns `503` on errors;
+  matches record `outcome = "observe"` in `synapse_guard_scans_total`.
 
 ## Output scanning
 
@@ -904,10 +1002,12 @@ can query blocked requests and classifier spend per tenant:
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `synapse_guard_scans_total` | Counter | `lane`, `direction`, `policy`, `outcome` | Scans by outcome: `pass`, `flag` (only warn/info or `action = "log"` matches), `masked`, `block`, `observe`, or `classifier_error` (the classifier gave no answer). |
-| `synapse_guard_matches_total` | Counter | `lane`, `direction`, `policy`, `scanner`, `severity` | Matches per scanner and severity. |
-| `synapse_guard_scan_duration_seconds` | Histogram | `lane`, `direction`, `policy` | Time spent running the policy's scanners and classifier. |
+| `synapse_guard_scans_total` | Counter | `lane`, `direction`, `policy`, `outcome` | Scans by outcome: `pass`, `flag` (only warn/info or `action = "log"` matches), `masked`, `block`, `observe`, `classifier_error` (the classifier gave no answer), or `model_armor_error` (Model Armor failed under `on_error = "allow"` or `mode = "observe"`). |
+| `synapse_guard_matches_total` | Counter | `lane`, `direction`, `policy`, `scanner`, `severity` | Matches per scanner (including `classifier.<q>` and `model_armor.<filter>`) and severity. |
+| `synapse_guard_scan_duration_seconds` | Histogram | `lane`, `direction`, `policy` | Time spent running the policy's scanners, classifier, and Model Armor checks. |
 | `synapse_guard_classifier_score` | Histogram | `policy`, `question` | Every classifier score, from 0 to 1. |
+| `synapse_model_armor_calls_total` | Counter | `policy`, `direction`, `outcome` | Model Armor v1 REST calls by `direction` (`input` or `output`) and `outcome` (`pass`, `match`, `masked`, or `error`). |
+| `synapse_model_armor_call_duration_seconds` | Histogram | `policy`, `direction` | Latency of individual `:sanitizeUserPrompt` and `:sanitizeModelResponse` calls. |
 
 `lane` is `chat`, `passthrough`, `embeddings`, `jev`, `a2a`, `mcp` or `write`. The gateway never emits
 `write`; it is for library users who guard content being written to storage. `direction` is `input`, or `output`

@@ -232,13 +232,71 @@ async fn list_harnesses(State(st): State<AppState>) -> impl IntoResponse {
     Json(json!({ "object": "list", "data": data }))
 }
 
+async fn evaluate_model_extension(
+    gateway: &Gateway,
+    ctx: RequestCtx,
+    request_id: &str,
+    operation: &str,
+    path: &str,
+    route: Option<String>,
+    headers: &HeaderMap,
+) -> Result<RequestCtx, GatewayError> {
+    use crate::extensions::{
+        ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict,
+    };
+    if !gateway.extensions().is_active_for(ExtensionSurface::Model) {
+        return Ok(ctx);
+    }
+    let ext_req = ExtensionRequest {
+        request_id,
+        surface: ExtensionSurface::Model,
+        operation,
+        method: "POST",
+        path,
+        default_tenant: &gateway.default_tenant,
+        target: ExtensionTarget {
+            route,
+            ..Default::default()
+        },
+        inbound_headers: headers,
+    };
+    match gateway
+        .extensions()
+        .evaluate(ctx, &ext_req, &gateway.metrics)
+        .await
+    {
+        ExtensionVerdict::Allow(mut updated) => {
+            updated.request_id = Some(request_id.to_string());
+            Ok(updated)
+        }
+        ExtensionVerdict::Deny { reason, .. } => Err(GatewayError::Forbidden(reason)),
+        ExtensionVerdict::Unavailable { extension } => {
+            Err(GatewayError::ExtensionUnavailable { extension })
+        }
+    }
+}
+
 async fn create_uhp_response(
     State(st): State<AppState>,
     auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
     headers: HeaderMap,
     Json(req): Json<UhpCreateRequest>,
 ) -> Result<Response, GatewayError> {
-    let (ctx, _request_id) = stamped_ctx(auth_ctx, &headers);
+    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let target_route = req
+        .harness_id()
+        .map(str::to_string)
+        .or_else(|| req.model.clone());
+    let ctx = evaluate_model_extension(
+        &st.gateway,
+        ctx,
+        &request_id,
+        "uhp_responses",
+        "/v1/responses",
+        target_route,
+        &headers,
+    )
+    .await?;
     let (body, routing) = st.gateway.uhp_response(req, &ctx).await?;
     Ok(with_harness_routing_headers(
         Json(body).into_response(),
@@ -277,6 +335,16 @@ async fn chat_completions(
     // Prefer an explicit message id for correlation when the client stamps
     // x-synapse-message; otherwise mint a UUID shared by ledger + response body.
     let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let ctx = evaluate_model_extension(
+        &st.gateway,
+        ctx,
+        &request_id,
+        "chat_completions",
+        "/v1/chat/completions",
+        Some(req.model.clone()),
+        &headers,
+    )
+    .await?;
 
     if req.stream == Some(true) {
         let stream = st.gateway.chat_stream(req, &ctx).await?;
@@ -319,7 +387,17 @@ async fn embeddings(
     headers: HeaderMap,
     Json(req): Json<crate::embeddings::EmbeddingRequest>,
 ) -> Result<Response, GatewayError> {
-    let ctx = extract_ctx(auth_ctx, &headers);
+    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let ctx = evaluate_model_extension(
+        &st.gateway,
+        ctx,
+        &request_id,
+        "embeddings",
+        "/v1/embeddings",
+        Some(req.model.clone()),
+        &headers,
+    )
+    .await?;
     let (resp, decision) = st.gateway.embed_routed(req, ctx).await?;
     Ok(with_guard_header(Json(resp).into_response(), &decision))
 }
@@ -339,6 +417,7 @@ fn with_guard_header(mut resp: Response, d: &crate::guard::GuardDecision) -> Res
 async fn gemini_passthrough(
     state: State<AppState>,
     auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    uri: axum::http::Uri,
     model_action: axum::extract::Path<String>,
     query: axum::extract::RawQuery,
     headers: HeaderMap,
@@ -348,7 +427,7 @@ async fn gemini_passthrough(
         Ok(body) => body,
         Err(rejection) => return gemini_error(GatewayError::BadRequest(rejection.body_text())),
     };
-    forward_gemini(state, auth_ctx, model_action, query, headers, body)
+    forward_gemini(state, auth_ctx, uri, model_action, query, headers, body)
         .await
         .unwrap_or_else(gemini_error)
 }
@@ -468,20 +547,12 @@ fn check_model_action(model: &str, action: &str) -> Result<(), GatewayError> {
 async fn forward_gemini(
     State(st): State<AppState>,
     auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
+    uri: axum::http::Uri,
     axum::extract::Path(model_action): axum::extract::Path<String>,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
     headers: HeaderMap,
     Json(mut body): Json<serde_json::Value>,
 ) -> Result<Response, GatewayError> {
-    let provider = st
-        .gateway
-        .vertex_native
-        .as_ref()
-        .ok_or_else(|| {
-            GatewayError::BadRequest("gemini passthrough requires the native vertex lane".into())
-        })?
-        .clone();
-
     let (model, action) = model_action.rsplit_once(':').ok_or_else(|| {
         GatewayError::BadRequest(format!(
             "expected models/{{model}}:{{action}}, got '{model_action}'"
@@ -493,6 +564,28 @@ async fn forward_gemini(
     let metered = action == "generateContent" || streaming;
 
     let chain = st.gateway.routes.vertex_fallback_chain(model);
+    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let route_name = chain.route.as_deref().unwrap_or(model);
+    let ctx = evaluate_model_extension(
+        &st.gateway,
+        ctx,
+        &request_id,
+        action,
+        uri.path(),
+        Some(route_name.to_string()),
+        &headers,
+    )
+    .await?;
+
+    let provider = st
+        .gateway
+        .vertex_native
+        .as_ref()
+        .ok_or_else(|| {
+            GatewayError::BadRequest("gemini passthrough requires the native vertex lane".into())
+        })?
+        .clone();
+
     if chain.route.is_none()
         && st.gateway.passthrough_models == crate::config::PassthroughModels::Routed
     {
@@ -504,8 +597,6 @@ async fn forward_gemini(
         )));
     };
 
-    let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
-    let route_name = chain.route.as_deref().unwrap_or(model);
     let decision = if NON_CONTENT_ACTIONS.contains(&action) {
         crate::guard::GuardDecision::default()
     } else {
@@ -755,17 +846,6 @@ async fn jev_passthrough(
     headers: HeaderMap,
     Json(mut body): Json<serde_json::Value>,
 ) -> Result<Response, GatewayError> {
-    let provider = st
-        .gateway
-        .jev_native
-        .as_ref()
-        .ok_or_else(|| {
-            GatewayError::BadRequest(
-                "jev passthrough requires TYPESAFE_API_KEY to be configured".into(),
-            )
-        })?
-        .clone();
-
     if !body.is_object() {
         return Err(GatewayError::BadRequest(
             "expected a JSON object body".into(),
@@ -779,6 +859,26 @@ async fn jev_passthrough(
         .unwrap_or(crate::jev_native::DEFAULT_MODEL)
         .to_string();
     let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
+    let ctx = evaluate_model_extension(
+        &st.gateway,
+        ctx,
+        &request_id,
+        "jev_passthrough",
+        "/typesafe/v1/systemone",
+        Some(model.clone()),
+        &headers,
+    )
+    .await?;
+    let provider = st
+        .gateway
+        .jev_native
+        .as_ref()
+        .ok_or_else(|| {
+            GatewayError::BadRequest(
+                "jev passthrough requires TYPESAFE_API_KEY to be configured".into(),
+            )
+        })?
+        .clone();
     let decision = st
         .gateway
         .guard_lane(
@@ -1092,6 +1192,16 @@ fn sse_body(
             Ok(it) => {
                 let json = stream_item_to_sse_json(&it, &request_id, &model);
                 Ok(Event::default().data(json.to_string()))
+            }
+            Err(crate::routing::executor::LegError::GuardUnavailable { policy }) => {
+                let err = json!({
+                    "error": {
+                        "type": "guard_unavailable",
+                        "message": format!("Guardrail policy '{policy}' is unavailable"),
+                        "code": "guard_unavailable"
+                    }
+                });
+                Ok(Event::default().data(err.to_string()))
             }
             Err(e) => {
                 let err = json!({

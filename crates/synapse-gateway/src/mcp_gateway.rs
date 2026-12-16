@@ -42,6 +42,7 @@ use tower::Service;
 
 use crate::auth::{AuthenticatedCtx, TlsConnectionMarker};
 use crate::error::GatewayError;
+use crate::extensions::{ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict};
 use crate::gateway::{Gateway, RequestCtx};
 use crate::guard::leaves::{mcp_argument_leaves, mcp_call_result_leaves};
 use crate::guard::GuardLane;
@@ -505,9 +506,9 @@ async fn list_mcp_servers(
     uri: Uri,
     extensions: Extensions,
 ) -> Result<Json<McpServerCatalog>, StatusCode> {
-    let (mut ctx, _request_id) = stamped_ctx(auth_ctx, &headers);
+    let (mut ctx, request_id) = stamped_ctx(auth_ctx, &headers);
     ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
-    let tenant = ctx
+    let mut tenant = ctx
         .tenant
         .as_deref()
         .unwrap_or(&state.gateway.default_tenant)
@@ -519,6 +520,41 @@ async fn list_mcp_servers(
         &uri,
         &extensions,
     )?;
+
+    if state
+        .gateway
+        .extensions()
+        .is_active_for(ExtensionSurface::Mcp)
+    {
+        let ext_req = ExtensionRequest {
+            request_id: &request_id,
+            surface: ExtensionSurface::Mcp,
+            operation: "list_servers",
+            method: "GET",
+            path: "/mcp/servers",
+            default_tenant: &state.gateway.default_tenant,
+            target: ExtensionTarget::default(),
+            inbound_headers: &headers,
+        };
+        match state
+            .gateway
+            .extensions()
+            .evaluate(ctx, &ext_req, &state.gateway.metrics)
+            .await
+        {
+            ExtensionVerdict::Allow(mut updated_ctx) => {
+                updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                tenant = updated_ctx
+                    .tenant
+                    .as_deref()
+                    .unwrap_or(&state.gateway.default_tenant)
+                    .to_string();
+                ctx = updated_ctx;
+            }
+            ExtensionVerdict::Deny { .. } => return Err(StatusCode::FORBIDDEN),
+            ExtensionVerdict::Unavailable { .. } => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
 
     let policy = state.gateway.access_policy();
     let servers = state
@@ -863,6 +899,7 @@ struct McpRequestMeta {
     ctx: RequestCtx,
     tenant: String,
     request_id: String,
+    headers: HeaderMap,
 }
 
 fn extract_request_meta(
@@ -909,6 +946,7 @@ fn extract_request_meta(
         ctx,
         tenant,
         request_id,
+        headers: parts.headers.clone(),
     })
 }
 
@@ -978,7 +1016,7 @@ impl ServerHandler for GatewayMcpHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let started = Instant::now();
-        let meta = extract_request_meta(&self.gateway, &context)?;
+        let mut meta = extract_request_meta(&self.gateway, &context)?;
         let access_policy = self.gateway.access_policy();
 
         if access_policy.is_enforcing() {
@@ -997,6 +1035,65 @@ impl ServerHandler for GatewayMcpHandler {
                 ));
             }
             self.gateway.metrics.rbac_decision("mcp", "allow");
+        }
+
+        if self
+            .gateway
+            .extensions()
+            .is_active_for(ExtensionSurface::Mcp)
+        {
+            let req_path = format!("/mcp/{}", meta.server);
+            let ext_req = ExtensionRequest {
+                request_id: &meta.request_id,
+                surface: ExtensionSurface::Mcp,
+                operation: "tools/list",
+                method: "POST",
+                path: &req_path,
+                default_tenant: &self.gateway.default_tenant,
+                target: ExtensionTarget {
+                    server: Some(meta.server.clone()),
+                    ..Default::default()
+                },
+                inbound_headers: &meta.headers,
+            };
+            match self
+                .gateway
+                .extensions()
+                .evaluate(meta.ctx.clone(), &ext_req, &self.gateway.metrics)
+                .await
+            {
+                ExtensionVerdict::Allow(mut updated_ctx) => {
+                    updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                    meta.tenant = updated_ctx
+                        .tenant
+                        .as_deref()
+                        .unwrap_or(&self.gateway.default_tenant)
+                        .to_string();
+                    meta.ctx = updated_ctx;
+                }
+                ExtensionVerdict::Deny { reason, .. } => {
+                    self.gateway.metrics.mcp_request(
+                        &meta.server,
+                        "_list",
+                        "denied",
+                        started.elapsed().as_secs_f64(),
+                    );
+                    return Err(McpError::new(ErrorCode(-32003), reason, None));
+                }
+                ExtensionVerdict::Unavailable { extension } => {
+                    self.gateway.metrics.mcp_request(
+                        &meta.server,
+                        "_list",
+                        "upstream_error",
+                        started.elapsed().as_secs_f64(),
+                    );
+                    return Err(McpError::new(
+                        ErrorCode(-32002),
+                        format!("Service extension '{extension}' unavailable"),
+                        None,
+                    ));
+                }
+            }
         }
 
         let Some(upstream) = self.registry.get(&meta.server) else {
@@ -1098,7 +1195,7 @@ impl ServerHandler for GatewayMcpHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let started = Instant::now();
-        let meta = extract_request_meta(&self.gateway, &context)?;
+        let mut meta = extract_request_meta(&self.gateway, &context)?;
         let tool = request.name.to_string();
 
         if tool.trim().is_empty()
@@ -1142,6 +1239,84 @@ impl ServerHandler for GatewayMcpHandler {
                 ));
             }
             self.gateway.metrics.rbac_decision("mcp", "allow");
+        }
+
+        if self
+            .gateway
+            .extensions()
+            .is_active_for(ExtensionSurface::Mcp)
+        {
+            let req_path = format!("/mcp/{}", meta.server);
+            let ext_req = ExtensionRequest {
+                request_id: &meta.request_id,
+                surface: ExtensionSurface::Mcp,
+                operation: "tools/call",
+                method: "POST",
+                path: &req_path,
+                default_tenant: &self.gateway.default_tenant,
+                target: ExtensionTarget {
+                    server: Some(meta.server.clone()),
+                    tool: Some(tool.clone()),
+                    ..Default::default()
+                },
+                inbound_headers: &meta.headers,
+            };
+            match self
+                .gateway
+                .extensions()
+                .evaluate(meta.ctx.clone(), &ext_req, &self.gateway.metrics)
+                .await
+            {
+                ExtensionVerdict::Allow(mut updated_ctx) => {
+                    updated_ctx.tenant = updated_ctx.tenant.filter(|s| !s.is_empty());
+                    meta.tenant = updated_ctx
+                        .tenant
+                        .as_deref()
+                        .unwrap_or(&self.gateway.default_tenant)
+                        .to_string();
+                    meta.ctx = updated_ctx;
+                }
+                ExtensionVerdict::Deny { reason, .. } => {
+                    self.gateway.metrics.mcp_request(
+                        &meta.server,
+                        &tool,
+                        "denied",
+                        started.elapsed().as_secs_f64(),
+                    );
+                    enqueue_mcp_usage(
+                        &self.gateway,
+                        &meta.ctx,
+                        &meta.tenant,
+                        &meta.server,
+                        &tool,
+                        &meta.request_id,
+                        "denied",
+                    );
+                    return Err(McpError::new(ErrorCode(-32003), reason, None));
+                }
+                ExtensionVerdict::Unavailable { extension } => {
+                    self.gateway.metrics.mcp_request(
+                        &meta.server,
+                        &tool,
+                        "upstream_error",
+                        started.elapsed().as_secs_f64(),
+                    );
+                    enqueue_mcp_usage(
+                        &self.gateway,
+                        &meta.ctx,
+                        &meta.tenant,
+                        &meta.server,
+                        &tool,
+                        &meta.request_id,
+                        "error",
+                    );
+                    return Err(McpError::new(
+                        ErrorCode(-32002),
+                        format!("Service extension '{extension}' unavailable"),
+                        None,
+                    ));
+                }
+            }
         }
 
         // Step 2 — Resolve server & run Input Guardrails (`GuardLane::Mcp`).
@@ -1340,11 +1515,65 @@ impl ServerHandler for GatewayMcpHandler {
         // Step 4 — Output Guardrails (`GuardLane::Mcp`).
         if self.gateway.guard.has_output(policy) {
             let scan_started = Instant::now();
-            let scan = self.gateway.guard.screen_output_segments(
-                policy,
-                GuardLane::Mcp,
-                mcp_call_result_leaves(&mut result),
-            );
+            let scan = match self
+                .gateway
+                .guard
+                .screen_output_segments_async(
+                    policy,
+                    GuardLane::Mcp,
+                    mcp_call_result_leaves(&mut result),
+                )
+                .await
+            {
+                Ok(scan) => scan,
+                Err(GatewayError::GuardUnavailable { policy }) => {
+                    self.gateway.guard.record_lane_output_scan(
+                        &policy,
+                        GuardLane::Mcp,
+                        "model_armor_error",
+                        scan_started.elapsed().as_secs_f64(),
+                        &[],
+                    );
+                    self.gateway.metrics.mcp_request(
+                        &meta.server,
+                        &tool,
+                        "blocked",
+                        started.elapsed().as_secs_f64(),
+                    );
+                    enqueue_mcp_usage(
+                        &self.gateway,
+                        &meta.ctx,
+                        &meta.tenant,
+                        &meta.server,
+                        &tool,
+                        &meta.request_id,
+                        "error",
+                    );
+                    return Err(McpError::new(
+                        ErrorCode(-32002),
+                        format!("Guardrail policy '{policy}' unavailable"),
+                        None,
+                    ));
+                }
+                Err(_) => {
+                    self.gateway.metrics.mcp_request(
+                        &meta.server,
+                        &tool,
+                        "blocked",
+                        started.elapsed().as_secs_f64(),
+                    );
+                    enqueue_mcp_usage(
+                        &self.gateway,
+                        &meta.ctx,
+                        &meta.tenant,
+                        &meta.server,
+                        &tool,
+                        &meta.request_id,
+                        "error",
+                    );
+                    return Err(McpError::internal_error("Internal guardrail error", None));
+                }
+            };
             self.gateway.guard.record_lane_output_scan(
                 policy,
                 GuardLane::Mcp,

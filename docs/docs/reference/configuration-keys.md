@@ -9,9 +9,9 @@ This page lists every key the gateway reads from its TOML files, on one page for
 how they combine; each section below links to its page.
 
 The gateway reads every file once at startup; restart it to apply a change. Except in
-`access_policy.toml` (which uses `deny_unknown_fields` and rejects unknown keys at startup), keys
-the gateway doesn't know are ignored without an error, so a misspelled optional key silently has
-no effect.
+`access_policy.toml`, `extensions.toml`, and `[guardrails.<name>.model_armor]` (which use
+`deny_unknown_fields` and reject unknown keys at startup), keys the gateway doesn't know are
+ignored without an error, so a misspelled optional key silently has no effect.
 
 ## Files
 
@@ -24,6 +24,7 @@ no effect.
 | `a2a.toml` | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | The A2A registry starts empty. |
 | `mcp.toml` | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | The MCP registry starts empty. |
 | `access_policy.toml` | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Permissive under `SYNAPSE_ACCESS_POLICY_MODE=optional` (default) or `disabled`; refuses to start under `required`. |
+| `extensions.toml` | `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | Runs without extensions under `SYNAPSE_EXTENSIONS_MODE=optional` (default) or `disabled`; refuses to start under `required` (and fails closed on broken symlinks, directories, or permission errors). |
 
 A file that exists but doesn't parse, or fails validation, stops the gateway at startup with a
 message naming the problem. Environment variables are listed in
@@ -117,6 +118,7 @@ Named guardrail policies. See [Guardrails policy](../configuration/guardrails-po
 | `scanners` | array | Yes | — | Input scanner names, or scanner tables. Use `[]` for no input span scanning. |
 | `mode` | string | No | `"block"` | `"block"` (enforce blocks and masks) or `"observe"` (dry-run). |
 | `classifier` | table | No | — | TypeSafe Jev `noul` classifier table. See [Classifier](#guardrailsnameclassifier). |
+| `model_armor` | table | No | — | Google Cloud Model Armor v1 sanitization table. See [Model Armor](#guardrailsnamemodel_armor). |
 | `output_scanners` | array | No | `[]` | Output scanner names or tables applied to assistant replies on chat completions, A2A responses on `POST /a2a/agents/{id}`, and MCP tool results on `/mcp/{server}`. |
 | `output_holdback_chars` | integer | No | `256` | Characters held back while scanning streamed chat replies (minimum `1`). |
 
@@ -145,6 +147,23 @@ A scanner is a bare name, such as `"secrets"`, or a table:
 
 See [Scanners](../configuration/guardrails-policy.md#scanners) and
 [Classifier](../configuration/guardrails-policy.md#classifier).
+
+### `[guardrails.<name>.model_armor]` {#guardrailsnamemodel_armor}
+
+Uses `deny_unknown_fields`: unknown keys stop startup. See
+[Google Cloud Model Armor](../configuration/guardrails-policy.md#google-cloud-model-armor).
+
+| Key | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `template` | string | Yes | — | Short template ID (`[A-Za-z0-9._-]+`) or full `"projects/<p>/locations/<l>/templates/<t>"` resource name. |
+| `project` | string | Conditional | `VERTEX_PROJECT_ID` / `VERTEX_PROJECT` | GCP project ID when `template` is a short ID (if also set alongside a full resource name, must match). |
+| `location` | string | Conditional | `VERTEX_LOCATION` | Regional GCP location (`!= "global"`). |
+| `endpoint` | string | No | `"https://modelarmor.<location>.rep.googleapis.com"` | Base `http://` or `https://` endpoint URL override (non-empty host, no userinfo, query, or fragment). |
+| `direction` | string | No | `"both"` | `"input"`, `"output"`, or `"both"`. |
+| `sdp_action` | string | No | `"block"` | `"block"` or `"mask"` (applies SDP `deidentifyResult.data.text` in place when only SDP matched). |
+| `on_error` | string | No | `"allow"` | `"allow"` or `"block"` (`503` `guard_unavailable` / SSE `guard_unavailable` / JSON-RPC `-32002` in `block` mode). |
+| `timeout_ms` | integer | No | `5000` | Per-RPC HTTP timeout in milliseconds (`1..=60000`). |
+| `stream_chunk_chars` | integer | No | `1024` | Coalesced character window size (`>= 64`) on streamed Chat SSE output. |
 
 ## `ai_task_types.toml`
 
@@ -248,4 +267,36 @@ a2a_agents = ["invoice-agent"]
 name = "deny-destructive-tools"
 effect = "deny"
 mcp = [{ server = "*", tools = ["delete_*", "drop_*"] }]
+```
+
+## `extensions.toml` {#extensionstoml}
+
+External synchronous policy callouts (`webhook` JSON v1.0 and Envoy HTTP `ext_authz`) evaluated
+across Model, MCP, and A2A surfaces. Uses `deny_unknown_fields`, so unknown keys stop startup. See
+[Service extensions](../configuration/service-extensions.md).
+
+### `[[extensions]]` {#extensions}
+
+| Key | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `name` | string | Yes | — | Unique extension identifier (`1..=128` ASCII `[A-Za-z0-9._-]` bytes, not `.` or `..`). |
+| `mode` | string | No | `"webhook"` | `"webhook"` or `"envoy_http"`. |
+| `url` | string | Yes | — | `http://` or `https://` callout URL (non-empty host, no userinfo/fragment; redirects disabled). |
+| `surfaces` | array of strings | Yes | — | Non-empty subset of `["model", "mcp", "a2a"]`. |
+| `timeout_ms` | integer | No | `1000` | Per-callout timeout in milliseconds (`1..=60000`). |
+| `on_error` | string | No | `"deny"` | `"deny"` (`503` `extension_unavailable` / JSON-RPC `-32002`) or `"allow"` (proceed + warn). |
+| `allow_context_override` | boolean | No | `false` | Permits overriding `tenant`, `workspace`, and `user` on `RequestCtx` (`agent_id` and `scopes` are never overridden). |
+| `forward_headers` | array of strings | No | `[]` | Allowlisted inbound request headers forwarded to the extension (rejects `authorization`, `proxy-authorization`, `dpop`, `cookie`, `set-cookie`, and hop-by-hop headers). |
+| `headers` | table | No | `{}` | Static outbound HTTP headers with `${ENV_VAR}` expansion (`$${LITERAL}` escape; redacted in `Debug`; rejects reserved `x-synapse-*`, `x-forwarded-*`, and `x-request-id` headers). |
+
+```toml title="config/extensions.toml"
+[[extensions]]
+name = "opa-agent-policy"
+mode = "webhook"
+url = "https://opa.internal/v1/synapse"
+surfaces = ["model", "mcp", "a2a"]
+timeout_ms = 1000
+on_error = "deny"
+allow_context_override = false
+headers = { Authorization = "Bearer ${OPA_TOKEN}" }
 ```

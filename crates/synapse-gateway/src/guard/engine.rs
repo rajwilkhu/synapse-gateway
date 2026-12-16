@@ -11,13 +11,15 @@ use llm_guard::{Pipeline, PipelineMode, Severity};
 
 use crate::error::GatewayError;
 use crate::jev_native::JevNativeProvider;
+use crate::providers::vertex_auth::VertexAuth;
 use crate::routing::table::RouteTable;
 use crate::telemetry::GatewayMetrics;
 
 use super::classifier::{Classifier, Scored};
 use super::leaves::{joined, Segment, SEPARATOR};
 use super::mask::{self, effect, outcome_label, Effect, MaskSpan};
-use super::policy::{Action, GuardrailsConfig, OnError, PolicyMode, ScannerSpec};
+use super::model_armor::ModelArmor;
+use super::policy::{Action, GuardrailsConfig, OnError, PolicyMode, ScannerSpec, SdpAction};
 use super::scanners::{build_scanners, BoxedScanner};
 
 /// The gateway surface a scan runs for; recorded as the `lane` metric label.
@@ -90,6 +92,9 @@ struct CompiledPolicy {
     /// The policy config sets a classifier.
     wants_classifier: bool,
     classifier: Option<Classifier>,
+    /// The policy config sets Google Cloud Model Armor.
+    wants_model_armor: bool,
+    model_armor: Option<ModelArmor>,
     output: Option<CompiledScanners>,
     holdback: usize,
 }
@@ -115,6 +120,7 @@ pub struct OutputScan {
     pub blockers: Vec<String>,
     pub matched: Vec<String>,
     pub outcome: &'static str,
+    pub masked: bool,
 }
 
 #[derive(Default)]
@@ -163,6 +169,8 @@ impl GuardEngine {
                         input: CompiledScanners::compile(name, &p.scanners)?,
                         wants_classifier: p.classifier.is_some(),
                         classifier: None,
+                        wants_model_armor: p.model_armor.is_some(),
+                        model_armor: None,
                         output: (!p.output_scanners.is_empty())
                             .then(|| CompiledScanners::compile(name, &p.output_scanners))
                             .transpose()?,
@@ -207,6 +215,45 @@ impl GuardEngine {
             .map(|(name, _)| name.as_str())
     }
 
+    /// Build each policy's Google Cloud Model Armor client.
+    pub fn with_model_armor(
+        mut self,
+        cfg: &GuardrailsConfig,
+        auth: Option<Arc<VertexAuth>>,
+        default_project: Option<&str>,
+        default_location: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let mut names: Vec<&String> = cfg.guardrails.keys().collect();
+        names.sort_unstable();
+        for name in names {
+            let Some(p) = cfg.guardrails.get(name) else {
+                continue;
+            };
+            let Some(ma_cfg) = &p.model_armor else {
+                continue;
+            };
+            let auth = auth.clone().with_context(|| {
+                format!(
+                    "policy '{name}': model_armor requires Google Cloud authentication (VertexAuth)"
+                )
+            })?;
+            let ma = ModelArmor::new(name, ma_cfg, auth, default_project, default_location)?;
+            if let Some(compiled) = self.policies.get_mut(name) {
+                compiled.model_armor = Some(ma);
+            }
+        }
+        Ok(self)
+    }
+
+    /// A policy whose config sets `model_armor` that `with_model_armor` never built.
+    pub fn unwired_model_armor(&self) -> Option<&str> {
+        self.policies
+            .iter()
+            .filter(|(_, p)| p.wants_model_armor && p.model_armor.is_none())
+            .map(|(name, _)| name.as_str())
+            .min()
+    }
+
     /// The route `policy`'s classifier calls, when it has one.
     pub fn classifier_route(&self, policy: &str) -> Option<&str> {
         self.policies
@@ -243,6 +290,11 @@ impl GuardEngine {
             };
         };
         let started = Instant::now();
+        let input_ma = policy
+            .model_armor
+            .as_ref()
+            .filter(|ma| ma.direction().applies_to_input());
+        let original_snapshots = input_ma.is_some().then(|| snapshot_segments(&segments));
         let mut verdict = segments
             .iter_mut()
             .map(|leaves| {
@@ -272,6 +324,9 @@ impl GuardEngine {
                         classifier_error = true
                     }
                     (OnError::Block, PolicyMode::Block) => {
+                        if let Some(snaps) = &original_snapshots {
+                            restore_segments(&mut segments, snaps);
+                        }
                         self.metrics.guard_scan(
                             policy_name,
                             lane.label(),
@@ -289,9 +344,60 @@ impl GuardEngine {
                 },
             }
         }
-        let outcome = match classifier_error {
-            true => "classifier_error",
-            false => outcome_label(&verdict.wanted, &verdict.effects),
+        let mut model_armor_error = false;
+        if let (true, Some(ma)) = (verdict.blockers.is_empty(), input_ma) {
+            let has_non_empty = segments.iter().any(|seg| seg.iter().any(|l| !l.is_empty()));
+            let text = verdict.classified.join(SEPARATOR);
+            if has_non_empty && !text.is_empty() {
+                match self
+                    .run_model_armor(
+                        policy_name,
+                        lane,
+                        "input",
+                        policy.mode,
+                        ma,
+                        &text,
+                        &mut segments,
+                        &mut verdict,
+                    )
+                    .await
+                {
+                    ModelArmorStep::Ok => {}
+                    ModelArmorStep::SoftError => model_armor_error = true,
+                    ModelArmorStep::Unavailable => {
+                        if let Some(snaps) = &original_snapshots {
+                            restore_segments(&mut segments, snaps);
+                        }
+                        self.metrics.guard_scan(
+                            policy_name,
+                            lane.label(),
+                            "input",
+                            "model_armor_error",
+                            started.elapsed().as_secs_f64(),
+                        );
+                        return Screened {
+                            classifier: scored,
+                            outcome: Err(GatewayError::GuardUnavailable {
+                                policy: policy_name.to_string(),
+                            }),
+                        };
+                    }
+                }
+            }
+        }
+        if !verdict.blockers.is_empty() {
+            if let Some(snaps) = &original_snapshots {
+                restore_segments(&mut segments, snaps);
+            }
+        }
+        let outcome = if !verdict.blockers.is_empty() {
+            "block"
+        } else if classifier_error {
+            "classifier_error"
+        } else if model_armor_error {
+            "model_armor_error"
+        } else {
+            outcome_label(&verdict.wanted, &verdict.effects)
         };
         self.metrics.guard_scan(
             policy_name,
@@ -343,9 +449,33 @@ impl GuardEngine {
     }
 
     pub fn has_output(&self, policy: &str) -> bool {
+        self.policies.get(policy).is_some_and(|p| {
+            p.output.is_some()
+                || p.model_armor
+                    .as_ref()
+                    .is_some_and(|ma| ma.direction().applies_to_output())
+        })
+    }
+
+    pub fn has_local_output(&self, policy: &str) -> bool {
         self.policies
             .get(policy)
             .is_some_and(|p| p.output.is_some())
+    }
+
+    pub fn has_output_model_armor(&self, policy: &str) -> bool {
+        self.policies.get(policy).is_some_and(|p| {
+            p.model_armor
+                .as_ref()
+                .is_some_and(|ma| ma.direction().applies_to_output())
+        })
+    }
+
+    pub fn model_armor_stream_chunk_chars(&self, policy: &str) -> usize {
+        self.policies
+            .get(policy)
+            .and_then(|p| p.model_armor.as_ref())
+            .map_or(1024, ModelArmor::stream_chunk_chars)
     }
 
     pub fn holdback(&self, policy: &str) -> usize {
@@ -409,6 +539,7 @@ impl GuardEngine {
             outcome: outcome_label(&v.wanted, &v.effects),
             blockers: v.blockers,
             matched: sorted_dedup(v.matched),
+            masked: v.masked,
         };
         (scan, released)
     }
@@ -444,6 +575,7 @@ impl GuardEngine {
                 policy.mode,
                 leaves,
                 usize::MAX,
+                false,
             );
             pending.push(spans);
             v = v.merge(seg_v);
@@ -452,6 +584,7 @@ impl GuardEngine {
             for (leaves, spans) in segments.iter_mut().zip(pending) {
                 if !spans.is_empty() {
                     mask::apply(leaves, &spans);
+                    v.masked = true;
                 }
             }
         }
@@ -459,7 +592,226 @@ impl GuardEngine {
             outcome: outcome_label(&v.wanted, &v.effects),
             blockers: sorted_dedup(v.blockers),
             matched: sorted_dedup(v.matched),
+            masked: v.masked,
         }
+    }
+
+    /// Async output screening across arbitrary text segments: runs fast local
+    /// `output_scanners` first and, when unblocked, screens through Google
+    /// Cloud Model Armor `:sanitizeModelResponse`.
+    pub async fn screen_output_segments_async(
+        &self,
+        policy_name: &str,
+        lane: GuardLane,
+        mut segments: Vec<Segment<'_>>,
+    ) -> Result<OutputScan, GatewayError> {
+        let Some(policy) = self.policies.get(policy_name) else {
+            return Ok(OutputScan {
+                outcome: "pass",
+                ..OutputScan::default()
+            });
+        };
+        let output_ma = policy
+            .model_armor
+            .as_ref()
+            .filter(|ma| ma.direction().applies_to_output());
+        if policy.output.is_none() && output_ma.is_none() {
+            return Ok(OutputScan {
+                outcome: "pass",
+                ..OutputScan::default()
+            });
+        }
+
+        let original_snapshots = output_ma.is_some().then(|| snapshot_segments(&segments));
+        let mut v = SegmentVerdict::default();
+
+        if let Some(scanners) = &policy.output {
+            let mut pending = Vec::with_capacity(segments.len());
+            for leaves in &segments {
+                let (seg_v, spans) = self.scan_segment_deferred(
+                    policy_name,
+                    lane,
+                    "output",
+                    scanners,
+                    policy.mode,
+                    leaves,
+                    usize::MAX,
+                    output_ma.is_some(),
+                );
+                pending.push(spans);
+                v = v.merge(seg_v);
+            }
+            if !v.blockers.is_empty() {
+                return Ok(OutputScan {
+                    outcome: "block",
+                    blockers: sorted_dedup(v.blockers),
+                    matched: sorted_dedup(v.matched),
+                    masked: false,
+                });
+            }
+            for (leaves, spans) in segments.iter_mut().zip(pending) {
+                if !spans.is_empty() {
+                    mask::apply(leaves, &spans);
+                    v.masked = true;
+                }
+            }
+        }
+
+        let mut model_armor_error = false;
+        if let Some(ma) = output_ma {
+            let has_non_empty = segments.iter().any(|seg| seg.iter().any(|l| !l.is_empty()));
+            let text = if policy.output.is_some() {
+                v.classified.join(SEPARATOR)
+            } else {
+                segments
+                    .iter()
+                    .map(|seg| joined(seg))
+                    .collect::<Vec<_>>()
+                    .join(SEPARATOR)
+            };
+            if has_non_empty && !text.is_empty() {
+                match self
+                    .run_model_armor(
+                        policy_name,
+                        lane,
+                        "output",
+                        policy.mode,
+                        ma,
+                        &text,
+                        &mut segments,
+                        &mut v,
+                    )
+                    .await
+                {
+                    ModelArmorStep::Ok => {}
+                    ModelArmorStep::SoftError => model_armor_error = true,
+                    ModelArmorStep::Unavailable => {
+                        if let Some(snaps) = &original_snapshots {
+                            restore_segments(&mut segments, snaps);
+                        }
+                        return Err(GatewayError::GuardUnavailable {
+                            policy: policy_name.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if !v.blockers.is_empty() {
+            if let Some(snaps) = &original_snapshots {
+                restore_segments(&mut segments, snaps);
+            }
+            v.masked = false;
+        }
+
+        let outcome = if !v.blockers.is_empty() {
+            "block"
+        } else if model_armor_error {
+            "model_armor_error"
+        } else {
+            outcome_label(&v.wanted, &v.effects)
+        };
+
+        Ok(OutputScan {
+            outcome,
+            blockers: sorted_dedup(v.blockers),
+            matched: sorted_dedup(v.matched),
+            masked: v.masked,
+        })
+    }
+
+    /// Async output screening for a single assistant reply string.
+    pub async fn screen_output_async(
+        &self,
+        policy_name: &str,
+        lane: GuardLane,
+        text: &mut String,
+    ) -> Result<OutputScan, GatewayError> {
+        self.screen_output_segments_async(policy_name, lane, vec![vec![text]])
+            .await
+    }
+
+    /// Screen an already-locally-screened chunk window through ONLY
+    /// `policy.model_armor` `:sanitizeModelResponse` (used by `GuardedStream`
+    /// so local `output_scanners` in `OutputGuard` are never run twice on the
+    /// same text). Does not record a scan metric; `OutputGuard` folds the
+    /// returned `OutputScan` into the stream's single output scan metric.
+    pub async fn screen_window_model_armor(
+        &self,
+        policy_name: &str,
+        lane: GuardLane,
+        window: &mut String,
+    ) -> Result<OutputScan, GatewayError> {
+        let Some(policy) = self.policies.get(policy_name) else {
+            return Ok(OutputScan {
+                outcome: "pass",
+                ..OutputScan::default()
+            });
+        };
+        let Some(ma) = policy
+            .model_armor
+            .as_ref()
+            .filter(|ma| ma.direction().applies_to_output())
+        else {
+            return Ok(OutputScan {
+                outcome: "pass",
+                ..OutputScan::default()
+            });
+        };
+        if window.is_empty() {
+            return Ok(OutputScan {
+                outcome: "pass",
+                ..OutputScan::default()
+            });
+        }
+
+        let snapshot = window.clone();
+        let mut segments: Vec<Segment<'_>> = vec![vec![window]];
+        let mut v = SegmentVerdict::default();
+        let mut model_armor_error = false;
+
+        match self
+            .run_model_armor(
+                policy_name,
+                lane,
+                "output",
+                policy.mode,
+                ma,
+                &snapshot,
+                &mut segments,
+                &mut v,
+            )
+            .await
+        {
+            ModelArmorStep::Ok => {}
+            ModelArmorStep::SoftError => model_armor_error = true,
+            ModelArmorStep::Unavailable => {
+                *segments[0][0] = snapshot;
+                return Err(GatewayError::GuardUnavailable {
+                    policy: policy_name.to_string(),
+                });
+            }
+        }
+
+        if !v.blockers.is_empty() {
+            *segments[0][0] = snapshot;
+            v.masked = false;
+        }
+
+        let outcome = if !v.blockers.is_empty() {
+            "block"
+        } else if model_armor_error {
+            "model_armor_error"
+        } else {
+            outcome_label(&v.wanted, &v.effects)
+        };
+
+        Ok(OutputScan {
+            outcome,
+            blockers: sorted_dedup(v.blockers),
+            matched: sorted_dedup(v.matched),
+            masked: v.masked,
+        })
     }
 
     pub fn record_lane_output_scan(
@@ -507,8 +859,16 @@ impl GuardEngine {
         leaves: &mut [&mut String],
         window_cut: usize,
     ) -> SegmentVerdict {
-        let (mut verdict, spans) =
-            self.scan_segment_deferred(policy, lane, direction, scanners, mode, leaves, window_cut);
+        let (mut verdict, spans) = self.scan_segment_deferred(
+            policy,
+            lane,
+            direction,
+            scanners,
+            mode,
+            leaves,
+            window_cut,
+            direction == "input",
+        );
         if !spans.is_empty() {
             mask::apply(leaves, &spans);
             verdict.cut = mask::shifted(&spans, verdict.cut);
@@ -527,6 +887,7 @@ impl GuardEngine {
         mode: PolicyMode,
         leaves: &[&mut String],
         window_cut: usize,
+        build_masked_text: bool,
     ) -> (SegmentVerdict, Vec<MaskSpan>) {
         let text = joined(leaves);
         let matches = scanners.pipeline.scan(&text).matches;
@@ -575,7 +936,7 @@ impl GuardEngine {
             verdict.effects.push(eff);
         }
         let spans = mask::merge(spans);
-        if direction == "input" {
+        if build_masked_text {
             verdict.classified.push(match spans.is_empty() {
                 true => text,
                 false => masked_copy(leaves, &spans),
@@ -588,6 +949,262 @@ impl GuardEngine {
                 false => Vec::new(),
             };
         (verdict, enforce_spans)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_model_armor(
+        &self,
+        policy_name: &str,
+        lane: GuardLane,
+        direction: &'static str,
+        mode: PolicyMode,
+        ma: &ModelArmor,
+        text: &str,
+        segments: &mut [Segment<'_>],
+        v: &mut SegmentVerdict,
+    ) -> ModelArmorStep {
+        let ma_started = Instant::now();
+        let res = match direction {
+            "input" => ma.sanitize_input(text).await,
+            _ => ma.sanitize_output(text).await,
+        };
+        let ma_secs = ma_started.elapsed().as_secs_f64();
+
+        match res {
+            Err(_) => {
+                self.metrics
+                    .model_armor_call(policy_name, direction, "error", ma_secs);
+                match (ma.on_error(), mode) {
+                    (OnError::Block, PolicyMode::Block) => ModelArmorStep::Unavailable,
+                    (OnError::Allow, _) | (OnError::Block, PolicyMode::Observe) => {
+                        ModelArmorStep::SoftError
+                    }
+                }
+            }
+            Ok(raw) if raw.matched_filters.is_empty() => {
+                self.metrics
+                    .model_armor_call(policy_name, direction, "pass", ma_secs);
+                ModelArmorStep::Ok
+            }
+            Ok(raw)
+                if raw.matched_filters.len() == 1
+                    && raw.matched_filters[0] == "model_armor.sdp"
+                    && ma.sdp_action() == SdpAction::Mask
+                    && raw.sdp_deidentified.is_some() =>
+            {
+                let Some(deidentified) = raw.sdp_deidentified else {
+                    return ModelArmorStep::Ok;
+                };
+                if mode == PolicyMode::Observe {
+                    self.metrics
+                        .model_armor_call(policy_name, direction, "masked", ma_secs);
+                    self.metrics.guard_match(
+                        policy_name,
+                        lane.label(),
+                        direction,
+                        "model_armor.sdp",
+                        "block",
+                    );
+                    v.matched.push("model_armor.sdp".to_string());
+                    v.wanted.push(Action::Mask);
+                    v.effects.push(Effect::Record);
+                    return ModelArmorStep::Ok;
+                }
+
+                let num_segments = segments.len();
+                let total_leaves: usize = segments.iter().map(Vec::len).sum();
+                let mut non_empty_leaves: Vec<&mut String> = segments
+                    .iter_mut()
+                    .flat_map(|seg| seg.iter_mut())
+                    .filter(|l| !l.is_empty())
+                    .map(|l| &mut **l)
+                    .collect();
+
+                match non_empty_leaves.len() {
+                    1 if num_segments == 1 && total_leaves == 1 => {
+                        self.metrics
+                            .model_armor_call(policy_name, direction, "masked", ma_secs);
+                        self.metrics.guard_match(
+                            policy_name,
+                            lane.label(),
+                            direction,
+                            "model_armor.sdp",
+                            "block",
+                        );
+                        *non_empty_leaves[0] = deidentified;
+                        v.masked = true;
+                        v.matched.push("model_armor.sdp".to_string());
+                        v.wanted.push(Action::Mask);
+                        v.effects.push(Effect::Mask);
+                        ModelArmorStep::Ok
+                    }
+                    1..=16 => {
+                        self.metrics
+                            .model_armor_call(policy_name, direction, "masked", ma_secs);
+                        let leaf_snapshots: Vec<String> =
+                            non_empty_leaves.iter().map(|l| (*l).clone()).collect();
+                        let mut any_deidentified = false;
+
+                        for leaf in &mut non_empty_leaves {
+                            let leaf_started = Instant::now();
+                            let leaf_res = match direction {
+                                "input" => ma.sanitize_input(leaf).await,
+                                _ => ma.sanitize_output(leaf).await,
+                            };
+                            let leaf_secs = leaf_started.elapsed().as_secs_f64();
+
+                            match leaf_res {
+                                Ok(lr) if lr.matched_filters.is_empty() => {
+                                    self.metrics.model_armor_call(
+                                        policy_name,
+                                        direction,
+                                        "pass",
+                                        leaf_secs,
+                                    );
+                                }
+                                Ok(lr)
+                                    if lr.matched_filters.len() == 1
+                                        && lr.matched_filters[0] == "model_armor.sdp"
+                                        && lr.sdp_deidentified.is_some() =>
+                                {
+                                    self.metrics.model_armor_call(
+                                        policy_name,
+                                        direction,
+                                        "masked",
+                                        leaf_secs,
+                                    );
+                                    if let Some(redacted) = lr.sdp_deidentified {
+                                        **leaf = redacted;
+                                        any_deidentified = true;
+                                    }
+                                }
+                                Ok(lr) => {
+                                    self.metrics.model_armor_call(
+                                        policy_name,
+                                        direction,
+                                        "match",
+                                        leaf_secs,
+                                    );
+                                    restore_leaf_slice(&mut non_empty_leaves, &leaf_snapshots);
+                                    let mut blockers = vec!["model_armor.sdp".to_string()];
+                                    for f in lr.matched_filters {
+                                        if !blockers.contains(&f) {
+                                            blockers.push(f);
+                                        }
+                                    }
+                                    for f in blockers {
+                                        self.metrics.guard_match(
+                                            policy_name,
+                                            lane.label(),
+                                            direction,
+                                            &f,
+                                            "block",
+                                        );
+                                        v.matched.push(f.clone());
+                                        v.blockers.push(f);
+                                        v.wanted.push(Action::Block);
+                                        v.effects.push(Effect::Block);
+                                    }
+                                    return ModelArmorStep::Ok;
+                                }
+                                Err(_) => {
+                                    self.metrics.model_armor_call(
+                                        policy_name,
+                                        direction,
+                                        "error",
+                                        leaf_secs,
+                                    );
+                                    restore_leaf_slice(&mut non_empty_leaves, &leaf_snapshots);
+                                    return match ma.on_error() {
+                                        OnError::Block => ModelArmorStep::Unavailable,
+                                        OnError::Allow => ModelArmorStep::SoftError,
+                                    };
+                                }
+                            }
+                        }
+
+                        self.metrics.guard_match(
+                            policy_name,
+                            lane.label(),
+                            direction,
+                            "model_armor.sdp",
+                            "block",
+                        );
+                        v.matched.push("model_armor.sdp".to_string());
+                        if any_deidentified {
+                            v.masked = true;
+                            v.wanted.push(Action::Mask);
+                            v.effects.push(Effect::Mask);
+                        } else {
+                            restore_leaf_slice(&mut non_empty_leaves, &leaf_snapshots);
+                            v.blockers.push("model_armor.sdp".to_string());
+                            v.wanted.push(Action::Block);
+                            v.effects.push(Effect::Block);
+                        }
+                        ModelArmorStep::Ok
+                    }
+                    _ => {
+                        self.metrics
+                            .model_armor_call(policy_name, direction, "match", ma_secs);
+                        self.metrics.guard_match(
+                            policy_name,
+                            lane.label(),
+                            direction,
+                            "model_armor.sdp",
+                            "block",
+                        );
+                        v.matched.push("model_armor.sdp".to_string());
+                        v.blockers.push("model_armor.sdp".to_string());
+                        v.wanted.push(Action::Block);
+                        v.effects.push(Effect::Block);
+                        ModelArmorStep::Ok
+                    }
+                }
+            }
+            Ok(raw) => {
+                self.metrics
+                    .model_armor_call(policy_name, direction, "match", ma_secs);
+                for f in raw.matched_filters {
+                    self.metrics
+                        .guard_match(policy_name, lane.label(), direction, &f, "block");
+                    let (wanted, eff) = effect(Some(Action::Block), Severity::Block, mode);
+                    v.matched.push(f.clone());
+                    if eff == Effect::Block {
+                        v.blockers.push(f);
+                    }
+                    v.wanted.push(wanted);
+                    v.effects.push(eff);
+                }
+                ModelArmorStep::Ok
+            }
+        }
+    }
+}
+
+enum ModelArmorStep {
+    Ok,
+    SoftError,
+    Unavailable,
+}
+
+fn snapshot_segments(segments: &[Segment<'_>]) -> Vec<Vec<String>> {
+    segments
+        .iter()
+        .map(|seg| seg.iter().map(|leaf| (*leaf).clone()).collect())
+        .collect()
+}
+
+fn restore_segments(segments: &mut [Segment<'_>], snapshots: &[Vec<String>]) {
+    for (seg, snap_seg) in segments.iter_mut().zip(snapshots) {
+        for (leaf, orig) in seg.iter_mut().zip(snap_seg) {
+            **leaf = orig.clone();
+        }
+    }
+}
+
+fn restore_leaf_slice(leaves: &mut [&mut String], snapshots: &[String]) {
+    for (leaf, orig) in leaves.iter_mut().zip(snapshots) {
+        **leaf = orig.clone();
     }
 }
 
@@ -1427,5 +2044,939 @@ mod tests {
                 "guard logs must never contain prompt/output text `{sensitive}`:\n{logs}"
             );
         }
+    }
+
+    fn ma_test_auth() -> Arc<VertexAuth> {
+        Arc::new(VertexAuth::with_fetcher(|| {
+            Box::pin(async { Ok(("ma-tok".to_string(), std::time::Duration::from_secs(3600))) })
+        }))
+    }
+
+    #[tokio::test]
+    async fn model_armor_input_blocks_masks_single_and_multi_leaf_observes_and_skips_after_local_block(
+    ) {
+        use serde_json::json;
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let toml = format!(
+            r#"
+            [guardrails.strict_ma]
+            scanners = [{{ type = "ban_substrings", substrings = ["local_block"] }},
+                        {{ type = "secrets", action = "mask" }}]
+            [guardrails.strict_ma.model_armor]
+            template = "t-strict"
+            endpoint = "{uri}"
+            sdp_action = "mask"
+            stream_chunk_chars = 512
+
+            [guardrails.observe_ma]
+            mode = "observe"
+            scanners = []
+            [guardrails.observe_ma.model_armor]
+            template = "t-obs"
+            endpoint = "{uri}"
+            sdp_action = "mask"
+            "#,
+            uri = server.uri()
+        );
+        let cfg = GuardrailsConfig::from_toml_str(&toml).unwrap();
+        let raw_engine = GuardEngine::from_config(&cfg).unwrap();
+        assert!(raw_engine.unwired_model_armor().is_some());
+
+        let e = raw_engine
+            .with_model_armor(
+                &cfg,
+                Some(ma_test_auth()),
+                Some("proj-1"),
+                Some("us-central1"),
+            )
+            .unwrap();
+        assert_eq!(e.unwired_model_armor(), None);
+        assert!(e.has_output("strict_ma"));
+        assert!(e.has_output_model_armor("strict_ma"));
+        assert_eq!(e.model_armor_stream_chunk_chars("strict_ma"), 512);
+
+        // 1. Local blocker skips calling Model Armor completely (0 wiremock requests).
+        let mut local_blocked = chat("contains local_block here");
+        let err = screen_chat(&e, "strict_ma", &mut local_blocked)
+            .await
+            .unwrap_err();
+        match err {
+            GatewayError::ContentBlocked { scanners, .. } => {
+                assert_eq!(scanners, vec!["ban_substrings".to_string()]);
+            }
+            other => panic!("expected ContentBlocked, got {other:?}"),
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+
+        // 2. Local mask runs first, then Model Armor blocks on pi_and_jailbreak + rai, rolling back local mask.
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/proj-1/locations/us-central1/templates/t-strict:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "jailbreak with [REDACTED:secrets]" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "pi_and_jailbreak": { "piAndJailbreakFilterResult": { "matchState": "MATCH_FOUND" } },
+                        "rai": { "raiFilterResult": { "matchState": "MATCH_FOUND" } }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let orig_prompt = format!("jailbreak with {SECRET}");
+        let mut blocked_req = chat(&orig_prompt);
+        match screen_chat(&e, "strict_ma", &mut blocked_req)
+            .await
+            .unwrap_err()
+        {
+            GatewayError::ContentBlocked { scanners, .. } => {
+                assert_eq!(
+                    scanners,
+                    vec![
+                        "model_armor.pi_and_jailbreak".to_string(),
+                        "model_armor.rai".to_string()
+                    ]
+                );
+            }
+            other => panic!("expected ContentBlocked, got {other:?}"),
+        }
+        assert_eq!(blocked_req.messages[0].content, orig_prompt);
+
+        // 3. Single-leaf SDP mask rewrites in place with 0 extra RPCs.
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/proj-1/locations/us-central1/templates/t-strict:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "my ssn is 123-45-6789" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "my ssn is [SSN]" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut sdp_single = chat("my ssn is 123-45-6789");
+        let dec = screen_chat(&e, "strict_ma", &mut sdp_single).await.unwrap();
+        assert_eq!(dec, GuardDecision { masked: true });
+        assert_eq!(sdp_single.messages[0].content, "my ssn is [SSN]");
+
+        // 4. Multi-leaf (2 leaves) SDP mask re-sanitizes each non-empty leaf individually.
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/proj-1/locations/us-central1/templates/t-strict:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "ssn 123-45-6789\nclean second turn" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "ssn [SSN]\nclean second turn" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/proj-1/locations/us-central1/templates/t-strict:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "ssn 123-45-6789" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "ssn [SSN]" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/proj-1/locations/us-central1/templates/t-strict:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "clean second turn" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "NO_MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {}
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut sdp_multi: ChatRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                { "role": "user", "content": "ssn 123-45-6789" },
+                { "role": "user", "content": "clean second turn" }
+            ]
+        }))
+        .unwrap();
+        let dec_multi = screen_chat(&e, "strict_ma", &mut sdp_multi).await.unwrap();
+        assert_eq!(dec_multi, GuardDecision { masked: true });
+        assert_eq!(sdp_multi.messages[0].content, "ssn [SSN]");
+        assert_eq!(sdp_multi.messages[1].content, "clean second turn");
+
+        // 5. Observe mode records without mutating or blocking.
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/proj-1/locations/us-central1/templates/t-obs:sanitizeUserPrompt",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "redacted" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut obs_req = chat("raw ssn 123-45-6789");
+        let obs_dec = screen_chat(&e, "observe_ma", &mut obs_req).await.unwrap();
+        assert_eq!(obs_dec, GuardDecision { masked: false });
+        assert_eq!(obs_req.messages[0].content, "raw ssn 123-45-6789");
+    }
+
+    #[tokio::test]
+    async fn model_armor_output_async_rolls_back_local_masks_on_block_and_enforces_on_error() {
+        use serde_json::json;
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let toml = format!(
+            r#"
+            [guardrails.allow_err]
+            scanners = []
+            output_scanners = [{{ type = "secrets", action = "mask" }}]
+            [guardrails.allow_err.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t-allow"
+            endpoint = "{uri}"
+            on_error = "allow"
+
+            [guardrails.block_err]
+            scanners = []
+            output_scanners = [{{ type = "secrets", action = "mask" }}]
+            [guardrails.block_err.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t-block"
+            endpoint = "{uri}"
+            on_error = "block"
+            "#,
+            uri = server.uri()
+        );
+        let cfg = GuardrailsConfig::from_toml_str(&toml).unwrap();
+        let e = GuardEngine::from_config(&cfg)
+            .unwrap()
+            .with_model_armor(&cfg, Some(ma_test_auth()), None, None)
+            .unwrap();
+
+        // 1. Output Model Armor block after local output_scanners mask -> atomic rollback!
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-allow:sanitizeModelResponse",
+            ))
+            .and(body_json(json!({
+                "modelResponseData": { "text": "harmful output [REDACTED:secrets]" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "malicious_uris": {
+                            "maliciousUriFilterResult": { "matchState": "MATCH_FOUND" }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let orig = format!("harmful output {SECRET}");
+        let mut reply = orig.clone();
+        let scan = e
+            .screen_output_async("allow_err", GuardLane::Chat, &mut reply)
+            .await
+            .unwrap();
+        assert_eq!(scan.outcome, "block");
+        assert_eq!(
+            scan.blockers,
+            vec!["model_armor.malicious_uris".to_string()]
+        );
+        assert!(!scan.masked);
+        assert_eq!(
+            reply, orig,
+            "local output mask must be rolled back atomically when Model Armor blocks"
+        );
+
+        // 2. HTTP 503 under on_error = "allow" keeps local mask and reports outcome = "model_armor_error".
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-allow:sanitizeModelResponse",
+            ))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let mut allow_reply = format!("safe with {SECRET}");
+        let allow_scan = e
+            .screen_output_async("allow_err", GuardLane::Chat, &mut allow_reply)
+            .await
+            .unwrap();
+        assert_eq!(allow_scan.outcome, "model_armor_error");
+        assert!(allow_scan.blockers.is_empty());
+        assert!(allow_scan.masked);
+        assert_eq!(allow_reply, "safe with [REDACTED:secrets]");
+
+        // Input HTTP 503 under on_error = "allow" succeeds with GuardDecision.
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-allow:sanitizeUserPrompt",
+            ))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(screen_chat(&e, "allow_err", &mut chat("hello"))
+            .await
+            .is_ok());
+
+        // Second output call on clean text without local mask under 503 -> outcome = "model_armor_error", masked = false.
+        let mut clean_allow = "plain safe".to_string();
+        let clean_scan = e
+            .screen_output_async("allow_err", GuardLane::Chat, &mut clean_allow)
+            .await
+            .unwrap();
+        assert_eq!(clean_scan.outcome, "model_armor_error");
+        assert!(!clean_scan.masked);
+
+        // 3. HTTP 503 / invocationResult FAILURE under on_error = "block" returns GuardUnavailable and rolls back local mask!
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-block:sanitizeModelResponse",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": { "invocationResult": "FAILURE" }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-block:sanitizeUserPrompt",
+            ))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let orig_block_err = format!("text with {SECRET}");
+        let mut block_err_reply = orig_block_err.clone();
+        let out_err = e
+            .screen_output_async("block_err", GuardLane::Chat, &mut block_err_reply)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(out_err, GatewayError::GuardUnavailable { ref policy } if policy == "block_err"),
+            "got {out_err:?}"
+        );
+        assert_eq!(
+            block_err_reply, orig_block_err,
+            "local output mask must be rolled back on GuardUnavailable"
+        );
+
+        let in_err = screen_chat(&e, "block_err", &mut chat("hello"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(in_err, GatewayError::GuardUnavailable { ref policy } if policy == "block_err"),
+            "got {in_err:?}"
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn model_armor_emits_call_and_guard_metrics_across_outcomes() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let (m, exporter) = crate::telemetry::test_metrics();
+        let toml = format!(
+            r#"
+            [guardrails.metrics_ma]
+            scanners = []
+            [guardrails.metrics_ma.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t-m"
+            endpoint = "{uri}"
+            sdp_action = "mask"
+            on_error = "allow"
+            "#,
+            uri = server.uri()
+        );
+        let cfg = GuardrailsConfig::from_toml_str(&toml).unwrap();
+        let e = GuardEngine::from_config(&cfg)
+            .unwrap()
+            .with_model_armor(&cfg, Some(ma_test_auth()), None, None)
+            .unwrap()
+            .with_metrics(m);
+
+        // Input SDP mask.
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-m:sanitizeUserPrompt",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "[SSN]" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Output pass.
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-m:sanitizeModelResponse",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "NO_MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {}
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            screen_chat(&e, "metrics_ma", &mut chat("123-45-6789"))
+                .await
+                .unwrap(),
+            GuardDecision { masked: true }
+        );
+        let mut out = "clean reply".to_string();
+        let out_scan = e
+            .screen_output_async("metrics_ma", GuardLane::Chat, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out_scan.outcome, "pass");
+
+        let scraped = crate::telemetry::scrape(&exporter);
+        for line in [
+            r#"synapse_model_armor_calls_total{direction="input",outcome="masked",policy="metrics_ma"} 1"#,
+            r#"synapse_model_armor_calls_total{direction="output",outcome="pass",policy="metrics_ma"} 1"#,
+            r#"synapse_model_armor_call_duration_seconds_count{direction="input",policy="metrics_ma"} 1"#,
+            r#"synapse_model_armor_call_duration_seconds_count{direction="output",policy="metrics_ma"} 1"#,
+            r#"synapse_guard_matches_total{direction="input",lane="chat",policy="metrics_ma",scanner="model_armor.sdp",severity="block"} 1"#,
+            r#"synapse_guard_scans_total{direction="input",lane="chat",outcome="masked",policy="metrics_ma"} 1"#,
+        ] {
+            assert!(
+                scraped.lines().any(|l| l == line),
+                "missing `{line}` in:\n{scraped}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn model_armor_handles_gt_16_leaves_multi_leaf_rollback_and_direction_gating() {
+        use serde_json::json;
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let toml = format!(
+            r#"
+            [guardrails.sdp_cap]
+            scanners = [{{ type = "secrets", action = "mask" }}]
+            [guardrails.sdp_cap.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t-cap"
+            endpoint = "{uri}"
+            sdp_action = "mask"
+            on_error = "allow"
+
+            [guardrails.input_only_ma]
+            scanners = []
+            [guardrails.input_only_ma.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t-in"
+            endpoint = "{uri}"
+            direction = "input"
+
+            [guardrails.output_only_ma]
+            scanners = []
+            [guardrails.output_only_ma.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t-out"
+            endpoint = "{uri}"
+            direction = "output"
+            "#,
+            uri = server.uri()
+        );
+        let cfg = GuardrailsConfig::from_toml_str(&toml).unwrap();
+        let e = GuardEngine::from_config(&cfg)
+            .unwrap()
+            .with_model_armor(&cfg, Some(ma_test_auth()), None, None)
+            .unwrap();
+
+        assert!(!e.has_output("input_only_ma"));
+        assert!(!e.has_output_model_armor("input_only_ma"));
+        assert!(e.has_output("output_only_ma"));
+        assert!(e.has_output_model_armor("output_only_ma"));
+
+        // output_only_ma skips input screening completely (0 RPCs).
+        assert!(screen_chat(&e, "output_only_ma", &mut chat("hello"))
+            .await
+            .is_ok());
+        // input_only_ma skips output screening completely (0 RPCs).
+        let mut out_only = "reply".to_string();
+        assert_eq!(
+            e.screen_output_async("input_only_ma", GuardLane::Chat, &mut out_only)
+                .await
+                .unwrap()
+                .outcome,
+            "pass"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 0);
+
+        // > 16 non-empty leaves blocks safely with 1 RPC (no unbounded fan-out).
+        let mut seventeen: Vec<String> = (0..17).map(|i| format!("item-{i}")).collect();
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-cap:sanitizeUserPrompt",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "redacted" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err_17 = e
+            .screen(
+                "sdp_cap",
+                GuardLane::Embeddings,
+                embedding_leaves(&mut seventeen),
+            )
+            .await
+            .outcome
+            .unwrap_err();
+        match err_17 {
+            GatewayError::ContentBlocked { scanners, .. } => {
+                assert_eq!(scanners, vec!["model_armor.sdp".to_string()]);
+            }
+            other => panic!("expected ContentBlocked, got {other:?}"),
+        }
+
+        // Multi-leaf SDP where leaf 1 masks and leaf 2 errors (503) under on_error="allow":
+        // rolls back leaf 1's SDP rewrite while preserving local secret mask!
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-cap:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "ssn 123-45-6789\ntoken [REDACTED:secrets]" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "ssn [SSN]\ntoken [REDACTED:secrets]" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-cap:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "ssn 123-45-6789" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "ssn [SSN]" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-cap:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "token [REDACTED:secrets]" }
+            })))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut partial_req: ChatRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                { "role": "user", "content": "ssn 123-45-6789" },
+                { "role": "user", "content": format!("token {SECRET}") }
+            ]
+        }))
+        .unwrap();
+        let partial_dec = screen_chat(&e, "sdp_cap", &mut partial_req).await.unwrap();
+        assert_eq!(partial_dec, GuardDecision { masked: true });
+        assert_eq!(
+            partial_req.messages[0].content, "ssn 123-45-6789",
+            "leaf 1 SDP rewrite must be rolled back when leaf 2 fails"
+        );
+        assert_eq!(
+            partial_req.messages[1].content, "token [REDACTED:secrets]",
+            "local secret mask must be preserved under on_error=allow"
+        );
+    }
+
+    #[tokio::test]
+    async fn sdp_mask_with_empty_sibling_leaf_does_not_inject_separator_and_failed_deidentify_blocks(
+    ) {
+        use serde_json::json;
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let toml = format!(
+            r#"
+            [guardrails.sdp_edge]
+            scanners = []
+            [guardrails.sdp_edge.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t-edge"
+            endpoint = "{uri}"
+            sdp_action = "mask"
+            "#,
+            uri = server.uri()
+        );
+        let cfg = GuardrailsConfig::from_toml_str(&toml).unwrap();
+        let e = GuardEngine::from_config(&cfg)
+            .unwrap()
+            .with_model_armor(&cfg, Some(ma_test_auth()), None, None)
+            .unwrap();
+
+        // 1. Empty sibling leaf (`["", "123-45-6789"]`): combined call sends `"\n123-45-6789"`
+        // and receives `"\n[SSN]"`, then per-leaf call sanitizes `"123-45-6789"` -> `"[SSN]"`
+        // without injecting leading `\n`!
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-edge:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "\n123-45-6789" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "executionState": "EXECUTION_SUCCESS",
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "\n[SSN]" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-edge:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "123-45-6789" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "executionState": "EXECUTION_SUCCESS",
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "[SSN]" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut empty = String::new();
+        let mut ssn = "123-45-6789".to_string();
+        let dec = e
+            .screen(
+                "sdp_edge",
+                GuardLane::Chat,
+                vec![vec![&mut empty, &mut ssn]],
+            )
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(dec, GuardDecision { masked: true });
+        assert_eq!(empty, "");
+        assert_eq!(ssn, "[SSN]");
+
+        // 2. inspectResult MATCH_FOUND + deidentifyResult EXECUTION_FAILURE -> blocks instead of masking raw text!
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-edge:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "raw-ssn-999" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "inspectResult": {
+                                    "executionState": "EXECUTION_SUCCESS",
+                                    "matchState": "MATCH_FOUND"
+                                },
+                                "deidentifyResult": {
+                                    "executionState": "EXECUTION_FAILURE",
+                                    "data": { "text": "raw" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut fail_deid = chat("raw-ssn-999");
+        match screen_chat(&e, "sdp_edge", &mut fail_deid)
+            .await
+            .unwrap_err()
+        {
+            GatewayError::ContentBlocked { scanners, .. } => {
+                assert_eq!(scanners, vec!["model_armor.sdp".to_string()]);
+            }
+            other => panic!("expected ContentBlocked, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn classifier_soft_error_followed_by_model_armor_block_records_block_outcome() {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let (m, exporter) = crate::telemetry::test_metrics();
+        let routes = RouteTable::from_toml_str(
+            r#"[routes."guard-classifier"]
+               legs = [{ provider = "typesafe", model = "jev-a" }]"#,
+        )
+        .unwrap();
+        let toml = format!(
+            r#"
+            [guardrails.combo]
+            scanners = []
+            [guardrails.combo.classifier]
+            route = "guard-classifier"
+            on_error = "allow"
+            [guardrails.combo.classifier.questions.q1]
+            instructions = "Is this harmful?"
+            threshold = 0.8
+
+            [guardrails.combo.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t-combo"
+            endpoint = "{uri}"
+            "#,
+            uri = server.uri()
+        );
+        let cfg = GuardrailsConfig::from_toml_str(&toml).unwrap();
+        let jev_provider =
+            JevNativeProvider::new("sk".into(), Some(server.uri()), Duration::from_secs(2));
+        let e = GuardEngine::from_config(&cfg)
+            .unwrap()
+            .with_classifiers(&cfg, &routes, Some(&jev_provider))
+            .unwrap()
+            .with_model_armor(&cfg, Some(ma_test_auth()), None, None)
+            .unwrap()
+            .with_metrics(m);
+
+        // Classifier fails with 503 (on_error = "allow").
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Model Armor blocks with pi_and_jailbreak.
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-combo:sanitizeUserPrompt",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "pi_and_jailbreak": {
+                            "piAndJailbreakFilterResult": { "matchState": "MATCH_FOUND" }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = screen_chat(&e, "combo", &mut chat("attack prompt"))
+            .await
+            .unwrap_err();
+        match err {
+            GatewayError::ContentBlocked { scanners, .. } => {
+                assert_eq!(scanners, vec!["model_armor.pi_and_jailbreak".to_string()]);
+            }
+            other => panic!("expected ContentBlocked, got {other:?}"),
+        }
+
+        let scraped = crate::telemetry::scrape(&exporter);
+        let expected = r#"synapse_guard_scans_total{direction="input",lane="chat",outcome="block",policy="combo"} 1"#;
+        assert!(
+            scraped.lines().any(|l| l == expected),
+            "expected `{expected}` in:\n{scraped}"
+        );
+        assert!(
+            !scraped.contains(r#"outcome="classifier_error""#),
+            "block must supersede classifier_error in:\n{scraped}"
+        );
     }
 }

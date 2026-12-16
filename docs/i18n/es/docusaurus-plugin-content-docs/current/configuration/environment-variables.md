@@ -30,6 +30,7 @@ Docker es `/app`, así que los valores por defecto apuntan a los archivos de `/a
 | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | Archivo semilla del registro de agentes A2A en memoria que se sirve en el puerto de la API (rutas públicas) y en `SYNAPSE_ADMIN_ADDR` (rutas de administración). Opcional: sin el archivo, el registro empieza vacío. |
 | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | Archivo semilla del registro de servidores MCP en memoria (`GET /mcp/servers`, `/mcp/{server}` y `/internal/mcp/servers`), con soporte para expansión `${ENV_VAR}` en encabezados de salida (escape `$${LITERAL}`). Opcional: sin el archivo, el registro empieza vacío; si existe y referencia variables `${ENV_VAR}` no definidas o vacías, el arranque falla de inmediato. Consulta [Registro MCP](../synapse-family/mcp/registration.md). |
 | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Política declarativa RBAC de denegación por defecto para servidores/herramientas MCP y agentes A2A. Su comportamiento cuando falta depende de `SYNAPSE_ACCESS_POLICY_MODE`. Consulta [Política de acceso (RBAC)](access-policy.md). |
+| `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | Extensiones de Servicio síncronas externas (llamadas de políticas `webhook` y `envoy_http`) en las superficies de Modelos, MCP y A2A. Su comportamiento cuando falta depende de `SYNAPSE_EXTENSIONS_MODE`. Consulta [Extensiones de servicio](service-extensions.md). |
 
 ## Proveedores {#providers}
 
@@ -38,6 +39,7 @@ Docker es `/app`, así que los valores por defecto apuntan a los archivos de `/a
 | `SYNAPSE_PROVIDER_VALIDATION` | `strict` | Qué hacer cuando una ruta hace referencia a un proveedor que este proceso no puede construir, porque su credencial no está definida o el id es desconocido. `strict` se niega a arrancar. `lenient` descarta esos tramos, elimina las rutas que se quedan sin tramos y arranca. Cualquier valor distinto de `lenient` equivale a `strict`. |
 | `SYNAPSE_GUARDRAILS` | `required` | `required` se niega a arrancar cuando falta el archivo de guardrails, o cuando una ruta, alias de embeddings, agente A2A (`a2a.toml`) o servidor MCP (`mcp.toml`) nombra una política que el archivo no define. `optional` arranca con los guardrails desactivados cuando falta el archivo, y registra un aviso por cada política no definida. Cualquier valor distinto de `optional` equivale a `required`. |
 | `SYNAPSE_ACCESS_POLICY_MODE` | `optional` | Controla la aplicación RBAC de `SYNAPSE_ACCESS_POLICY_PATH`: `disabled` ignora el archivo y permite todo acceso MCP/A2A autenticado; `optional` opera de forma permisiva si el archivo no existe y aplica denegación estricta por defecto si existe; `required` se niega a arrancar si el archivo falta o no es válido y aplica denegación estricta por defecto. Un valor desconocido detiene el gateway al arrancar. Consulta [Política de acceso (RBAC)](access-policy.md). |
+| `SYNAPSE_EXTENSIONS_MODE` | `optional` | Controla la carga de `SYNAPSE_EXTENSIONS_PATH`: `disabled` ignora el archivo y desactiva las extensiones de servicio; `optional` arranca sin extensiones cuando el archivo realmente no existe, lo analiza y aplica cuando existe, y falla en cerrado ante enlaces simbólicos rotos, directorios o errores de permisos; `required` se niega a arrancar si el archivo falta o no es válido. Un valor desconocido detiene el gateway al arrancar. Consulta [Extensiones de servicio](service-extensions.md). |
 | `SYNAPSE_PASSTHROUGH_MODELS` | `routed` | `routed` hace que el passthrough de Gemini reenvíe solo un alias de ruta o un modelo que sea un tramo `vertex` de una ruta; cualquier otro recibe `404`. `any` reenvía los modelos desconocidos como un único tramo. Cualquier valor distinto de `any` equivale a `routed`. |
 
 Cada proveedor lee sus propias variables de credencial y de endpoint. La tabla las enumera;
@@ -46,10 +48,10 @@ validación.
 
 | Variable | Valor por defecto | Usada por |
 |---|---|---|
-| `VERTEX_PROJECT_ID` | — | `vertex`: el proyecto de Google Cloud al que se llama. |
-| `VERTEX_PROJECT` | — | `vertex`: nombre heredado, que solo se lee cuando `VERTEX_PROJECT_ID` no está definida. |
-| `VERTEX_LOCATION` | `global` | `vertex`: ubicación para los tramos Vertex nativos sin `region` y para los embeddings de Vertex. |
-| `GOOGLE_APPLICATION_CREDENTIALS` | — | `vertex`: ruta a una clave de cuenta de servicio, leída por Application Default Credentials. |
+| `VERTEX_PROJECT_ID` | — | `vertex` y `[guardrails.<name>.model_armor]`: ID de proyecto de Google Cloud por defecto. |
+| `VERTEX_PROJECT` | — | `vertex` y `[guardrails.<name>.model_armor]`: nombre heredado, que solo se lee cuando `VERTEX_PROJECT_ID` no está definida. |
+| `VERTEX_LOCATION` | `global` | `vertex` y `[guardrails.<name>.model_armor]`: ubicación para los tramos Vertex nativos sin `region`, los embeddings de Vertex y las plantillas regionales de Model Armor (Model Armor requiere una ubicación regional `!= "global"`). |
+| `GOOGLE_APPLICATION_CREDENTIALS` | — | `vertex` y `[guardrails.<name>.model_armor]`: ruta a una clave de cuenta de servicio, leída por Application Default Credentials. |
 | `OPENAI_API_KEY` | — | `openai`: clave de API. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | `openai`: URL base de la API. |
 | `DASHSCOPE_API_KEY` | — | `qwen`: clave de API de DashScope. |

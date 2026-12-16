@@ -270,6 +270,9 @@ pub enum LegError {
     Start(String),
     /// Failed after items began flowing.
     MidStream(String),
+    /// Output guardrail service (e.g. Google Cloud Model Armor under `on_error = "block"`)
+    /// was unavailable mid-stream. Terminal and non-retryable.
+    GuardUnavailable { policy: String },
 }
 
 impl std::fmt::Display for LegError {
@@ -277,6 +280,9 @@ impl std::fmt::Display for LegError {
         match self {
             LegError::Start(s) => write!(f, "start: {s}"),
             LegError::MidStream(s) => write!(f, "mid-stream: {s}"),
+            LegError::GuardUnavailable { policy } => {
+                write!(f, "Guardrail policy '{policy}' is unavailable")
+            }
         }
     }
 }
@@ -1193,6 +1199,9 @@ enum BufferedLegError {
     CircuitOpen {
         name: String,
     },
+    GuardUnavailable {
+        policy: String,
+    },
     Failed {
         error: LegError,
         kind: &'static str,
@@ -1245,6 +1254,9 @@ async fn buffer_one_leg_timed(
             }
             Ok(None) => break,
             Ok(Some(Ok(item))) => acc.push(item),
+            Ok(Some(Err(LegError::GuardUnavailable { policy }))) => {
+                return Err(BufferedLegError::GuardUnavailable { policy });
+            }
             Ok(Some(Err(error))) => {
                 provider.breaker.record::<(), &LegError>(&Err(&error));
                 return Err(BufferedLegError::Failed {
@@ -1294,6 +1306,9 @@ pub async fn execute_buffered_with_timeouts(
     for (i, leg) in legs.iter().enumerate() {
         match buffer_one_leg_timed(catalog, leg, req, t).await {
             Ok(c) => return Ok(c),
+            Err(BufferedLegError::GuardUnavailable { policy }) => {
+                return Err(GatewayError::GuardUnavailable { policy });
+            }
             Err(BufferedLegError::CircuitOpen { name }) => {
                 if let Some(next) = legs.get(i + 1) {
                     log_leg_fallback(route_name, leg, next, "circuit_open", None);
