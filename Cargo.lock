@@ -4294,8 +4294,10 @@ dependencies = [
  "serde_json",
  "synapse-context",
  "tokio",
+ "toml",
  "tower 0.5.3",
  "tracing",
+ "url",
 ]
 
 [[package]]
