@@ -55,6 +55,7 @@ pub struct Gateway {
     pub(crate) harnesses: Arc<crate::routing::harness_table::HarnessRouteTable>,
     pub(crate) uhp_sessions: Arc<crate::harness_planner::UhpSessionStore>,
     pub(crate) uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
+    pub(crate) access_policy: Arc<crate::rbac::AccessPolicy>,
     pub(crate) metrics: Arc<GatewayMetrics>,
 }
 
@@ -67,6 +68,8 @@ pub struct RequestCtx {
     pub user: Option<String>,
     /// Cryptographically attested workload identity, e.g. `spiffe://...` or RFC 8693 `act.sub`.
     pub agent_id: Option<String>,
+    /// Cryptographically verified OAuth 2.0 scopes from the inbound JWT/STS token.
+    pub scopes: Vec<String>,
     /// Conversation / agent thread (`x-synapse-thread` over HTTP).
     pub thread: Option<String>,
     /// Chat / work message within the thread (`x-synapse-message` over HTTP).
@@ -188,12 +191,18 @@ pub struct GatewayBuilder {
     ai_task_types: Option<crate::ai_task_type::AiTaskTypeTable>,
     harnesses: Option<crate::routing::harness_table::HarnessRouteTable>,
     uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
+    access_policy: Option<Arc<crate::rbac::AccessPolicy>>,
     metrics: Option<Arc<GatewayMetrics>>,
 }
 
 impl Gateway {
     pub fn builder() -> GatewayBuilder {
         GatewayBuilder::default()
+    }
+
+    /// Active RBAC [`crate::rbac::AccessPolicy`] governing MCP and A2A surfaces.
+    pub fn access_policy(&self) -> &Arc<crate::rbac::AccessPolicy> {
+        &self.access_policy
     }
 
     /// Client-facing model aliases (for `/v1/models` and discovery).
@@ -1245,6 +1254,18 @@ impl GatewayBuilder {
         self.uhp_runner = r;
         self
     }
+    /// Declarative RBAC policy governing MCP servers/tools and A2A agents.
+    /// Defaults to [`crate::rbac::AccessPolicy::permissive`].
+    pub fn access_policy(mut self, policy: crate::rbac::AccessPolicy) -> Self {
+        self.access_policy = Some(Arc::new(policy));
+        self
+    }
+    /// Shared [`crate::rbac::AccessPolicy`] handle. Defaults to
+    /// [`crate::rbac::AccessPolicy::permissive`].
+    pub fn access_policy_arc(mut self, policy: Arc<crate::rbac::AccessPolicy>) -> Self {
+        self.access_policy = Some(policy);
+        self
+    }
     /// Where every gateway metric is recorded. Defaults to a no-op. The guard
     /// engine always records here, whatever was attached to it before.
     pub fn metrics(mut self, metrics: Arc<GatewayMetrics>) -> Self {
@@ -1305,6 +1326,9 @@ impl GatewayBuilder {
             harnesses: Arc::new(self.harnesses.unwrap_or_default()),
             uhp_sessions: Arc::new(crate::harness_planner::UhpSessionStore::default()),
             uhp_runner: self.uhp_runner,
+            access_policy: self
+                .access_policy
+                .unwrap_or_else(|| Arc::new(crate::rbac::AccessPolicy::permissive())),
             routes: Arc::new(routes),
             metrics,
         })
@@ -2649,6 +2673,7 @@ mod tests {
             workspace: Some("ws-9".into()),
             user: Some("user-42".into()),
             agent_id: None,
+            scopes: Vec::new(),
             thread: Some("thread-9".into()),
             message: Some("msg-7".into()),
             user_task_type: Some("summarisation".into()),
@@ -3084,5 +3109,59 @@ mod tests {
                 budget
             )
         });
+    }
+
+    #[tokio::test]
+    async fn gateway_builder_defaults_to_permissive_and_accepts_access_policy() {
+        let default_gw = resolver_gateway("");
+        assert!(!default_gw.access_policy().is_enforcing());
+
+        let enforcing = crate::rbac::AccessPolicy::from_toml_str(
+            r#"
+            [[rules]]
+            tenants = ["acme"]
+            a2a_agents = ["invoice-agent"]
+            "#,
+        )
+        .unwrap();
+        let routes = RouteTable::from_toml_str(
+            "[routes.\"fast\"]\nlegs = [{ provider = \"qwen\", model = \"qwen-max\" }]",
+        )
+        .unwrap();
+        let store = Arc::new(InMemoryLedger::default());
+        let gw_val = Gateway::builder()
+            .routes(routes.clone())
+            .catalog(Catalog::for_test(vec![(
+                "qwen",
+                "http://127.0.0.1:1/v1".into(),
+            )]))
+            .pricing(PricingTable::default())
+            .ledger(LedgerHandle::spawn(
+                store.clone() as Arc<dyn LedgerStore>,
+                4,
+            ))
+            .access_policy(enforcing.clone())
+            .build()
+            .unwrap();
+        assert!(gw_val.access_policy().is_enforcing());
+        assert!(gw_val.access_policy().allows_a2a_agent(
+            &RequestCtx::default(),
+            "acme",
+            "invoice-agent"
+        ));
+
+        let shared = Arc::new(enforcing);
+        let gw_arc = Gateway::builder()
+            .routes(routes)
+            .catalog(Catalog::for_test(vec![(
+                "qwen",
+                "http://127.0.0.1:1/v1".into(),
+            )]))
+            .pricing(PricingTable::default())
+            .ledger(LedgerHandle::spawn(store as Arc<dyn LedgerStore>, 4))
+            .access_policy_arc(Arc::clone(&shared))
+            .build()
+            .unwrap();
+        assert!(Arc::ptr_eq(gw_arc.access_policy(), &shared));
     }
 }

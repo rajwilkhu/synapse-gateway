@@ -27,6 +27,7 @@ como una factura exacta: lee [Precisión](#accuracy) antes de facturar a cliente
 | Un bloqueo de escáner de guardrail de entrada (`op = "guard_input"`) | `guard` | `guard` y el nombre del escáner activado (por ejemplo `prompt_injection`); 0 tokens y coste `$0`. |
 | Una comprobación del clasificador Jev de guardrails (`op = "guard_classifier"`) | `guard` | `typesafe` y `classifier.model`. |
 | Una llamada A2A mediante proxy (`POST /a2a/agents/{id}`, `op = "a2a_call"`) | `a2a` | `a2a` y `<id>` (`route = "a2a:<id>"`); 0 tokens y coste `$0`. |
+| Una llamada gobernada a herramienta MCP (`/mcp/{server}` `tools/call`, `op = "mcp_call"`) | `mcp` | `mcp` y `<server>/<tool>` (`route = "mcp:<server>"`); 0 tokens y coste `$0`. |
 
 Las peticiones de chat y de embeddings fallidas no escriben ninguna fila: una petición sin
 streaming que falla, una petición con streaming que falla antes de su primer fragmento o una
@@ -48,13 +49,13 @@ El gateway crea la tabla `usage_events` al arrancar, en SQLite y en Postgres:
 | `id` | Id de la fila. |
 | `ts` | Cuándo terminó la petición, en UTC. SQLite lo guarda como texto RFC 3339. |
 | `tenant`, `workspace`, `user_id`, `thread_id`, `message_id` | Atribución a partir de los encabezados de la petición; consulta [Atribución por tenant](tenant-attribution.md). |
-| `route` | La ruta o el alias de embeddings al que llamó el cliente, o `a2a:<id>` en llamadas A2A mediante proxy. |
-| `provider`, `model` | El tramo que sirvió la petición, `a2a` / `<id>` para llamadas A2A, o `guard` / `typesafe` para las filas de guardrails. |
-| `lane` | `standard`, `native`, `jev`, `embedding`, `passthrough`, `a2a` o `guard`. |
+| `route` | La ruta o el alias de embeddings al que llamó el cliente, `a2a:<id>` en llamadas A2A mediante proxy, o `mcp:<server>` en llamadas gobernadas a herramientas MCP. |
+| `provider`, `model` | El tramo que sirvió la petición, `a2a` / `<id>` para llamadas A2A, `mcp` / `<server>/<tool>` para llamadas a herramientas MCP, o `guard` / `typesafe` para las filas de guardrails. |
+| `lane` | `standard`, `native`, `jev`, `embedding`, `passthrough`, `a2a`, `mcp` o `guard`. |
 | `input_tokens`, `output_tokens` | Número de tokens informado por el proveedor. |
 | `cost_usd` | Coste calculado a partir de `pricing.toml`. Consulta [Precios](../configuration/pricing.md#how-cost-is-computed). |
 | `request_id` | El id de la petición, compartido por todas las filas que escribe una misma petición. |
-| `status` | `ok`, `blocked` (para comprobaciones de guardrails bloqueadas), o `error` para streams y llamadas passthrough fallidos. |
+| `status` | `ok`, `denied` (para peticiones `a2a_call` y `mcp_call` denegadas por RBAC), `blocked` (para comprobaciones de guardrails, llamadas A2A y herramientas MCP bloqueadas), o `error` para streams, llamadas passthrough y errores upstream o RPC de MCP/A2A. |
 | `user_task_type`, `ai_task_type` | Clasificación de la tarea; consulta [Tipos de tarea de IA](tenant-attribution.md#ai-task-types). |
 
 ## Destinos {#sinks}
@@ -124,7 +125,8 @@ valor. `op` indica qué produjo el evento: `chat` para un chat completion o una 
 passthrough de Gemini, `embedding`, `route_decision` para una decisión del router Jev,
 `guard_input` para un bloqueo de escáner de guardrail de entrada, `guard_classifier` para una
 comprobación del clasificador Jev de guardrails, `systemone` para una llamada passthrough de
-Jev, o `a2a_call` para una llamada A2A mediante proxy. Las tablas de la base de datos no tienen
+Jev, `a2a_call` para una llamada A2A mediante proxy, o `mcp_call` para un `tools/call` MCP
+gobernado. Las tablas de la base de datos no tienen
 columna `op`.
 
 Cada mensaje lleva también atributos para filtros de suscripción: `EventType`

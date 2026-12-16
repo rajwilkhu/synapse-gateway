@@ -1,22 +1,28 @@
 ---
 sidebar_position: 5
 title: Hoja de ruta de MCP
-description: Lo que synapse-mcp todavía no soporta.
+description: Lo que las superficies de gateway MCP de Synapse todavía no soportan.
 ---
 
-La primera versión de `synapse-mcp` enruta cada servidor MCP por separado y solo reenvía
-herramientas. Todavía no se soporta:
+`synapse-gateway` monta un proxy MCP gobernado multitenant (`GET /mcp/servers`,
+`ANY /mcp/{server}`) alimentado desde `config/mcp.toml` y `/internal/mcp/servers`, mientras que
+`synapse-mcp` ofrece además un router independiente de loopback (`mcp_gateway_router`). Todavía
+no se soporta:
 
-- **Agregación de herramientas entre servidores.** No hay una superficie de herramientas
-  combinada. Cada servidor se alcanza en su propio path `/mcp/<server>`, y un cliente que
-  necesita varios servidores se conecta a cada path.
-- **Compatibilidad con SSE.** Los servidores upstream deben hablar Streamable HTTP; los
-  servidores que solo soportan el transporte heredado HTTP+SSE no se pueden registrar.
-- **Varias fijaciones de identidad concurrentes.** Solo hay una identidad activa por proceso a
-  la vez, en consonancia con el `ContextStore` de `synapse-context`.
-- **Recursos, prompts y otras capacidades.** Solo se reenvían `tools/list` y `tools/call`.
-- **Configuración estática.** No hay archivo semilla ni binario; los servidores se registran a
-  través de las rutas de administración o desde código. Consulta [Registro](./registration.md).
+- **Agregación de herramientas entre servidores.** No existe un espacio de nombres combinado en
+  un único endpoint. Los clientes descubren los servidores autorizados mediante `GET /mcp/servers`
+  y se conectan a cada servidor en su propia ruta `/mcp/<server>`.
+- **Transporte upstream heredado HTTP+SSE.** Los servidores MCP upstream deben hablar MCP
+  Streamable HTTP; los servidores que solo implementan el transporte HTTP+SSE obsoleto no se
+  pueden registrar.
+- **Recursos, prompts y otras capacidades MCP.** Solo se reenvían `tools/list` y `tools/call`.
+- **Registros dinámicos en memoria por instancia.** Los servidores añadidos en caliente mediante
+  `POST /internal/mcp/servers` residen en memoria en la instancia que recibió la llamada; define
+  los servidores compartidos en toda la flota mediante `config/mcp.toml` (`SYNAPSE_MCP_PATH`).
+- **Una única vinculación activa de `ContextStore` en `mcp_gateway_router` independiente.** Al
+  integrar `synapse-mcp::mcp_gateway_router` de forma independiente con `synapse-context` (en
+  lugar de usar el pool LRU multitenant de 256 clientes de `synapse-gateway`), solo hay una
+  vinculación activa de `ContextStore` a la vez por proceso de sandbox.
 
 Las mismas carencias figuran junto a las del resto de Synapse en
 [Limitaciones y hoja de ruta](../../reference/limitations-roadmap.md#synapse-mcp).

@@ -86,12 +86,39 @@ successful requests are counted, and the duration covers the serving leg alone. 
   example `message/send`, `message/stream`, or `tasks/get`).
 - `mode` is `unary` for buffered JSON responses and `stream` for `text/event-stream` SSE
   responses (or pre-upstream failures on streaming requests).
-- `outcome` is `ok`, `rpc_error` (upstream returned a JSON-RPC `error` object), `blocked`
-  (rejected by input or output guardrails, or unavailable classifier), or `upstream_error`
-  (transport failure, oversized payload/frame, or upstream non-`2xx` HTTP status). For SSE
-  streams, both metrics are recorded once when the stream finishes, blocks, or disconnects.
+- `outcome` is `ok`, `denied` (rejected by [`access_policy.toml`](../configuration/access-policy.md)),
+  `rpc_error` (upstream returned a JSON-RPC `error` object), `blocked` (rejected by input or
+  output guardrails, or unavailable classifier), or `upstream_error` (transport failure, oversized
+  payload/frame, or upstream non-`2xx` HTTP status). For SSE streams, both metrics are recorded
+  once when the stream finishes, blocks, or disconnects.
 
 See [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
+
+### MCP {#mcp}
+
+| Metric | Type | Unit | Labels |
+|---|---|---|---|
+| `synapse_mcp_requests_total` | Counter | requests | `server`, `tool`, `outcome` |
+| `synapse_mcp_request_duration_seconds` | Histogram | seconds | `server`, `tool` |
+
+- `server` is the MCP server name from `/mcp/{server}`, and `tool` is the MCP tool name on
+  `tools/call` or `"_list"` on `tools/list`.
+- `outcome` is `ok`, `denied` (rejected by `access_policy.toml`), `blocked` (rejected by input or
+  output guardrails, or unavailable classifier), `rpc_error` (upstream returned an MCP `ErrorData`
+  or `CallToolResult` with `is_error = true`), or `upstream_error` (transport, connection, or
+  timeout failure).
+
+See [synapse-mcp](../synapse-family/mcp/overview.md) and
+[HTTP API](./http-api.md#mcp-tool-gateway).
+
+### Access policy (RBAC) {#access-policy-rbac}
+
+| Metric | Type | Unit | Labels |
+|---|---|---|---|
+| `synapse_rbac_decisions_total` | Counter | decisions | `surface`, `effect` |
+
+Recorded whenever [`access_policy.toml`](../configuration/access-policy.md) is enforcing
+(`is_enforcing() == true`). `surface` is `mcp` or `a2a`; `effect` is `allow` or `deny`.
 
 ### Guardrails
 
@@ -102,9 +129,9 @@ See [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
 | `synapse_guard_scan_duration_seconds` | Histogram | seconds | `lane`, `direction`, `policy` |
 | `synapse_guard_classifier_score` | Histogram | score | `policy`, `question` |
 
-`lane` is `chat`, `passthrough`, `embeddings`, `jev`, `a2a` or `write` (library users only), a different set of values from the
+`lane` is `chat`, `passthrough`, `embeddings`, `jev`, `a2a`, `mcp` or `write` (library users only), a different set of values from the
 `lane` label on `synapse_requests_total` (`standard`, `native` or `jev`). `direction` is `input`,
-or `output` for chat and A2A responses screened by `output_scanners`, with one scan per response (or SSE stream). `outcome` is
+or `output` for chat, A2A, and MCP `tools/call` responses screened by `output_scanners`, with one scan per response (or SSE stream). `outcome` is
 `pass`, `flag`, `masked`, `block`, `observe` or `classifier_error`; `severity` is `block`, `warn` or `info`.
 `question` is a classifier question name. See
 [Guardrails policy](../configuration/guardrails-policy.md#metrics).

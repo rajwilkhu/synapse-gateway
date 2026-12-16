@@ -1,56 +1,82 @@
 ---
 sidebar_position: 1
 title: synapse-mcp
-description: synapse-mcp es una biblioteca que enruta llamadas a herramientas MCP sobre Streamable HTTP hacia servidores MCP upstream registrados bajo demanda, inyectando la identidad del tenant desde un almacén de contexto compartido.
+description: Gateway gobernado de herramientas MCP integrado en synapse-gateway y crate de biblioteca independiente sobre Streamable HTTP (synapse-mcp).
 ---
 
-`synapse-mcp` es un gateway [Model Context Protocol](https://modelcontextprotocol.io/) (MCP)
-bajo demanda. Un cliente, normalmente código que se ejecuta en un sandbox, habla MCP sobre
-Streamable HTTP con `/mcp/{server}` en un listener de loopback. El gateway reenvía cada llamada
-a herramienta al servidor MCP upstream registrado con ese nombre, por una conexión propia que
-lleva los encabezados de identidad del tenant actual. El cliente nunca ve la URL del upstream y
-no puede fijar su propia identidad.
-
-Está construido sobre [`rmcp`](https://docs.rs/rmcp) 2.2, el SDK oficial de MCP para Rust.
+Synapse gobierna servidores de herramientas [Model Context Protocol](https://modelcontextprotocol.io/)
+(MCP) construido sobre [`rmcp`](https://docs.rs/rmcp) 2.2, el SDK oficial de MCP para Rust. Los
+clientes hablan MCP sobre Streamable HTTP con `/mcp/{server}` mientras Synapse mantiene privadas
+las URLs upstream y las credenciales de API de los backends, sella la identidad verificada del
+tenant y de la carga de trabajo, y aplica políticas antes y después de cada ejecución de
+herramienta.
 
 ## Cuándo usarlo {#when-to-use-it}
 
-Úsalo junto a [`synapse-proxy`](../proxy/overview.md) cuando código no confiable tenga que
-llamar a servidores MCP en nombre de un tenant: tu plano de control fija el tenant y registra
-los servidores que puede usar la sesión, y el sandbox solo alcanza esos servidores, y solo como
-ese tenant.
+MCP funciona en dos modos de despliegue dentro de Synapse:
+
+1. **Integrado en `synapse-gateway` (Agent Gateway multitenant)**:
+   - Carga los servidores MCP upstream al arrancar desde `config/mcp.toml` (`SYNAPSE_MCP_PATH`)
+     con expansión `${ENV_VAR}` de credenciales de salida hacia el backend, y monta
+     `POST /internal/mcp/servers` y `DELETE /internal/mcp/servers/{name}` en
+     `SYNAPSE_ADMIN_ADDR` (`127.0.0.1:8081` por defecto).
+   - Sirve un catálogo filtrado por RBAC con URLs reescritas al gateway en `GET /mcp/servers` y
+     un proxy Streamable HTTP en `POST` / `GET` / `DELETE /mcp/{server}` (límite de cuerpo de
+     `16 MiB`) en `SYNAPSE_ADDR` detrás de `GatewayAuth` (`SPIFFE mTLS`, `STS RFC 8693` +
+     `DPoP RFC 9449`, o JWTs `OIDC`).
+   - Vincula cada `Mcp-Session-Id` a `(server, principal)` en una tabla LRU acotada de 1024
+     sesiones y mantiene un pool LRU multitenant concurrente de 256 clientes `rmcp` upstream que
+     inyecta las credenciales del servidor junto con los encabezados verificados
+     `x-synapse-tenant`, `x-synapse-workspace`, `x-synapse-user` y `x-synapse-agent-id`.
+   - Aplica RBAC declarativo de denegación por defecto desde
+     [`access_policy.toml`](../../configuration/access-policy.md) (filtrando `GET /mcp/servers` y
+     `tools/list`, y protegiendo `tools/call` con `-32003`), inspecciona y enmascara in situ los
+     argumentos y resultados de las herramientas mediante
+     [`GuardLane::Mcp`](../../configuration/guardrails-policy.md) (`-32001` al bloquear, `-32002`
+     cuando un clasificador fail-closed no está disponible), y registra métricas
+     `synapse_mcp_*` / `synapse_rbac_decisions_total` junto con filas `mcp_call` en el libro mayor
+     de costes.
+2. **Integrado de forma independiente mediante el crate `synapse-mcp`**:
+   - Úsalo junto a [`synapse-proxy`](../proxy/overview.md) (por ejemplo, en un broker de sandbox)
+     cuando código no confiable en loopback `127.0.0.1` deba llamar a servidores MCP en nombre de
+     una única sesión activa fijada en un `ContextStore` compartido.
+
+```text
+Agente / SDK ──mTLS / DPoP / OIDC──▶ synapse-gateway  GET /mcp/servers y /mcp/<server>
+                                       │ GatewayAuth + vínculo (server, principal) de Mcp-Session-Id
+                                       │ AccessPolicy (Deny > Allow > Default-Deny)
+                                       │ GuardLane::Mcp (escaneo/máscara de argumentos y salida)
+                                       │ Pool LRU de 256 clientes rmcp (credenciales ${ENV_VAR} + x-synapse-*)
+                                       ▼
+                                    servidor MCP upstream
+```
 
 ## Qué es {#what-it-is}
 
-`synapse-mcp` es una biblioteca, no un programa. Proporciona dos routers de axum que tu
-aplicación monta:
+`crates/synapse-mcp` proporciona el registro compartido de servidores MCP, el cargador semilla
+`mcp.toml`, el router de administración y el router independiente de loopback:
 
-- `mcp_gateway_router` sirve `/mcp/{server}`, el endpoint MCP al que se conectan los clientes.
-- `mcp_admin_router` sirve `POST /internal/mcp/servers` y
-  `DELETE /internal/mcp/servers/{name}`, que registran los servidores upstream.
+- `McpRegistry` + `seed` (`seed_from_path`, `parse_seed_toml`) almacenan las URLs de los
+  servidores MCP upstream, los TTL opcionales, los nombres de `policy` de guardrails y los
+  encabezados `headers` de salida con redacción de secretos en `Debug` (usados tanto por
+  `synapse-gateway` como por integradores independientes).
+- `mcp_admin_router` sirve `POST /internal/mcp/servers` y `DELETE /internal/mcp/servers/{name}`
+  (montado automáticamente por `synapse-gateway` en `SYNAPSE_ADMIN_ADDR`, o montado por tu propia
+  aplicación).
+- `mcp_gateway_router` sirve un router `/mcp/{server}` monotenant independiente en loopback
+  respaldado por el `ContextStore` de `synapse-context` (mientras que `synapse-gateway` usa su
+  propio `mcp_public_and_proxy_router` multitenant en
+  `crates/synapse-gateway/src/mcp_gateway.rs`).
 
-Ni el binario del proxy ni el del gateway los montan. No hay puerto por defecto ni archivo de
-configuración: tu aplicación elige los listeners y construye la configuración.
-
-```text
-sandbox code ──MCP / Streamable HTTP──▶ your app, 127.0.0.1  /mcp/<server>
-                                          │ registry.resolve(<server>)   → upstream URL, or error
-                                          │ ContextStore.resolve()       → identity, or fail closed
-                                          │ upstream rmcp client with the identity headers set
-                                          ▼
-                                       upstream MCP server
-```
-
-El gateway expone solo herramientas. `tools/list` y `tools/call` se reenvían al upstream; los
-recursos, los prompts y las demás capacidades de MCP no se ofrecen.
+Ambas superficies exponen herramientas MCP (`tools/list` y `tools/call`); no se reenvían prompts,
+recursos ni otras capacidades del servidor.
 
 ## Montarlo junto al proxy {#mount-it-next-to-the-proxy}
 
-El gateway lee la identidad de un `ContextStore` (de `synapse-context`). Comparte el almacén del
-proxy, y una identidad fijada mediante el `POST /internal/bind` del proxy se aplica de inmediato
-a las llamadas MCP. Este esbozo construye el proxy a partir de su archivo de configuración,
-añade las rutas de administración de MCP al listener de administración del proxy y sirve el
-gateway MCP en su propio listener de loopback:
+Cuando integras `synapse-mcp` de forma independiente junto a `synapse-proxy` (en lugar de ejecutar
+`synapse-gateway`), `mcp_gateway_router` lee la identidad de un `ContextStore` (de
+`synapse-context`). Comparte el almacén del proxy, y una identidad fijada mediante el
+`POST /internal/bind` del proxy se aplica de inmediato a las llamadas MCP:
 
 ```rust
 use std::sync::Arc;
@@ -91,19 +117,16 @@ async fn serve_mcp() -> anyhow::Result<()> {
 }
 ```
 
-Un servicio real también sirve los listeners de plano de datos y de métricas del proxy, y
-exporta el `Registry` que devuelve `Metrics::new`; el
+Un servicio independiente real también sirve los listeners de plano de datos y de métricas del
+proxy, y exporta el `Registry` que devuelve `Metrics::new`; el
 [`main.rs`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-proxy/src/main.rs)
 del proxy muestra cómo. Pasa `None` en lugar de `GatewayMetrics` para no registrar métricas.
 
 ## Más información {#learn-more}
 
-- [Registro](./registration.md): añade y elimina servidores MCP upstream.
-- [Inyección de identidad](./identity-injection.md): qué encabezados se envían al upstream y
-  cuándo una llamada falla de forma cerrada.
-- [Seguridad](./security.md): las comprobaciones de loopback y de `Host`, y lo que revelan los
-  errores.
+- [Registro](./registration.md): carga servidores desde `config/mcp.toml`, usa `/internal/mcp/servers` o regístralos en Rust.
+- [Inyección de identidad](./identity-injection.md): credenciales `${ENV_VAR}` de salida + encabezados verificados `x-synapse-*` en `synapse-gateway`, y reglas `ContextStore` en `synapse-mcp` independiente.
+- [Política de acceso (RBAC)](../../configuration/access-policy.md): autorización de mínimo privilegio y denegación por defecto para servidores/herramientas MCP y agentes A2A.
+- [Seguridad](./security.md): `GatewayAuth`, vinculación de propiedad de `Mcp-Session-Id`, aislamiento de credenciales de salida y comprobaciones de loopback/`Host` en modo independiente.
 - [Hoja de ruta](./roadmap.md): lo que todavía no está soportado.
-- Las métricas del gateway están en el
-  [catálogo de métricas](../../reference/metrics-catalogue.md#synapse-mcp), y la API está en
-  [docs.rs](https://docs.rs/synapse-mcp).
+- Las métricas están documentadas en [Métricas MCP del gateway](../../reference/metrics-catalogue.md#mcp) y [métricas independientes de `synapse-mcp`](../../reference/metrics-catalogue.md#synapse-mcp), los contratos HTTP están en [API HTTP](../../reference/http-api.md#mcp-tool-gateway), y la API del crate Rust está en [docs.rs](https://docs.rs/synapse-mcp).

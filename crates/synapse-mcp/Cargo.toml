@@ -18,6 +18,8 @@ tokio = { workspace = true }
 tower = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }
+url = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 # Optional gateway metrics: instruments are built on a `Meter` the broker

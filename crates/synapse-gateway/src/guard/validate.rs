@@ -56,21 +56,20 @@ pub fn validate_guardrails(
     }
 }
 
-/// Validates `(agent_id, policy)` references from A2A agents against
-/// `guardrails`. Agents without an explicit policy are ignored by the caller;
-/// if no agent names a policy, returns `Ok(())`.
-pub fn validate_a2a_policy_refs<'a>(
+fn validate_surface_policy_refs<'a>(
     mode: GuardrailsMode,
     path: &str,
     guardrails: Option<&GuardrailsConfig>,
-    agents: impl IntoIterator<Item = (&'a str, &'a str)>,
+    surface: &str,
+    entity_label: &str,
+    refs: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> anyhow::Result<()> {
-    let agents: Vec<(&'a str, &'a str)> = agents
+    let refs: Vec<(&'a str, &'a str)> = refs
         .into_iter()
         .map(|(id, p)| (id, p.trim()))
         .filter(|(_, p)| !p.is_empty())
         .collect();
-    if agents.is_empty() {
+    if refs.is_empty() {
         return Ok(());
     }
     let Some(cfg) = guardrails else {
@@ -79,15 +78,15 @@ pub fn validate_a2a_policy_refs<'a>(
                 "guardrails file '{path}' not found; set SYNAPSE_GUARDRAILS=optional to run without guardrails"
             ),
             GuardrailsMode::Optional => {
-                tracing::warn!(path, "guardrails file absent; a2a guardrails are off");
+                tracing::warn!(path, "guardrails file absent; {surface} guardrails are off");
                 Ok(())
             }
         };
     };
-    let undefined: Vec<String> = agents
+    let undefined: Vec<String> = refs
         .into_iter()
         .filter(|(_, policy)| !cfg.guardrails.contains_key(*policy))
-        .map(|(id, policy)| format!("a2a agent '{id}' names undefined policy '{policy}'"))
+        .map(|(id, policy)| format!("{entity_label} '{id}' names undefined policy '{policy}'"))
         .collect();
     match (undefined.is_empty(), mode) {
         (true, _) => Ok(()),
@@ -102,6 +101,18 @@ pub fn validate_a2a_policy_refs<'a>(
             Ok(())
         }
     }
+}
+
+/// Validates `(agent_id, policy)` references from A2A agents against
+/// `guardrails`. Agents without an explicit policy are ignored by the caller;
+/// if no agent names a policy, returns `Ok(())`.
+pub fn validate_a2a_policy_refs<'a>(
+    mode: GuardrailsMode,
+    path: &str,
+    guardrails: Option<&GuardrailsConfig>,
+    agents: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> anyhow::Result<()> {
+    validate_surface_policy_refs(mode, path, guardrails, "a2a", "a2a agent", agents)
 }
 
 /// Validates guardrail policy references declared in an `a2a.toml` seed file.
@@ -120,6 +131,36 @@ pub fn validate_a2a_policies(
         .iter()
         .filter_map(|a| a.policy.as_deref().map(|p| (a.id.as_str(), p)));
     validate_a2a_policy_refs(mode, path, guardrails, agents)
+}
+
+/// Validates `(server_name, policy)` references from MCP servers against
+/// `guardrails`. Servers without an explicit policy are ignored by the caller;
+/// if no server names a policy, returns `Ok(())`.
+pub fn validate_mcp_policy_refs<'a>(
+    mode: GuardrailsMode,
+    path: &str,
+    guardrails: Option<&GuardrailsConfig>,
+    servers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> anyhow::Result<()> {
+    validate_surface_policy_refs(mode, path, guardrails, "mcp", "mcp server", servers)
+}
+
+/// Validates guardrail policy references declared in an `mcp.toml` seed file.
+#[cfg(feature = "server")]
+pub fn validate_mcp_policies(
+    mode: GuardrailsMode,
+    path: &str,
+    guardrails: Option<&GuardrailsConfig>,
+    mcp_seed: Option<&synapse_mcp::McpSeedFile>,
+) -> anyhow::Result<()> {
+    let Some(seed) = mcp_seed else {
+        return Ok(());
+    };
+    let servers = seed
+        .mcp_servers
+        .iter()
+        .filter_map(|s| s.policy.as_deref().map(|p| (s.name.as_str(), p)));
+    validate_mcp_policy_refs(mode, path, guardrails, servers)
 }
 
 const MASKABLE: [&str; 3] = ["secrets", "pii", "ban_substrings"];
@@ -573,6 +614,154 @@ mod tests {
         )
         .unwrap();
         assert!(validate_a2a_policies(
+            GuardrailsMode::Required,
+            "g.toml",
+            Some(&strict),
+            Some(&seed_ok),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn mcp_policy_refs_validate_under_required_and_optional() {
+        let strict = cfg("[guardrails.strict]\nscanners = []");
+
+        // Empty server policy list passes even when guardrails is None under Required.
+        assert!(validate_mcp_policy_refs(
+            GuardrailsMode::Required,
+            "guardrails.toml",
+            None,
+            std::iter::empty(),
+        )
+        .is_ok());
+
+        // Whitespace-only policy names are ignored.
+        assert!(validate_mcp_policy_refs(
+            GuardrailsMode::Required,
+            "guardrails.toml",
+            None,
+            [("erp", "   ")],
+        )
+        .is_ok());
+
+        // Server naming a policy when guardrails is None fails under Required, passes under Optional.
+        let err_missing_file = validate_mcp_policy_refs(
+            GuardrailsMode::Required,
+            "guardrails.toml",
+            None,
+            [("erp", "strict")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_missing_file.contains("guardrails file 'guardrails.toml' not found")
+                && err_missing_file.contains("SYNAPSE_GUARDRAILS=optional"),
+            "{err_missing_file}"
+        );
+        assert!(validate_mcp_policy_refs(
+            GuardrailsMode::Optional,
+            "guardrails.toml",
+            None,
+            [("erp", "strict")],
+        )
+        .is_ok());
+
+        // Undefined policy fails under Required naming the mcp server and policy, passes under Optional.
+        let err_undef = validate_mcp_policy_refs(
+            GuardrailsMode::Required,
+            "guardrails.toml",
+            Some(&strict),
+            [("ok-mcp", "strict"), ("bad-mcp", "nonexistent")],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_undef.contains("mcp server 'bad-mcp' names undefined policy 'nonexistent'")
+                && err_undef.contains("in 'guardrails.toml'"),
+            "{err_undef}"
+        );
+        assert!(validate_mcp_policy_refs(
+            GuardrailsMode::Optional,
+            "guardrails.toml",
+            Some(&strict),
+            [("bad-mcp", "nonexistent")],
+        )
+        .is_ok());
+
+        // All defined policies pass under Required.
+        assert!(validate_mcp_policy_refs(
+            GuardrailsMode::Required,
+            "guardrails.toml",
+            Some(&strict),
+            [("ok-mcp", "strict")],
+        )
+        .is_ok());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn validate_mcp_policies_checks_seed_file() {
+        let strict = cfg("[guardrails.strict]\nscanners = []");
+        assert!(validate_mcp_policies(GuardrailsMode::Required, "g.toml", None, None).is_ok());
+
+        let no_policy_seed = synapse_mcp::parse_seed_toml_with_env(
+            r#"
+            [[mcp_servers]]
+            name = "erp"
+            url = "https://erp.internal/mcp"
+            "#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert!(validate_mcp_policies(
+            GuardrailsMode::Required,
+            "g.toml",
+            None,
+            Some(&no_policy_seed),
+        )
+        .is_ok());
+
+        let seed_with_undef = synapse_mcp::parse_seed_toml_with_env(
+            r#"
+            [[mcp_servers]]
+            name = "erp"
+            url = "https://erp.internal/mcp"
+            policy = "missing_pol"
+            "#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let err = validate_mcp_policies(
+            GuardrailsMode::Required,
+            "g.toml",
+            Some(&strict),
+            Some(&seed_with_undef),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("mcp server 'erp' names undefined policy 'missing_pol'"),
+            "{err}"
+        );
+        assert!(validate_mcp_policies(
+            GuardrailsMode::Optional,
+            "g.toml",
+            Some(&strict),
+            Some(&seed_with_undef),
+        )
+        .is_ok());
+
+        let seed_ok = synapse_mcp::parse_seed_toml_with_env(
+            r#"
+            [[mcp_servers]]
+            name = "erp"
+            url = "https://erp.internal/mcp"
+            policy = "strict"
+            "#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert!(validate_mcp_policies(
             GuardrailsMode::Required,
             "g.toml",
             Some(&strict),

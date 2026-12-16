@@ -1,23 +1,27 @@
 ---
 sidebar_position: 5
 title: MCP roadmap
-description: What synapse-mcp doesn't support yet.
+description: What Synapse's MCP gateway surfaces do not support yet.
 ---
 
-The first version of `synapse-mcp` routes each MCP server separately and forwards tools only.
-Not yet supported:
+`synapse-gateway` mounts a multi-tenant governed MCP proxy (`GET /mcp/servers`, `ANY /mcp/{server}`)
+seeded from `config/mcp.toml` and `/internal/mcp/servers`, while `synapse-mcp` also provides a
+standalone loopback router (`mcp_gateway_router`). Not yet supported:
 
-- **Tool aggregation across servers.** There is no merged tool surface. Each server is reached
-  at its own `/mcp/<server>` path, and a client that needs several servers connects to each
-  path.
-- **SSE back-compat.** Upstream servers must speak Streamable HTTP; servers that support only
-  the legacy HTTP+SSE transport can't be registered.
-- **Several concurrent identity bindings.** One identity is active per process at a time,
-  matching `synapse-context`'s `ContextStore`.
-- **Resources, prompts and other capabilities.** Only `tools/list` and `tools/call` are
-  forwarded.
-- **Static configuration.** There is no seed file and no binary; servers are registered
-  through the admin routes or in code. See [Registration](./registration.md).
+- **Tool aggregation across servers.** There is no merged single-endpoint tool namespace. Callers
+  discover authorized servers via `GET /mcp/servers` and connect to each server at its own
+  `/mcp/<server>` path.
+- **Legacy HTTP+SSE upstream transport.** Upstream MCP servers must speak MCP Streamable HTTP;
+  servers that implement only the deprecated HTTP+SSE transport cannot be registered.
+- **Resources, prompts, and other MCP capabilities.** Only `tools/list` and `tools/call` are
+  proxied.
+- **In-memory dynamic registrations per instance.** Servers added at runtime via
+  `POST /internal/mcp/servers` live in memory on the instance that received the admin call; seed
+  shared fleet-wide servers via `config/mcp.toml` (`SYNAPSE_MCP_PATH`).
+- **Single active `ContextStore` binding in standalone `mcp_gateway_router`.** When embedding
+  `synapse-mcp::mcp_gateway_router` standalone with `synapse-context` (instead of running
+  `synapse-gateway`'s multi-tenant 256-client LRU pool), one `ContextStore` binding is active at
+  a time per sandbox process.
 
-The same gaps are listed with the rest of Synapse's in
+The same gaps are listed alongside the rest of Synapse in
 [Limitations and roadmap](../../reference/limitations-roadmap.md#synapse-mcp).

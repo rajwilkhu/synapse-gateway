@@ -58,6 +58,8 @@ anyhow = { workspace = true }
 thiserror = "1"
 synapse-a2a = { workspace = true, optional = true }
 synapse-identity = { workspace = true, optional = true }
+synapse-mcp = { workspace = true, optional = true }
+rmcp = { workspace = true, optional = true }
 tokio-rustls = { version = "0.26", optional = true }
 hyper = { version = "1", features = ["server", "http1", "http2"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"], optional = true }
@@ -83,6 +85,8 @@ server = [
     "dep:tower-http",
     "dep:synapse-a2a",
     "dep:synapse-identity",
+    "dep:synapse-mcp",
+    "dep:rmcp",
     "dep:tokio-rustls",
     "dep:hyper",
     "dep:hyper-util",

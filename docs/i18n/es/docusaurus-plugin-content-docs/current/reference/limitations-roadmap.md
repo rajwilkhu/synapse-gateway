@@ -11,14 +11,15 @@ depender de ello. Cada punto enlaza a la página que lo trata en detalle.
 
 Esto no está en la versión actual y está planificado para versiones futuras:
 
-- **Autenticación de entrada.** No hay claves de API ni autenticación de clientes. Ejecuta el
-  gateway detrás de un API gateway, un ingress o un service mesh que autentique a los clientes;
-  consulta [Seguridad](../operating/security.md#callers-arent-authenticated).
-- **Limitación de tasa.** Nada limita la rapidez con la que un cliente puede gastar tu cuota.
-  Aplica los límites delante del gateway.
-- **Recarga dinámica de rutas.** No hay ninguna API de administración para cambiar las rutas.
-  Cada archivo de configuración se lee una sola vez al arrancar, así que un cambio requiere un
-  reinicio; consulta [Claves de configuración](./configuration-keys.md).
+- **Limitación de tasa y cuotas.** Aunque `synapse-gateway` soporta autenticación de entrada
+  SPIFFE mTLS, STS/DPoP y OIDC (`SYNAPSE_AUTH_MODE`) además de RBAC declarativo
+  (`SYNAPSE_ACCESS_POLICY_MODE`), nada dentro del gateway limita la velocidad a la que un cliente
+  autorizado puede consumir tu cuota. Aplica límites de tasa y presupuestos delante del gateway.
+- **Recarga dinámica de rutas y políticas.** Aunque los agentes A2A (`/internal/a2a/agents`) y
+  los servidores MCP (`/internal/mcp/servers`) pueden registrarse en ejecución, `routes.toml`,
+  `pricing.toml`, `guardrails.toml` y `access_policy.toml` se leen una sola vez al arrancar, así
+  que cualquier cambio requiere un reinicio; consulta
+  [Claves de configuración](./configuration-keys.md).
 
 ## Campos de la petición {#request-fields}
 
@@ -36,8 +37,9 @@ resto sin error:
   [Otros campos de la petición](../guides/native-vertex.md#other-request-fields).
 - Los fragmentos del streaming no llevan `usage`. Los recuentos de tokens van al registro de
   costes y a las métricas.
-- Los cuerpos de las peticiones están limitados a 2 MB. Envía los medios grandes a Vertex AI
-  mediante una URI de Cloud Storage.
+- Los cuerpos de las peticiones de chat están limitados a 2 MB (`POST /a2a/agents/{id}` y
+  `/mcp/{server}` admiten hasta 16 MiB). Envía los medios grandes a Vertex AI mediante una URI de
+  Cloud Storage.
 
 ## Resiliencia {#resilience}
 
@@ -57,8 +59,8 @@ resto sin error:
   tramo `vertex`. Consulta [Tiempos de espera](../guides/native-vertex.md#timeouts).
 - **El streaming en el carril estándar no tiene tiempo de espera de inactividad** una vez que ha
   llegado el primer fragmento.
-- **`SYNAPSE_REQUEST_TIMEOUT_SECS` cubre toda la respuesta** en todos los carriles, así que las
-  generaciones largas fallan a mitad del stream salvo que lo aumentes. Consulta
+- **`SYNAPSE_REQUEST_TIMEOUT_SECS` cubre toda la respuesta** en todos los carriles de modelos, así
+  que las generaciones largas fallan a mitad del stream salvo que lo aumentes. Consulta
   [Streaming y llamadas a herramientas](../guides/streaming-and-tools.md#timeouts).
 
 ## Observabilidad {#observability}
@@ -66,9 +68,9 @@ resto sin error:
 - **Sin trazas.** El gateway solo registra métricas de OpenTelemetry; no emite spans de
   OpenTelemetry ni propaga el contexto de traza a los proveedores. Consulta
   [Logs](../operating/logging.md#tracing).
-- **Sin métrica para los chat completions fallidos.** Las métricas de peticiones solo cuentan
-  las peticiones que produjeron una respuesta. Mide las tasas de error delante del gateway;
-  consulta
+- **Sin métrica para los chat completions fallidos.** Las métricas de peticiones de chat solo
+  cuentan las peticiones que produjeron una respuesta. Mide las tasas de error de chat delante
+  del gateway; consulta
   [Qué cuentan las métricas de peticiones](../operating/metrics.md#what-the-request-metrics-count).
 - **Solo logs en texto plano.** No hay formato de log JSON ni log de accesos. Consulta
   [Logs](../operating/logging.md).
@@ -91,9 +93,10 @@ explica cada carencia.
   `SIGTERM`: las peticiones en curso se cortan y las filas del registro de costes que siguen en
   la cola se pierden.
   Consulta [Detención](../deployment/docker.md#stopping).
-- **El registro A2A está en memoria, por instancia.** Los agentes registrados mediante la API de
-  administración solo existen en la instancia que recibió la llamada, y se pierden al reiniciar.
-  Carga los agentes compartidos desde `a2a.toml`; consulta
+- **Los registros dinámicos A2A y MCP están en memoria, por instancia.** Los agentes y servidores
+  MCP registrados en ejecución mediante `/internal/a2a/agents` o `/internal/mcp/servers` solo
+  existen en la instancia que recibió la llamada, y se pierden al reiniciar. Carga las entradas
+  compartidas en toda la flota desde `a2a.toml` y `mcp.toml`; consulta
   [Ejecutar más de una instancia](../deployment/production-checklist.md#running-more-than-one-instance).
 - **SQLite es de un solo nodo.** Varias instancias necesitan un destino compartido, como
   Postgres; consulta [Destinos](../guides/cost-ledger.md#sinks).
@@ -102,10 +105,16 @@ explica cada carencia.
 
 ## synapse-mcp {#synapse-mcp}
 
-El crate del gateway MCP enruta cada servidor MCP por separado. Todavía no se admite:
+`synapse-gateway` sirve MCP multitenant gobernado en `/mcp/{server}` y `GET /mcp/servers`, y
+`synapse-mcp` ofrece además un router independiente de loopback (`mcp_gateway_router`). Todavía
+no se admite:
 
 - **Agregación de herramientas entre servidores.** No hay una superficie de herramientas
   combinada; a cada servidor se accede en su propio path `/mcp/<server>`.
-- **Compatibilidad con SSE** para servidores upstream que solo hablan el transporte SSE heredado.
-- **Varias vinculaciones de identidad simultáneas.** Solo hay un overlay de identidad activo a la
-  vez, en línea con el `ContextStore` de `synapse-context`.
+- **Compatibilidad con SSE** para servidores upstream que solo hablan el transporte HTTP+SSE
+  heredado.
+- **Recursos, prompts y otras capacidades MCP** más allá de `tools/list` y `tools/call`.
+- **Vinculaciones concurrentes en `mcp_gateway_router` independiente.** Mientras que
+  `synapse-gateway` mantiene un pool de hasta 256 sesiones upstream multitenant concurrentes,
+  `synapse-mcp::mcp_gateway_router` independiente usa el `ContextStore` de `synapse-context` (un
+  único overlay de identidad activo por proceso de sandbox).

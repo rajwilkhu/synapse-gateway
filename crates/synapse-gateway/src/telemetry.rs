@@ -58,6 +58,9 @@ pub struct GatewayMetrics {
     auth_requests: Counter<u64>,
     a2a_requests: Counter<u64>,
     a2a_request_duration: Histogram<f64>,
+    mcp_requests: Counter<u64>,
+    mcp_request_duration: Histogram<f64>,
+    rbac_decisions: Counter<u64>,
 }
 
 impl Default for GatewayMetrics {
@@ -117,6 +120,9 @@ impl GatewayMetrics {
             auth_requests: meter.u64_counter("synapse_auth_requests_total").build(),
             a2a_requests: meter.u64_counter("synapse_a2a_requests_total").build(),
             a2a_request_duration: seconds_histogram(meter, "synapse_a2a_request_duration_seconds"),
+            mcp_requests: meter.u64_counter("synapse_mcp_requests_total").build(),
+            mcp_request_duration: seconds_histogram(meter, "synapse_mcp_request_duration_seconds"),
+            rbac_decisions: meter.u64_counter("synapse_rbac_decisions_total").build(),
         }
     }
 
@@ -380,6 +386,36 @@ impl GatewayMetrics {
             ],
         );
     }
+
+    /// One governed MCP request (`tools/call` or `tools/list` as `tool = "_list"`).
+    pub fn mcp_request(&self, server: &str, tool: &str, outcome: &'static str, secs: f64) {
+        self.mcp_requests.add(
+            1,
+            &[
+                KeyValue::new("server", server.to_string()),
+                KeyValue::new("tool", tool.to_string()),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+        self.mcp_request_duration.record(
+            secs,
+            &[
+                KeyValue::new("server", server.to_string()),
+                KeyValue::new("tool", tool.to_string()),
+            ],
+        );
+    }
+
+    /// One enforcing RBAC policy evaluation across MCP or A2A surfaces.
+    pub fn rbac_decision(&self, surface: &'static str, effect: &'static str) {
+        self.rbac_decisions.add(
+            1,
+            &[
+                KeyValue::new("surface", surface),
+                KeyValue::new("effect", effect),
+            ],
+        );
+    }
 }
 
 fn lane_label(lane: &Lane) -> &'static str {
@@ -541,6 +577,8 @@ mod tests {
         m.harness_turn("auto", "claude-code", "claude-opus-5", "ok", 1.25);
         m.auth_request("strict", "dpop", "ok");
         m.a2a_request("ghg-emissions", "message/send", "unary", "ok", 0.18);
+        m.mcp_request("erp", "read_invoice", "ok", 0.15);
+        m.rbac_decision("mcp", "allow");
     }
 
     #[cfg(feature = "server")]
@@ -576,6 +614,8 @@ mod tests {
         m.routing_decision_duration("auto", 0.12);
         m.auth_request("strict", "dpop", "ok");
         m.a2a_request("ghg-emissions", "message/send", "unary", "ok", 0.18);
+        m.mcp_request("erp", "read_invoice", "ok", 0.15);
+        m.rbac_decision("mcp", "allow");
         let text = scrape(&exporter);
         assert!(text.contains("synapse_routing_decisions_total"), "{text}");
         ["route=\"auto\"", "tier=\"hard\"", "outcome=\"decided\""]
@@ -612,6 +652,8 @@ mod tests {
         m.routing_decision_duration("auto", 0.12);
         m.auth_request("strict", "dpop", "ok");
         m.a2a_request("ghg-emissions", "message/send", "unary", "ok", 0.18);
+        m.mcp_request("erp", "read_invoice", "ok", 0.15);
+        m.rbac_decision("mcp", "allow");
         let text = scrape(&exporter);
         for line in [
             r#"synapse_requests_total{lane="standard",model="qwen-max",route="fast",system="dashscope"} 1"#,
@@ -639,6 +681,10 @@ mod tests {
             r#"synapse_a2a_requests_total{agent="ghg-emissions",method="message/send",mode="unary",outcome="ok"} 1"#,
             r#"synapse_a2a_request_duration_seconds_count{agent="ghg-emissions",method="message/send"} 1"#,
             r#"synapse_a2a_request_duration_seconds_bucket{agent="ghg-emissions",method="message/send",le="0.25"} 1"#,
+            r#"synapse_mcp_requests_total{outcome="ok",server="erp",tool="read_invoice"} 1"#,
+            r#"synapse_mcp_request_duration_seconds_count{server="erp",tool="read_invoice"} 1"#,
+            r#"synapse_mcp_request_duration_seconds_bucket{server="erp",tool="read_invoice",le="0.25"} 1"#,
+            r#"synapse_rbac_decisions_total{effect="allow",surface="mcp"} 1"#,
         ] {
             assert!(
                 text.lines().any(|l| l == line),
