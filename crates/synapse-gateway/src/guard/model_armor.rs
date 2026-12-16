@@ -633,7 +633,17 @@ fn extract_sdp_deidentified(sdp_entry: &Value) -> Option<String> {
 }
 
 fn deidentified_text_from(deid: &Map<String, Value>) -> Option<String> {
-    if deid.get("matchState").and_then(Value::as_str) == Some("NO_MATCH_FOUND") {
+    if !matches!(
+        deid.get("matchState").and_then(Value::as_str),
+        None | Some("MATCH_FOUND")
+    ) {
+        return None;
+    }
+    if !deid
+        .get("executionState")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s == "EXECUTION_SUCCESS")
+    {
         return None;
     }
     deid.get("data")
@@ -1059,5 +1069,78 @@ mod tests {
                 "must never log sensitive data `{forbidden}` in:\n{logs}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn deidentify_execution_failure_or_unspecified_match_state_returns_none_for_sdp_text() {
+        let server = MockServer::start().await;
+        let mut cfg = base_cfg("projects/p1/locations/us-central1/templates/t1");
+        cfg.endpoint = Some(server.uri());
+        let ma = ModelArmor::new("sdp_fail", &cfg, test_auth("tok"), None, None).unwrap();
+
+        Mock::given(method("POST"))
+            .and(body_json(
+                json!({ "userPromptData": { "text": "exec-fail" } }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "inspectResult": {
+                                    "executionState": "EXECUTION_SUCCESS",
+                                    "matchState": "MATCH_FOUND"
+                                },
+                                "deidentifyResult": {
+                                    "executionState": "EXECUTION_FAILURE",
+                                    "data": { "text": "raw" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(body_json(
+                json!({ "userPromptData": { "text": "unspec-match" } }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "inspectResult": {
+                                    "executionState": "EXECUTION_SUCCESS",
+                                    "matchState": "MATCH_FOUND"
+                                },
+                                "deidentifyResult": {
+                                    "executionState": "EXECUTION_SUCCESS",
+                                    "matchState": "FILTER_MATCH_STATE_UNSPECIFIED",
+                                    "data": { "text": "raw" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let r1 = ma.sanitize_input("exec-fail").await.unwrap();
+        assert_eq!(r1.matched_filters, vec!["model_armor.sdp".to_string()]);
+        assert_eq!(r1.sdp_deidentified, None);
+
+        let r2 = ma.sanitize_input("unspec-match").await.unwrap();
+        assert_eq!(r2.matched_filters, vec!["model_armor.sdp".to_string()]);
+        assert_eq!(r2.sdp_deidentified, None);
     }
 }

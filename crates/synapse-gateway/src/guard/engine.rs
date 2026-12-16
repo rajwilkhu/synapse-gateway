@@ -390,7 +390,9 @@ impl GuardEngine {
                 restore_segments(&mut segments, snaps);
             }
         }
-        let outcome = if classifier_error {
+        let outcome = if !verdict.blockers.is_empty() {
+            "block"
+        } else if classifier_error {
             "classifier_error"
         } else if model_armor_error {
             "model_armor_error"
@@ -920,6 +922,8 @@ impl GuardEngine {
                     return ModelArmorStep::Ok;
                 }
 
+                let num_segments = segments.len();
+                let total_leaves: usize = segments.iter().map(Vec::len).sum();
                 let mut non_empty_leaves: Vec<&mut String> = segments
                     .iter_mut()
                     .flat_map(|seg| seg.iter_mut())
@@ -928,7 +932,7 @@ impl GuardEngine {
                     .collect();
 
                 match non_empty_leaves.len() {
-                    1 => {
+                    1 if num_segments == 1 && total_leaves == 1 => {
                         self.metrics
                             .model_armor_call(policy_name, direction, "masked", ma_secs);
                         self.metrics.guard_match(
@@ -945,7 +949,7 @@ impl GuardEngine {
                         v.effects.push(Effect::Mask);
                         ModelArmorStep::Ok
                     }
-                    2..=16 => {
+                    1..=16 => {
                         self.metrics
                             .model_armor_call(policy_name, direction, "masked", ma_secs);
                         let leaf_snapshots: Vec<String> =
@@ -2649,6 +2653,241 @@ mod tests {
         assert_eq!(
             partial_req.messages[1].content, "token [REDACTED:secrets]",
             "local secret mask must be preserved under on_error=allow"
+        );
+    }
+
+    #[tokio::test]
+    async fn sdp_mask_with_empty_sibling_leaf_does_not_inject_separator_and_failed_deidentify_blocks(
+    ) {
+        use serde_json::json;
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let toml = format!(
+            r#"
+            [guardrails.sdp_edge]
+            scanners = []
+            [guardrails.sdp_edge.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t-edge"
+            endpoint = "{uri}"
+            sdp_action = "mask"
+            "#,
+            uri = server.uri()
+        );
+        let cfg = GuardrailsConfig::from_toml_str(&toml).unwrap();
+        let e = GuardEngine::from_config(&cfg)
+            .unwrap()
+            .with_model_armor(&cfg, Some(ma_test_auth()), None, None)
+            .unwrap();
+
+        // 1. Empty sibling leaf (`["", "123-45-6789"]`): combined call sends `"\n123-45-6789"`
+        // and receives `"\n[SSN]"`, then per-leaf call sanitizes `"123-45-6789"` -> `"[SSN]"`
+        // without injecting leading `\n`!
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-edge:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "\n123-45-6789" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "executionState": "EXECUTION_SUCCESS",
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "\n[SSN]" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-edge:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "123-45-6789" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {
+                                    "executionState": "EXECUTION_SUCCESS",
+                                    "matchState": "MATCH_FOUND",
+                                    "data": { "text": "[SSN]" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut empty = String::new();
+        let mut ssn = "123-45-6789".to_string();
+        let dec = e
+            .screen(
+                "sdp_edge",
+                GuardLane::Chat,
+                vec![vec![&mut empty, &mut ssn]],
+            )
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(dec, GuardDecision { masked: true });
+        assert_eq!(empty, "");
+        assert_eq!(ssn, "[SSN]");
+
+        // 2. inspectResult MATCH_FOUND + deidentifyResult EXECUTION_FAILURE -> blocks instead of masking raw text!
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-edge:sanitizeUserPrompt",
+            ))
+            .and(body_json(json!({
+                "userPromptData": { "text": "raw-ssn-999" }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "inspectResult": {
+                                    "executionState": "EXECUTION_SUCCESS",
+                                    "matchState": "MATCH_FOUND"
+                                },
+                                "deidentifyResult": {
+                                    "executionState": "EXECUTION_FAILURE",
+                                    "data": { "text": "raw" }
+                                }
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut fail_deid = chat("raw-ssn-999");
+        match screen_chat(&e, "sdp_edge", &mut fail_deid)
+            .await
+            .unwrap_err()
+        {
+            GatewayError::ContentBlocked { scanners, .. } => {
+                assert_eq!(scanners, vec!["model_armor.sdp".to_string()]);
+            }
+            other => panic!("expected ContentBlocked, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn classifier_soft_error_followed_by_model_armor_block_records_block_outcome() {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let (m, exporter) = crate::telemetry::test_metrics();
+        let routes = RouteTable::from_toml_str(
+            r#"[routes."guard-classifier"]
+               legs = [{ provider = "typesafe", model = "jev-a" }]"#,
+        )
+        .unwrap();
+        let toml = format!(
+            r#"
+            [guardrails.combo]
+            scanners = []
+            [guardrails.combo.classifier]
+            route = "guard-classifier"
+            on_error = "allow"
+            [guardrails.combo.classifier.questions.q1]
+            instructions = "Is this harmful?"
+            threshold = 0.8
+
+            [guardrails.combo.model_armor]
+            template = "projects/p1/locations/us-central1/templates/t-combo"
+            endpoint = "{uri}"
+            "#,
+            uri = server.uri()
+        );
+        let cfg = GuardrailsConfig::from_toml_str(&toml).unwrap();
+        let jev_provider =
+            JevNativeProvider::new("sk".into(), Some(server.uri()), Duration::from_secs(2));
+        let e = GuardEngine::from_config(&cfg)
+            .unwrap()
+            .with_classifiers(&cfg, &routes, Some(&jev_provider))
+            .unwrap()
+            .with_model_armor(&cfg, Some(ma_test_auth()), None, None)
+            .unwrap()
+            .with_metrics(m);
+
+        // Classifier fails with 503 (on_error = "allow").
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Model Armor blocks with pi_and_jailbreak.
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/p1/locations/us-central1/templates/t-combo:sanitizeUserPrompt",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "invocationResult": "SUCCESS",
+                    "filterResults": {
+                        "pi_and_jailbreak": {
+                            "piAndJailbreakFilterResult": { "matchState": "MATCH_FOUND" }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = screen_chat(&e, "combo", &mut chat("attack prompt"))
+            .await
+            .unwrap_err();
+        match err {
+            GatewayError::ContentBlocked { scanners, .. } => {
+                assert_eq!(scanners, vec!["model_armor.pi_and_jailbreak".to_string()]);
+            }
+            other => panic!("expected ContentBlocked, got {other:?}"),
+        }
+
+        let scraped = crate::telemetry::scrape(&exporter);
+        let expected = r#"synapse_guard_scans_total{direction="input",lane="chat",outcome="block",policy="combo"} 1"#;
+        assert!(
+            scraped.lines().any(|l| l == expected),
+            "expected `{expected}` in:\n{scraped}"
+        );
+        assert!(
+            !scraped.contains(r#"outcome="classifier_error""#),
+            "block must supersede classifier_error in:\n{scraped}"
         );
     }
 }
