@@ -105,9 +105,9 @@ usa `code`. Un cuerpo que no es JSON válido, o que no encaja con el esquema del
 rechaza antes de llegar al gateway, con un mensaje de texto plano en lugar de esta forma: `400`
 para JSON mal formado, `415` sin un encabezado `Content-Type: application/json`, y `422` para un
 campo que falta o tiene un tipo incorrecto. Los cuerpos de más de 2 MB se rechazan con `413`
-(`POST /a2a/agents/{id}` y `/mcp/{server}` admiten en cambio hasta `16 MiB` y devuelven sobres de
-error JSON-RPC 2.0; consulta [`POST /a2a/agents/{id}`](#post-a2aagentsid) y
-[Gateway de herramientas MCP](#mcp-tool-gateway)).
+(`POST /a2a/agents/{id}` y `/mcp/{server}` admiten en cambio hasta `16 MiB` y usan sobres de error
+JSON-RPC 2.0 para errores de protocolo y de políticas; consulta
+[`POST /a2a/agents/{id}`](#post-a2aagentsid) y [Gateway de herramientas MCP](#mcp-tool-gateway)).
 
 Los endpoints passthrough devuelven el estado y el cuerpo del proveedor sin cambios cuando el
 proveedor responde. Consulta [Passthrough de Gemini](#gemini-passthrough) y

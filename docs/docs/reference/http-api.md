@@ -104,8 +104,8 @@ isn't valid JSON, or doesn't match the endpoint's schema, is rejected before it 
 gateway, with a plain-text message instead of this shape: `400` for malformed JSON, `415`
 without a `Content-Type: application/json` header, and `422` for a missing or mistyped field.
 Bodies larger than 2 MB are rejected with `413` (`POST /a2a/agents/{id}` and `/mcp/{server}`
-instead accept up to `16 MiB` and return JSON-RPC 2.0 error envelopes; see
-[`POST /a2a/agents/{id}`](#post-a2aagentsid) and [MCP tool gateway](#mcp-tool-gateway)).
+instead accept up to `16 MiB` and use JSON-RPC 2.0 error envelopes for protocol and policy errors;
+see [`POST /a2a/agents/{id}`](#post-a2aagentsid) and [MCP tool gateway](#mcp-tool-gateway)).
 
 The passthrough endpoints return the provider's status and body unchanged when the provider
 answers. See [Gemini passthrough](#gemini-passthrough) and [Jev passthrough](#jev-passthrough).

@@ -85,7 +85,7 @@ exclusiva del plano de control aislada de cargas de trabajo no confiables.
 
 - **Denegaciones RBAC (`synapse-gateway`):** devuelven JSON-RPC `-32003` (`"Access denied to MCP server '<server>'"` o `"Access denied for tool '<tool>' on MCP server '<server>'"`), de forma uniforme esté o no registrado `<server>`.
 - **Servidores desconocidos o caducados:** devuelven JSON-RPC `-32004` (`"Unknown or expired MCP server '<name>'"`) en `synapse-gateway`, o `unknown or expired mcp server '<name>'` en `synapse-mcp` independiente.
-- **Fallos de transporte, conexión o timeout con el upstream:** registran un aviso interno en el log y devuelven al cliente únicamente el mensaje genérico `upstream MCP server unavailable` (o `upstream MCP call timed out` en `synapse-mcp` independiente), sin filtrar nunca las URLs privadas del upstream. Las conexiones y llamadas RPC al upstream están acotadas por `SYNAPSE_REQUEST_TIMEOUT_SECS` (`30s` por defecto) en `synapse-gateway` y a `30s` en `synapse-mcp` independiente.
+- **Fallos de transporte, conexión o timeout con el upstream:** registran un aviso interno en el log y devuelven al cliente únicamente el mensaje genérico `upstream MCP server unavailable` (o `upstream MCP call timed out` en `synapse-mcp` independiente), sin filtrar nunca las URLs privadas del upstream. Las conexiones y llamadas RPC al upstream están acotadas por `SYNAPSE_REQUEST_TIMEOUT_SECS` (`120s` por defecto) en `synapse-gateway` y a `30s` en `synapse-mcp` independiente.
 - **Errores MCP de aplicación devueltos por el upstream:** un `McpError` devuelto por `call_tool` en una conexión ya establecida se reenvía al cliente; asegúrate de que los servidores MCP upstream no incluyan secretos en los mensajes de error de sus herramientas.
 
 ## Relacionado {#related}

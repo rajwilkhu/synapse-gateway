@@ -673,7 +673,7 @@ etiquetas `[REDACTED:<scanner>]`, en los logs `synapse::guard` y en la etiqueta 
 
 ### Referencia detallada de escáneres {#detailed-scanner-reference}
 
-#### `prompt_injection` y `role_override`
+#### `prompt_injection` y `role_override` {#prompt_injection-and-role_override}
 
 - **Qué detectan**: `prompt_injection` es un paquete que se expande a dos escáneres:
   1. `injection` (`BanSubstrings` con frases habituales de inyección como `"ignore all previous instructions"`, `"you are now"`, `"pretend you are"`).
@@ -845,7 +845,7 @@ patrón es el propio texto prohibido. Nunca se devuelve el texto de entrada que 
 
 ## Logs y filas del registro de costes {#logs-and-ledger-rows}
 
-### Logs estructurados con `tracing` (`target: "synapse::guard"`)
+### Logs estructurados con `tracing` (`target: "synapse::guard"`) {#structured-tracing-logs-target-synapseguard}
 
 Cada escaneo de guardrails cuyo resultado no sea `pass` emite un evento estructurado en
 `synapse::guard` con `policy`, `lane`, `direction` (`"input"` u `"output"`), `outcome` y la
@@ -867,7 +867,7 @@ RUST_LOG=info,synapse::guard=info   # incluye eventos masked y flag (por defecto
 RUST_LOG=info,synapse::guard=warn   # solo eventos block y observe (dry-run)
 ```
 
-### Filas en el registro de costes (`lane = "guard"`)
+### Filas en el registro de costes (`lane = "guard"`) {#cost-ledger-rows-lane-guard}
 
 Los guardrails escriben en el [registro de costes](../guides/cost-ledger.md) con
 `lane = "guard"` para consultar las peticiones bloqueadas y el gasto del clasificador por

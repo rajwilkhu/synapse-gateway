@@ -1659,7 +1659,7 @@ mod tests {
         let _ = client.list_tools(None).await.unwrap();
         assert_eq!(pool.len(), 1);
 
-        // Hanging call_tool hits 80ms timeout and MUST evict the wedged client from pool
+        // Hanging call_tool hits 400ms timeout and MUST evict the wedged client from pool
         let err = client
             .call_tool(CallToolRequestParams::new("hang"))
             .await

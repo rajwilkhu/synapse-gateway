@@ -80,7 +80,7 @@ untrusted workloads.
 
 - **RBAC denials (`synapse-gateway`):** return JSON-RPC `-32003` (`"Access denied to MCP server '<server>'"` or `"Access denied for tool '<tool>' on MCP server '<server>'"`), uniform whether or not `<server>` is registered.
 - **Unknown or expired servers:** return JSON-RPC `-32004` (`"Unknown or expired MCP server '<name>'"`) in `synapse-gateway`, or `unknown or expired mcp server '<name>'` in standalone `synapse-mcp`.
-- **Upstream transport/connect/timeout failures:** log a warning internally and return only the generic message `upstream MCP server unavailable` (or `upstream MCP call timed out` in standalone `synapse-mcp`), never leaking private upstream URLs. Upstream connect and RPC calls are bounded by `SYNAPSE_REQUEST_TIMEOUT_SECS` (default `30s`) in `synapse-gateway` and `30s` in standalone `synapse-mcp`.
+- **Upstream transport/connect/timeout failures:** log a warning internally and return only the generic message `upstream MCP server unavailable` (or `upstream MCP call timed out` in standalone `synapse-mcp`), never leaking private upstream URLs. Upstream connect and RPC calls are bounded by `SYNAPSE_REQUEST_TIMEOUT_SECS` (default `120s`) in `synapse-gateway` and `30s` in standalone `synapse-mcp`.
 - **Application-level MCP errors from upstream:** an `McpError` returned by an established upstream `call_tool` call is forwarded to the caller; ensure upstream MCP servers do not include secrets in tool error messages.
 
 ## Related {#related}
