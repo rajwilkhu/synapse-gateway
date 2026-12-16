@@ -7,12 +7,15 @@ description: Every endpoint the gateway binary serves, with its request and resp
 The gateway binary serves three listeners:
 
 - the **API**, on `SYNAPSE_ADDR` (default `0.0.0.0:8080`), with every endpoint on this page
-  except metrics and the A2A admin endpoints;
+  except metrics and the A2A/MCP admin endpoints;
 - the **metrics** endpoint, on `SYNAPSE_METRICS_ADDR` (default `0.0.0.0:9090`);
-- the **A2A admin** endpoints, `/internal/a2a/*`, on `SYNAPSE_ADMIN_ADDR` (default
-  `127.0.0.1:8081`), or on the API with `shared`.
+- the **A2A and MCP admin** endpoints, `/internal/a2a/*` and `/internal/mcp/*`, on
+  `SYNAPSE_ADMIN_ADDR` (default `127.0.0.1:8081`), or on the API behind `GatewayAuth` with
+  `shared`.
 
-All speak plain HTTP and none authenticates callers; see
+Inbound authentication (`SPIFFE mTLS`, `RFC 8693 STS` + `RFC 9449 DPoP`, and `OIDC` JWTs) is
+controlled by `SYNAPSE_AUTH_MODE=disabled|permissive|strict`, and MCP/A2A authorization is
+controlled by [`access_policy.toml`](../configuration/access-policy.md); see
 [Security](../operating/security.md).
 
 ## Endpoints
@@ -33,6 +36,10 @@ All speak plain HTTP and none authenticates callers; see
 | `GET` | `/a2a/agents/{id}/.well-known/agent-card.json` | One agent's A2A card (with `url` rewritten). |
 | `GET` | `/a2a/agents/{id}/resolve` | One agent's gateway endpoint and card. |
 | `POST` | `/a2a/agents/{id}` | Proxy an A2A JSON-RPC 2.0 or SSE request to a registered agent. |
+| `POST` | `/internal/mcp/servers` | Register an upstream MCP server (admin listener, `SYNAPSE_ADMIN_ADDR`). |
+| `DELETE` | `/internal/mcp/servers/{name}` | Remove an upstream MCP server (admin listener, `SYNAPSE_ADMIN_ADDR`). |
+| `GET` | `/mcp/servers` | List authorized MCP servers (with gateway-rewritten `endpoint_url`s). |
+| `POST` / `GET` / `DELETE` | `/mcp/{server}` | Governed MCP Streamable HTTP proxy (`tools/list`, `tools/call`, SSE notifications, session close). |
 | `GET` | `/metrics` and `/` (metrics port) | Prometheus metrics. |
 
 Any other path returns `404` with an empty body, and a known path with the wrong method returns
@@ -96,8 +103,9 @@ The `message` is human-readable and can change between versions; match on `code`
 isn't valid JSON, or doesn't match the endpoint's schema, is rejected before it reaches the
 gateway, with a plain-text message instead of this shape: `400` for malformed JSON, `415`
 without a `Content-Type: application/json` header, and `422` for a missing or mistyped field.
-Bodies larger than 2 MB are rejected with `413` (`POST /a2a/agents/{id}` instead accepts up to
-`16 MiB` and returns JSON-RPC 2.0 error envelopes; see [`POST /a2a/agents/{id}`](#post-a2aagentsid)).
+Bodies larger than 2 MB are rejected with `413` (`POST /a2a/agents/{id}` and `/mcp/{server}`
+instead accept up to `16 MiB` and return JSON-RPC 2.0 error envelopes; see
+[`POST /a2a/agents/{id}`](#post-a2aagentsid) and [MCP tool gateway](#mcp-tool-gateway)).
 
 The passthrough endpoints return the provider's status and body unchanged when the provider
 answers. See [Gemini passthrough](#gemini-passthrough) and [Jev passthrough](#jev-passthrough).
@@ -296,7 +304,8 @@ The `/internal/` endpoints have no authentication. Block them at your proxy; see
 
 ### `GET /.well-known/a2a-agent-catalog.json`
 
-Lists unexpired agents with `endpoint_url` and `card_url` rewritten to the gateway's own origin
+Lists unexpired agents (filtered by [`access_policy.toml`](../configuration/access-policy.md) when
+enforcing) with `endpoint_url` and `card_url` rewritten to the gateway's own origin
 (`SYNAPSE_PUBLIC_URL`, or derived from the validated `Host` header and TLS listener scheme):
 
 ```json
@@ -315,13 +324,15 @@ Lists unexpired agents with `endpoint_url` and `card_url` rewritten to the gatew
 
 ### `GET /a2a/agents/{id}/.well-known/agent-card.json`
 
-Returns the agent's card with top-level `"url"` rewritten to `{gateway}/a2a/agents/{id}`, or `404`
-with an empty body.
+Returns the agent's card with top-level `"url"` rewritten to `{gateway}/a2a/agents/{id}`, `403
+Forbidden` when denied by `access_policy.toml` (evaluated before registry lookup), or `404` with
+an empty body when unknown or expired.
 
 ### `GET /a2a/agents/{id}/resolve`
 
 Returns `{"id", "endpoint_url", "card_url", "card"}` for the agent with `endpoint_url`,
-`card_url`, and `card["url"]` rewritten to the gateway proxy URL, or `404` with an empty body.
+`card_url`, and `card["url"]` rewritten to the gateway proxy URL, `403 Forbidden` when denied by
+`access_policy.toml`, or `404` with an empty body when unknown or expired.
 
 ### `POST /a2a/agents/{id}`
 
@@ -343,6 +354,8 @@ body limit, HTTP redirects disabled) and returns either a unary JSON response or
     single-request JSON-RPC 2.0 envelope (batch array, missing `"2.0"`, invalid
     `id`/`method`/`params`, or unknown top-level fields).
   - `413 Payload Too Large` + `-32600` when the request body exceeds `16 MiB`.
+  - `403 Forbidden` + `-32005` when `access_policy.toml` denies the caller access to `{id}`
+    (`"Access to A2A agent '<id>' denied by policy"`).
   - `404 Not Found` + `-32004` when the agent `id` is unknown or expired.
   - `400 Bad Request` (`x-synapse-guard: blocked`) + `-32001` on input policy block; `200 OK`
     (`x-synapse-guard: blocked`) + `-32001` on unary output block; terminal SSE `-32001` frame on
@@ -353,6 +366,85 @@ body limit, HTTP redirects disabled) and returns either a unary JSON response or
     or emits an SSE frame `> 4 MiB` (terminal `-32003` SSE frame).
 - Records `synapse_a2a_*` metrics and an `a2a_call` ledger row. See
   [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
+
+## MCP tool gateway {#mcp-tool-gateway}
+
+The gateway binary serves an in-memory registry and governed multi-tenant Streamable HTTP proxy
+for MCP tool servers, seeded at startup from `mcp.toml` (`SYNAPSE_MCP_PATH`; see
+[Configuration keys](./configuration-keys.md#mcptoml)). Admin routes run on `SYNAPSE_ADMIN_ADDR`
+(default `127.0.0.1:8081`, or on `SYNAPSE_ADDR` behind `GatewayAuth` when `shared`). `GET
+/mcp/servers` and `/mcp/{server}` run on `SYNAPSE_ADDR` behind `GatewayAuth` and
+[`access_policy.toml`](../configuration/access-policy.md).
+
+### `POST /internal/mcp/servers` {#post-internalmcpservers}
+
+Registers or hot-swaps an upstream Streamable HTTP MCP server:
+
+```json
+{
+  "name": "github",
+  "url": "https://mcp.github.internal/mcp",
+  "ttl_seconds": 3600,
+  "policy": "strict-tools",
+  "headers": {
+    "Authorization": "Bearer secret-gh-token"
+  }
+}
+```
+
+Returns `204 No Content`, or `400 Bad Request` if `name` (`1..=128` ASCII `[A-Za-z0-9._-]`, not
+`.` or `..`), `url` (`http://` or `https://`, non-empty host, no userinfo/fragment), or `headers`
+(valid HTTP header names and values without CR/LF) fail validation. `ttl_seconds`, `policy`, and
+`headers` are optional.
+
+### `DELETE /internal/mcp/servers/{name}` {#delete-internalmcpserversname}
+
+Removes the server registration. Returns `204 No Content` whether or not `name` existed.
+
+### `GET /mcp/servers` {#get-mcpservers}
+
+Lists unexpired MCP servers the caller is allowed to use under `access_policy.toml`, rewriting
+every `endpoint_url` to `{gateway}/mcp/{name}` (`SYNAPSE_PUBLIC_URL`, or validated `Host` + TLS
+listener scheme) without exposing upstream URLs, `policy`, or outbound `headers`:
+
+```json
+{
+  "version": "1.0",
+  "servers": [
+    {
+      "name": "github",
+      "endpoint_url": "https://gateway.example.com/mcp/github"
+    }
+  ]
+}
+```
+
+### `POST` / `GET` / `DELETE /mcp/{server}` {#mcp-server}
+
+Serves the MCP Streamable HTTP transport (`16 MiB` request body limit; `413 Payload Too Large`
+above `16 MiB`, `400 Bad Request` on malformed `{server}` path segments or invalid
+`Mcp-Session-Id` / `Content-Length` headers):
+
+- **Session ownership & HTTP RBAC gate:** server-level RBAC runs before session allocation. Each
+  issued `Mcp-Session-Id` is bound to `(server, tenant, workspace, user, agent_id, scopes)` in a
+  1024-session LRU table; cross-principal or cross-server session reuse, or disallowed `GET` /
+  `DELETE` requests, return `403 Forbidden`.
+- **Outbound credentials & identity pool:** pools up to 256 concurrent upstream `rmcp` clients
+  keyed by `(server, upstream_url, headers)`, combining static backend `headers` (from `mcp.toml`
+  or `/internal/mcp/servers`) with verified `x-synapse-tenant`, `x-synapse-workspace`,
+  `x-synapse-user`, and `x-synapse-agent-id` headers.
+- **Per-tool RBAC & guardrails (`GuardLane::Mcp`):** filters `tools/list` results to authorized
+  tools, gates `tools/call` with `access_policy.toml`, and screens `tools/call` `arguments` and
+  `CallToolResult` (`Text`, `EmbeddedResource`, `ResourceLink`, `structured_content`) in place
+  under the server's `guardrails.toml` `policy` (default `"default"`).
+- **MCP JSON-RPC error codes:**
+  - `-32003`: RBAC denied (`"Access denied to MCP server '<server>'"` or `"Access denied for tool '<tool>' on MCP server '<server>'"`).
+  - `-32001`: input arguments or tool output blocked by `guardrails.toml` (`data.type = "content_policy_violation"`).
+  - `-32002`: guardrail classifier unavailable under `on_error = "block"`.
+  - `-32004`: unknown or expired MCP server (`"Unknown or expired MCP server '<server>'"`).
+  - `-32603`: upstream MCP server unavailable or timed out (`"upstream MCP server unavailable"`).
+- Records `synapse_mcp_*` and `synapse_rbac_decisions_total` metrics and writes `mcp_call` rows to
+  the [cost ledger](../guides/cost-ledger.md). See [synapse-mcp](../synapse-family/mcp/overview.md).
 
 ## Metrics
 

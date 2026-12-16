@@ -174,7 +174,7 @@ scanners = ["prompt_injection", "secrets", "pii", "isolation_bypass"]
 | `mode` | No | `"block"` | `"block"` (enforce blocks and masks) or `"observe"` (dry-run: never block or mutate, only log and record metrics). See [Modes](#modes). |
 | `action` | No | scanner severity | On a scanner table or classifier question: `"block"`, `"mask"`, or `"log"`. Overrides the scanner's default severity. See [Actions and masking](#actions-and-masking). |
 | `classifier` | No | — | TypeSafe Jev `noul` questions that score the input after span scanners pass. See [Classifier](#classifier). |
-| `output_scanners` | No | `[]` | Ordered list of scanners applied to assistant replies on chat completions and A2A responses on `POST /a2a/agents/{id}`. See [Output scanning](#output-scanning). |
+| `output_scanners` | No | `[]` | Ordered list of scanners applied to assistant replies on chat completions, A2A responses on `POST /a2a/agents/{id}`, and MCP tool results on `/mcp/{server}`. See [Output scanning](#output-scanning). |
 | `output_holdback_chars` | No | `256` | Number of trailing characters held back while scanning a streamed chat reply (minimum `1`). |
 
 ## Apply a policy to a route
@@ -218,6 +218,7 @@ exists, the lane is not scanned.
 | `POST /v1/embeddings` | embedding alias `policy`, else `default` | each `input` item on its own | — |
 | `POST /typesafe/v1/systemone` | `default` | the string values of `state` and `questions` | numbers, booleans, keys |
 | `POST /a2a/agents/{id}` | agent `policy`, else `default` | input `TextPart`, structured `DataPart`, `metadata`, and custom string leaves; output agent and artifact `TextPart` and `DataPart` leaves (unary and SSE) | read-only task-control methods (`tasks/get`, `tasks/cancel`, `tasks/resubscribe`, `tasks/pushNotificationConfig/{get,list,delete}`, `agent/authenticatedExtendedCard`), encoded media fields, echoed `user` turns in `result.history` |
+| `/mcp/{server}` (`tools/call`) | server `policy`, else `default` | input `arguments` string leaves (strings, arrays, nested objects); output `CallToolResult` `Text` blocks, `EmbeddedResource` URIs and `TextResourceContents`, `ResourceLink` metadata (`uri`, `name`, `title`, `description`), and `structured_content` string leaves | `tools/list`, `Image` and `Audio` blocks, `BlobResourceContents.blob`, binary/base64 fields (`bytes`, `raw`, `blob`, binary `data`), `data:...;base64,...` data URIs |
 
 Chat scanning runs after the route is found and before a Jev routing decision or any
 provider call. Passthrough and embedding scanning runs before the first leg, once per
@@ -364,9 +365,12 @@ Rewritten leaves:[ "System prompt", "My key is [REDACTED:secrets] and email [RED
   earlier in the policy's `scanners` list.
 - **`observe` mode leaves text untouched**: In `observe` mode, mask spans are not applied to
   the request leaves; the scan records `outcome = "observe"`.
-- **Response header**: Any request where at least one span was masked carries the response
+- **Response header and MCP in-place masking**: Any HTTP request where at least one span was masked carries the response
   header `x-synapse-guard: masked` across chat (buffered and streaming), embeddings, Gemini
-  passthrough, Jev passthrough, and `POST /a2a/agents/{id}`. Non-content Gemini actions such as
+  passthrough, Jev passthrough, and `POST /a2a/agents/{id}`. On `/mcp/{server}` (`tools/call`),
+  matched spans in tool `arguments` and `CallToolResult` (`Text`, `EmbeddedResource`,
+  `ResourceLink`, `structured_content`) are rewritten in place inside the MCP JSON-RPC payload
+  before forwarding upstream or returning to the caller. Non-content Gemini actions such as
   `countTokens` are not scanned and never carry the header.
 - **Jev passthrough masking**: On `POST /typesafe/v1/systemone`, every string value inside
   `state` and `questions` is extracted as a mutable leaf, so `action = "mask"` can redact strings
@@ -565,7 +569,7 @@ reply.
 
 | Scanned | Not scanned |
 |---|---|
-| `POST /v1/chat/completions` assistant `content`, buffered and streaming, on the standard and native Vertex lanes | The Jev lane, hybrid extraction (`jev.extract`) results, the Gemini passthrough, embeddings, tool-call arguments |
+| `POST /v1/chat/completions` assistant `content` (buffered and streaming, standard and native Vertex lanes), `POST /a2a/agents/{id}` agent/artifact `TextPart` & `DataPart` replies (unary and SSE), and `/mcp/{server}` `tools/call` results (`Text`, `EmbeddedResource`, `ResourceLink`, `structured_content`) | The Jev lane, hybrid extraction (`jev.extract`) results, the Gemini passthrough, embeddings, OpenAI chat `tool_calls` arguments |
 
 ### Non-streaming responses
 
@@ -894,6 +898,7 @@ can query blocked requests and classifier spend per tenant:
 | Input blocked by a Jev classifier | `guard` | `guard_classifier` | `typesafe` / `<jev_model>` | `blocked` | Jev's `input_tokens`, `output_tokens` |
 | Output blocked on a chat completion | `standard` or `native` | `chat` | serving leg's `provider` / `model` | `blocked` | provider's reported tokens |
 | Output blocked on a proxied A2A call | `a2a` | `a2a_call` | `a2a` / `<id>` | `blocked` | `0` input, `0` output |
+| Input or output blocked on a governed MCP `tools/call` | `mcp` | `mcp_call` | `mcp` / `<server>/<tool>` | `blocked` | `0` input, `0` output |
 
 ## Metrics
 
@@ -904,11 +909,11 @@ can query blocked requests and classifier spend per tenant:
 | `synapse_guard_scan_duration_seconds` | Histogram | `lane`, `direction`, `policy` | Time spent running the policy's scanners and classifier. |
 | `synapse_guard_classifier_score` | Histogram | `policy`, `question` | Every classifier score, from 0 to 1. |
 
-`lane` is `chat`, `passthrough`, `embeddings`, `jev`, `a2a` or `write`. The gateway never emits
+`lane` is `chat`, `passthrough`, `embeddings`, `jev`, `a2a`, `mcp` or `write`. The gateway never emits
 `write`; it is for library users who guard content being written to storage. `direction` is `input`, or `output`
 for [output scanning](#output-scanning), which records one scan per response with the worst
 outcome seen and the total scan time. A stream records it when the reply ends, when it is
-blocked, or when the client disconnects; a tool call does not record it.
+blocked, or when the client disconnects; an OpenAI chat `tool_calls` turn does not record it (governed MCP `/mcp/{server}` `tools/call` executions record `lane="mcp"` on both `input` and `output`).
 
 To roll out a policy, run it in `observe` mode and watch
 `synapse_guard_scans_total{outcome="observe"}`, `synapse_guard_matches_total`, and the

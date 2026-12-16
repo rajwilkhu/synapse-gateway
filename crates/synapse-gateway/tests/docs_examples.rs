@@ -1,8 +1,9 @@
-//! Loads every titled `routes.toml`, `pricing.toml`, `guardrails.toml` and
-//! `ai_task_types.toml` example in the docs site through the gateway's own
-//! parsers and startup validation, so a published config sample that would
-//! fail to parse or validate breaks the build. Unknown keys are not caught:
-//! the config structs do not use `deny_unknown_fields`.
+//! Loads every titled `routes.toml`, `pricing.toml`, `guardrails.toml`,
+//! `ai_task_types.toml` and `access_policy.toml` example in the docs site
+//! through the gateway's own parsers and startup validation, so a published
+//! config sample that would fail to parse or validate breaks the build. Unknown
+//! keys are not caught on tables without `deny_unknown_fields` (`access_policy.toml`
+//! uses `deny_unknown_fields`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,9 @@ fn parse(snippet: &Snippet) -> Option<anyhow::Result<()>> {
                 .map(drop),
         ),
         "ai_task_types.toml" => Some(AiTaskTypeTable::from_toml_str(&snippet.body).map(drop)),
+        "access_policy.toml" => {
+            Some(synapse::rbac::AccessPolicy::from_toml_str(&snippet.body).map(drop))
+        }
         _ => None,
     }
 }

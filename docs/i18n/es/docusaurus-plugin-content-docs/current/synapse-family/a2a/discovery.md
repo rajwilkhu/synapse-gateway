@@ -1,12 +1,14 @@
 ---
 sidebar_position: 4
 title: Descubrimiento y proxy
-description: Descubre agentes A2A registrados con URLs reescritas hacia el gateway e invócalos mediante POST /a2a/agents/{id} con autenticación, sellado de identidad y filtrado de guardrails.
+description: Descubre agentes A2A registrados con URLs reescritas hacia el gateway y filtrado RBAC, e invócalos mediante POST /a2a/agents/{id} con autenticación, sellado de identidad, RBAC y filtrado de guardrails.
 ---
 
 Los clientes usan tres endpoints públicos de solo lectura en el puerto de API del gateway para
 descubrir agentes, y un endpoint de plano de datos (`POST /a2a/agents/{id}`) para invocarlos. Las
-cuatro rutas quedan protegidas por `GatewayAuth` (`SYNAPSE_AUTH_MODE`).
+cuatro rutas quedan protegidas por `GatewayAuth` (`SYNAPSE_AUTH_MODE`) y el RBAC opcional de
+denegación por defecto ([`access_policy.toml`](../../configuration/access-policy.md),
+`SYNAPSE_ACCESS_POLICY_MODE`).
 
 Cuando los sirve `synapse-gateway`, los tres endpoints de descubrimiento reescriben cada URL
 anunciada para que los SDK estándar de A2A enruten las tareas automáticamente a través del
@@ -23,7 +25,9 @@ mTLS/TLS, `http` en TCP sin cifrar).
 
 ## `GET /.well-known/a2a-agent-catalog.json` {#get-well-knowna2a-agent-catalogjson}
 
-Lista todos los agentes que no han caducado:
+Lista todos los agentes no caducados que el cliente está autorizado a descubrir (cuando
+[`access_policy.toml`](../../configuration/access-policy.md) está activa, las entradas donde
+`allows_a2a_agent` es `false` se filtran automáticamente):
 
 ```json
 {
@@ -59,7 +63,11 @@ de nivel superior reescrito al endpoint de proxy del gateway:
 }
 ```
 
-Devuelve `404` con el cuerpo vacío si el id es desconocido o ha caducado.
+Cuando [`access_policy.toml`](../../configuration/access-policy.md) está activa, `GET` y `HEAD`
+comprueban `allows_a2a_agent` **antes** de consultar `A2aRegistry`, devolviendo `403 Forbidden`
+con cuerpo vacío (e incrementando `synapse_rbac_decisions_total{surface="a2a", effect="deny"}`)
+para los principales no autorizados, evitando así enumerar IDs de agentes registrados. Para
+clientes autorizados, devuelve `404` con el cuerpo vacío si el id es desconocido o ha caducado.
 
 ## `GET /a2a/agents/{id}/resolve` {#get-a2aagentsidresolve}
 
@@ -81,7 +89,10 @@ petición:
 }
 ```
 
-Devuelve `404` con el cuerpo vacío si el id es desconocido o ha caducado.
+Cuando [`access_policy.toml`](../../configuration/access-policy.md) está activa, `GET` y `HEAD`
+devuelven `403 Forbidden` con cuerpo vacío para principales no autorizados (sin revelar si `{id}`
+está registrado). Para clientes autorizados, devuelve `404` con el cuerpo vacío si el id es
+desconocido o ha caducado.
 
 ## `POST /a2a/agents/{id}` {#post-a2aagentsid}
 
@@ -97,6 +108,12 @@ gestionando tanto respuestas JSON unarias (`message/send`, `tasks/send`, `tasks/
   cuerpos de petición y respuesta unaria tienen un límite de `16 MiB`; cada trama SSE individual
   tiene un límite de `4 MiB` con un tiempo máximo total de stream de `3600s`. Nunca se siguen
   redirecciones HTTP del agente de origen.
+- **RBAC de denegación por defecto (`access_policy.toml`):** cuando está activa,
+  `allows_a2a_agent` se ejecuta **antes** de consultar `A2aRegistry` o contactar con el upstream.
+  Las llamadas denegadas registran `synapse_rbac_decisions_total{surface="a2a", effect="deny"}`,
+  `synapse_a2a_requests_total{..., outcome="denied"}` y una fila en el libro mayor de costes con
+  `op = "a2a_call"` y `status = "denied"`, y devuelven HTTP `403 Forbidden` con el error JSON-RPC
+  `-32005` (`"Access to A2A agent '<id>' denied by policy"`).
 - **Encabezados de identidad verificada:** antes de reenviar la petición se eliminan los
   encabezados entrantes `Authorization`, `DPoP`, `Cookie`, los encabezados salto a salto
   (hop-by-hop) y cualquier `x-synapse-*` enviado por el cliente. El gateway sella encabezados
@@ -127,6 +144,7 @@ Respuestas de error JSON-RPC 2.0 generadas por el gateway en `POST /a2a/agents/{
 | `400 Bad Request` | `-32700` | JSON mal formado (`Parse error`). |
 | `400 Bad Request` | `-32600` | Segmento de path `{id}` no válido, o sobre JSON-RPC 2.0 de petición única no válido (como un array por lotes, falta de `"jsonrpc": "2.0"`, `id`/`method`/`params` no válidos o campos desconocidos de nivel superior). |
 | `413 Payload Too Large` | `-32600` | El cuerpo de la petición supera `16 MiB`. |
+| `403 Forbidden` | `-32005` | `access_policy.toml` denegó el acceso del cliente a `{id}` (`"Access to A2A agent '<id>' denied by policy"`). |
 | `404 Not Found` | `-32004` | El `id` del agente es desconocido o ha caducado. |
 | `400 Bad Request` | `-32001` | La política de guardrails de entrada bloqueó la petición (`x-synapse-guard: blocked`). |
 | `200 OK` / evento SSE | `-32001` | La política de guardrails de salida bloqueó una respuesta unaria (`200 OK` + `x-synapse-guard: blocked`) o una respuesta en streaming (trama SSE terminal `-32001`). |

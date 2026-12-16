@@ -1,17 +1,48 @@
 ---
 sidebar_position: 3
 title: Inyección de identidad
-description: Cómo convierte synapse-mcp el contexto fijado en encabezados de las conexiones MCP con el upstream, y cuándo falla de forma cerrada.
+description: Cómo inyecta Synapse credenciales por servidor y encabezados verificados de tenant/carga en synapse-gateway y en synapse-mcp independiente.
 ---
 
-En cada llamada, el gateway lee el contexto actual del `ContextStore` compartido y lo convierte
-en encabezados de su conexión con el servidor MCP upstream. Tú decides qué claves de contexto se
-convierten en qué encabezados.
+El cliente Streamable HTTP de `rmcp` fija los encabezados HTTP cuando se crea la sesión de
+transporte hacia el upstream, no en cada llamada individual a una herramienta. Tanto
+`synapse-gateway` como `synapse-mcp` independiente tienen esto en cuenta abriendo conexiones
+upstream dedicadas e indexadas por el conjunto resuelto de encabezados de salida, de modo que
+nunca se confía en los encabezados del cliente ni se reenvían directamente.
 
-## Reglas {#rules}
+## `synapse-gateway` gobernado (pool LRU multitenant) {#governed-synapse-gateway}
 
-`McpGatewayConfig` contiene una lista de reglas. Cada regla asocia una clave de contexto a un
-encabezado:
+Cuando las peticiones llegan a `synapse-gateway` en `/mcp/{server}`, el gateway construye el mapa
+de encabezados HTTP hacia el upstream a partir de dos fuentes:
+
+1. **Credenciales de backend por servidor (`RegisteredUpstream.headers`)** — encabezados
+   estáticos procedentes de [`config/mcp.toml`](./registration.md#static-seed-file) (tras la
+   expansión `${ENV_VAR}`) o de `POST /internal/mcp/servers`, como `Authorization: Bearer ...` o
+   `X-Api-Key: ...`. Los agentes nunca poseen ni ven estos secretos del backend.
+2. **Encabezados de atribución verificados de Synapse (`AuthenticatedCtx`)** — sellados a partir
+   del SVID SPIFFE mTLS, token DPoP/STS o JWT OIDC verificado del cliente:
+   - `x-synapse-tenant` (tenant resuelto, o `SYNAPSE_DEFAULT_TENANT` por defecto)
+   - `x-synapse-workspace` (cuando está presente)
+   - `x-synapse-user` (cuando está presente)
+   - `x-synapse-agent-id` (SPIFFE ID verificado del par o claim `act.sub` del token, cuando está presente)
+
+Cualquier clave estática `x-synapse-*` en `RegisteredUpstream.headers` se descarta antes del
+sellado para que prevalezca siempre la atribución verificada del cliente, y los encabezados
+entrantes del cliente (`Authorization`, `DPoP`, `x-synapse-*` falsificados) nunca se reenvían al
+upstream.
+
+`synapse-gateway` almacena en caché los clientes `rmcp` upstream en un **pool LRU acotado de 256
+entradas** indexado por `(server_name, upstream_url, sorted_headers)`. Varios tenants y cargas de
+trabajo que llaman al mismo servidor MCP de forma concurrente utilizan cada uno su propia sesión
+upstream aislada sin expulsarse ni contaminarse entre sí; las entradas obsoletas se desalojan
+automáticamente al eliminar el servidor, vencer su TTL, cambiar su URL en caliente o producirse
+un timeout de transporte RPC.
+
+## `synapse-mcp` independiente (reglas `ContextStore`) {#rules}
+
+Cuando integras `synapse-mcp::mcp_gateway_router` de forma independiente junto a `synapse-proxy`,
+el router lee el contexto actual de un `ContextStore` compartido y lo convierte en encabezados
+según `McpGatewayConfig`:
 
 ```rust
 use synapse_mcp::{IdentityHeaderRule, McpGatewayConfig};
@@ -44,46 +75,39 @@ context_key = "user"
 header = "x-user-id"
 ```
 
-`required` vale `false` por defecto. El crate no tiene ninguna noción integrada de identidad:
-con una lista `inject` vacía, las llamadas se reenvían sin ningún encabezado de identidad.
+`required` vale `false` por defecto. Con una lista `inject` vacía, `mcp_gateway_router`
+independiente reenvía las llamadas sin encabezados de identidad.
 
-## Qué ocurre en una llamada {#what-happens-on-a-call}
+## Qué ocurre en una llamada independiente {#what-happens-on-a-call}
 
-Para cada `tools/list` o `tools/call`, antes de cualquier llamada de red:
+En `mcp_gateway_router` independiente, para cada `tools/list` o `tools/call`, antes de cualquier
+llamada de red:
 
 1. Se busca en el registro el nombre de servidor de `/mcp/{server}`. Un nombre desconocido o
    caducado hace fallar la llamada.
-2. Cada regla se aplica al contexto resuelto:
+2. Cada regla se aplica al overlay resuelto del `ContextStore`:
    - una clave fijada establece su encabezado;
    - una clave ausente en una regla `required` **hace fallar la llamada de forma cerrada**, con
      el error MCP `context not bound: missing identity key '<key>'` y, cuando las métricas están
      activadas, cuenta en `broker_identity_injection_failures_total` (consulta el
      [catálogo de métricas](../../reference/metrics-catalogue.md#synapse-mcp));
    - una clave ausente en una regla opcional deja fuera su encabezado.
-3. La llamada se envía por una conexión con el upstream que lleva exactamente esos encabezados.
-
-Los encabezados de la petición del propio cliente nunca se reenvían. El gateway abre su propia
-conexión con el upstream, así que un cliente que envía `x-org-id` por su cuenta no puede cambiar
-la identidad que ve el upstream.
+3. La llamada se envía por una conexión con el upstream que lleva esos encabezados.
 
 ## Una conexión por identidad {#one-connection-per-identity}
 
-`rmcp` fija los encabezados HTTP de una conexión al establecerla; no pueden cambiar en cada
-llamada. Por eso el gateway mantiene una conexión con el upstream por servidor e identidad, y
-crea una nueva cuando cambia cualquiera de los dos:
+Dado que `rmcp` fija los encabezados HTTP al iniciar la sesión:
 
-- Cuando cambia la identidad fijada, por una nueva fijación o porque ha caducado, la siguiente
-  llamada abre una conexión nueva con los nuevos encabezados y cierra la antigua.
-- Cuando se vuelve a registrar la URL de un servidor, la siguiente llamada se conecta a la nueva
-  URL.
-
-`ContextStore` guarda una sola fijación a la vez, así que el gateway sirve una identidad a la vez
-por proceso. Ejecuta un proceso por cada tenant concurrente; consulta
-[Hoja de ruta](./roadmap.md).
+- En **`mcp_gateway_router` independiente**, `ContextStore` mantiene una única vinculación activa
+  por proceso de sandbox, por lo que el router conserva una conexión upstream por servidor para la
+  identidad actual y la reconstruye cada vez que cambia la vinculación o la URL registrada.
+- En **`synapse-gateway`**, el pool LRU de 256 clientes mantiene conexiones upstream concurrentes
+  por `(server, url, headers)` para que múltiples tenants y agentes compartan un mismo proceso de
+  gateway de forma segura.
 
 ## Elegir las reglas {#choosing-rules}
 
-Marca como `required` todos los encabezados de los que depende el upstream para la autorización
-o el aislamiento de tenants. Una regla opcional sirve para encabezados de los que el upstream
-puede prescindir, como un id de usuario para logs de auditoría que recurre a una identidad de
-servicio.
+En `McpGatewayConfig` independiente, marca como `required` todos los encabezados de los que
+depende el upstream para la autorización o el aislamiento de tenants. Una regla opcional sirve
+para encabezados de los que el upstream puede prescindir, como un id de usuario para logs de
+auditoría que recurre a una identidad de servicio.

@@ -8,8 +8,10 @@ This page lists every key the gateway reads from its TOML files, on one page for
 [configuration pages](../configuration/environment-variables.md) explain what the keys do and
 how they combine; each section below links to its page.
 
-The gateway reads every file once at startup; restart it to apply a change. Keys the gateway
-doesn't know are ignored without an error, so a misspelled optional key silently has no effect.
+The gateway reads every file once at startup; restart it to apply a change. Except in
+`access_policy.toml` (which uses `deny_unknown_fields` and rejects unknown keys at startup), keys
+the gateway doesn't know are ignored without an error, so a misspelled optional key silently has
+no effect.
 
 ## Files
 
@@ -20,6 +22,8 @@ doesn't know are ignored without an error, so a misspelled optional key silently
 | `guardrails.toml` | `SYNAPSE_GUARDRAILS_PATH` | `config/guardrails.toml` | The gateway doesn't start, unless `SYNAPSE_GUARDRAILS=optional`, which runs with guardrails off. |
 | `ai_task_types.toml` | `SYNAPSE_AI_TASK_TYPES_PATH` | `config/ai_task_types.toml` | Every request records the AI task type `simple`. |
 | `a2a.toml` | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | The A2A registry starts empty. |
+| `mcp.toml` | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | The MCP registry starts empty. |
+| `access_policy.toml` | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Permissive under `SYNAPSE_ACCESS_POLICY_MODE=optional` (default) or `disabled`; refuses to start under `required`. |
 
 A file that exists but doesn't parse, or fails validation, stops the gateway at startup with a
 message naming the problem. Environment variables are listed in
@@ -113,7 +117,7 @@ Named guardrail policies. See [Guardrails policy](../configuration/guardrails-po
 | `scanners` | array | Yes | — | Input scanner names, or scanner tables. Use `[]` for no input span scanning. |
 | `mode` | string | No | `"block"` | `"block"` (enforce blocks and masks) or `"observe"` (dry-run). |
 | `classifier` | table | No | — | TypeSafe Jev `noul` classifier table. See [Classifier](#guardrailsnameclassifier). |
-| `output_scanners` | array | No | `[]` | Output scanner names or tables applied to assistant replies on chat completions and A2A responses on `POST /a2a/agents/{id}`. |
+| `output_scanners` | array | No | `[]` | Output scanner names or tables applied to assistant replies on chat completions, A2A responses on `POST /a2a/agents/{id}`, and MCP tool results on `/mcp/{server}`. |
 | `output_holdback_chars` | integer | No | `256` | Characters held back while scanning streamed chat replies (minimum `1`). |
 
 ### Scanner table
@@ -191,3 +195,57 @@ gateway fetches each agent's card from `card_url`, with a 15-second timeout. Con
 unreachable or invalid is logged and skipped, and the gateway starts without it; a duplicate `id`
 is also logged and skipped. The registry and its endpoints are described in
 [A2A agent registry](./http-api.md#a2a-agent-registry).
+
+## `mcp.toml` {#mcptoml}
+
+Upstream Streamable HTTP MCP tool servers to register in the gateway's MCP registry at startup.
+See [MCP registration](../synapse-family/mcp/registration.md). Each server is an `[[mcp_servers]]`
+table:
+
+| Key | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `name` | string | Yes | — | Unique server identifier used in `/mcp/{name}` (`1..=128` ASCII `[A-Za-z0-9._-]` bytes, not `.` or `..`). |
+| `url` | string | Yes | — | Upstream Streamable HTTP MCP endpoint (`http://` or `https://` with non-empty host; no userinfo, fragment, whitespace, control characters, or backslashes). |
+| `ttl_seconds` | integer | No | no expiry | Seconds after startup when the server registration expires. |
+| `policy` | string | No | the `default` policy | Guardrail policy name from `guardrails.toml` applied on `/mcp/{name}` (`GuardLane::Mcp`). |
+| `headers` | table | No | `{}` | Outbound HTTP headers injected on upstream MCP connections, supporting `${ENV_VAR}` credential expansion (`$${LITERAL}` for literal `${...}`). |
+
+Under `SYNAPSE_GUARDRAILS=required`, any explicit `policy` must exist in `guardrails.toml` or the
+gateway refuses to start. Invalid `name`, `url`, or `headers` values, duplicate `name` entries, or
+unset/empty `${ENV_VAR}` references in `headers` also stop startup immediately. See
+[MCP tool gateway](./http-api.md#mcp-tool-gateway).
+
+## `access_policy.toml` {#access_policytoml}
+
+Declarative least-privilege, default-deny RBAC rules governing MCP servers/tools and A2A peer
+agents (`Deny > Allow > Default-Deny` when enforcing). Uses `deny_unknown_fields`, so unknown keys
+stop startup. See [Access policy (RBAC)](../configuration/access-policy.md).
+
+### `[[rules]]` {#rules}
+
+| Key | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `name` | string | No | — | Human-readable rule label used in validation error messages. |
+| `effect` | string | No | `"allow"` | `"allow"` or `"deny"`. Matching `"deny"` rules always override `"allow"` rules. |
+| `agents` | array of strings | No | any caller | Non-empty list of `"*"`, `"spiffe://<trust-domain>"`, or trust-domain-safe `"spiffe://<trust-domain>/<path-glob>"` patterns matched against verified `ctx.agent_id`. Omit to match any caller (`[]` is rejected). |
+| `tenants` | array of strings | No | any tenant | Non-empty list of wildcard globs (`*`) matched against the resolved tenant. Omit to match any tenant (`[]` is rejected). |
+| `users` | array of strings | No | any user | Non-empty list of wildcard globs (`*`) matched against `ctx.user`. Omit to match any user (`[]` is rejected). |
+| `scopes` | array of strings | No | any scopes | Non-empty list of wildcard globs (`*`) matched against verified OAuth 2.0 `ctx.scopes`. Omit to match regardless of scopes (`[]` is rejected). |
+| `mcp` | array of target tables | At least one of `mcp` or `a2a_agents` | `[]` | `{ server = "<glob>", tools = ["<glob>", ...] }` targets (both `server` and `tools` required and non-empty). |
+| `a2a_agents` | array of strings | At least one of `mcp` or `a2a_agents` | `[]` | Non-empty agent-ID wildcard globs (`*`). |
+
+```toml title="config/access_policy.toml"
+[[rules]]
+name = "finance-read-erp"
+effect = "allow"
+agents = ["spiffe://prod.acme.internal/ns/finance/sa/*"]
+tenants = ["acme"]
+scopes = ["mcp:erp:read"]
+mcp = [{ server = "erp", tools = ["get_*", "list_*"] }]
+a2a_agents = ["invoice-agent"]
+
+[[rules]]
+name = "deny-destructive-tools"
+effect = "deny"
+mcp = [{ server = "*", tools = ["delete_*", "drop_*"] }]
+```

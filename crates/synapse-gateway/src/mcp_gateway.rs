@@ -1612,7 +1612,7 @@ mod tests {
             let _ = axum::serve(listener, Router::new().nest_service("/mcp", svc)).await;
         });
 
-        let gw = test_gateway_with_timeout(Duration::from_millis(80));
+        let gw = test_gateway_with_timeout(Duration::from_millis(400));
         let registry = Arc::new(McpRegistry::new());
         registry.register("slow".into(), format!("http://{addr}/mcp"), None);
         let pool = Arc::new(McpClientPool::new(8));

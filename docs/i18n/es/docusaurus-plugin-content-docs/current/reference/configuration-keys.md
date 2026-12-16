@@ -8,7 +8,8 @@ Esta página lista todas las claves que el gateway lee de sus archivos TOML, en 
 para consultarlas. Las [páginas de configuración](../configuration/environment-variables.md)
 explican qué hacen las claves y cómo se combinan; cada sección de abajo enlaza a su página.
 
-El gateway lee cada archivo una sola vez al arrancar; reinícialo para aplicar un cambio. Las
+El gateway lee cada archivo una sola vez al arrancar; reinícialo para aplicar un cambio. Salvo en
+`access_policy.toml` (que usa `deny_unknown_fields` y rechaza claves desconocidas al arrancar), las
 claves que el gateway no conoce se ignoran sin error, así que una clave opcional mal escrita no
 tiene ningún efecto sin que nada te avise.
 
@@ -21,6 +22,8 @@ tiene ningún efecto sin que nada te avise.
 | `guardrails.toml` | `SYNAPSE_GUARDRAILS_PATH` | `config/guardrails.toml` | El gateway no arranca, salvo con `SYNAPSE_GUARDRAILS=optional`, que arranca con los guardrails desactivados. |
 | `ai_task_types.toml` | `SYNAPSE_AI_TASK_TYPES_PATH` | `config/ai_task_types.toml` | Todas las peticiones registran el tipo de tarea de IA `simple`. |
 | `a2a.toml` | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | El registro A2A arranca vacío. |
+| `mcp.toml` | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | El registro MCP arranca vacío. |
+| `access_policy.toml` | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Permisivo con `SYNAPSE_ACCESS_POLICY_MODE=optional` (por defecto) o `disabled`; se niega a arrancar con `required`. |
 
 Un archivo que existe pero no se puede analizar, o que no supera la validación, detiene el
 gateway al arrancar con un mensaje que indica el problema. Las variables de entorno se listan en
@@ -116,7 +119,7 @@ Políticas de guardrails con nombre. Consulta
 | `scanners` | array | Sí | — | Nombres de escáneres de entrada, o tablas de escáner. Usa `[]` para no escanear tramos de entrada. |
 | `mode` | string | No | `"block"` | `"block"` (aplicar bloqueos y máscaras) u `"observe"` (modo dry-run). |
 | `classifier` | table | No | — | Tabla del clasificador `noul` de TypeSafe Jev. Consulta [Clasificador](#guardrailsnameclassifier). |
-| `output_scanners` | array | No | `[]` | Nombres o tablas de escáneres de salida aplicados a las respuestas del asistente en chat completions y a las respuestas A2A en `POST /a2a/agents/{id}`. |
+| `output_scanners` | array | No | `[]` | Nombres o tablas de escáneres de salida aplicados a las respuestas del asistente en chat completions, a las respuestas A2A en `POST /a2a/agents/{id}` y a los resultados de herramientas MCP en `/mcp/{server}`. |
 | `output_holdback_chars` | integer | No | `256` | Caracteres retenidos mientras se escanea una respuesta de chat en streaming (mínimo `1`). |
 
 ### Tabla de escáner {#scanner-table}
@@ -196,3 +199,58 @@ reintentan dos veces con backoff. Un agente cuya `card_url` es inaccesible o no 
 en el log y se omite, y el gateway arranca sin él; un `id` duplicado también se registra y se
 omite. El registro y sus endpoints se describen en
 [Registro de agentes A2A](./http-api.md#a2a-agent-registry).
+
+## `mcp.toml` {#mcptoml}
+
+Servidores upstream de herramientas MCP sobre Streamable HTTP que se registran en el registro MCP
+del gateway al arrancar. Consulta [Registro MCP](../synapse-family/mcp/registration.md). Cada
+servidor es una tabla `[[mcp_servers]]`:
+
+| Clave | Tipo | Obligatoria | Por defecto | Descripción |
+|---|---|---|---|---|
+| `name` | string | Sí | — | Identificador único del servidor usado en `/mcp/{name}` (`1..=128` bytes ASCII `[A-Za-z0-9._-]`, distinto de `.` y `..`). |
+| `url` | string | Sí | — | Endpoint MCP Streamable HTTP upstream (`http://` o `https://` con host no vacío; sin userinfo, fragmento, espacios, caracteres de control ni barras invertidas). |
+| `ttl_seconds` | integer | No | sin caducidad | Segundos tras el arranque al cabo de los cuales caduca el registro del servidor. |
+| `policy` | string | No | la política `default` | Nombre de la política de guardrails de `guardrails.toml` aplicada en `/mcp/{name}` (`GuardLane::Mcp`). |
+| `headers` | table | No | `{}` | Encabezados HTTP de salida inyectados en las conexiones MCP hacia el upstream, con soporte para expansión de credenciales `${ENV_VAR}` (`$${LITERAL}` para `${...}` literal). |
+
+Con `SYNAPSE_GUARDRAILS=required`, cualquier `policy` explícita debe existir en `guardrails.toml`
+o el gateway se niega a arrancar. Valores no válidos en `name`, `url` o `headers`, entradas `name`
+duplicadas o referencias `${ENV_VAR}` no definidas o vacías en `headers` también detienen el
+arranque de inmediato. Consulta [Gateway de herramientas MCP](./http-api.md#mcp-tool-gateway).
+
+## `access_policy.toml` {#access_policytoml}
+
+Reglas declarativas RBAC de mínimo privilegio y denegación por defecto para servidores/herramientas
+MCP y agentes pares A2A (`Deny > Allow > Default-Deny` cuando está activa). Usa
+`deny_unknown_fields`, de modo que las claves desconocidas detienen el arranque. Consulta
+[Política de acceso (RBAC)](../configuration/access-policy.md).
+
+### `[[rules]]` {#rules}
+
+| Clave | Tipo | Obligatoria | Por defecto | Descripción |
+|---|---|---|---|---|
+| `name` | string | No | — | Etiqueta legible de la regla usada en mensajes de error de validación. |
+| `effect` | string | No | `"allow"` | `"allow"` o `"deny"`. Las reglas `"deny"` coincidentes prevalecen siempre sobre las `"allow"`. |
+| `agents` | array of strings | No | cualquier cliente | Lista no vacía de patrones `"*"`, `"spiffe://<trust-domain>"` o `"spiffe://<trust-domain>/<path-glob>"` seguros por dominio de confianza evaluados frente a `ctx.agent_id` verificado. Omítela para aceptar cualquier cliente (se rechaza `[]`). |
+| `tenants` | array of strings | No | cualquier tenant | Lista no vacía de globs (`*`) evaluados frente al tenant resuelto. Omítela para aceptar cualquier tenant (se rechaza `[]`). |
+| `users` | array of strings | No | cualquier usuario | Lista no vacía de globs (`*`) evaluados frente a `ctx.user`. Omítela para aceptar cualquier usuario (se rechaza `[]`). |
+| `scopes` | array of strings | No | cualquier scope | Lista no vacía de globs (`*`) evaluados frente a los scopes OAuth 2.0 verificados en `ctx.scopes`. Omítela para aceptar con independencia de scopes (se rechaza `[]`). |
+| `mcp` | array of target tables | Al menos uno de `mcp` o `a2a_agents` | `[]` | Tablas objetivo `{ server = "<glob>", tools = ["<glob>", ...] }` (`server` y `tools` obligatorios y no vacíos). |
+| `a2a_agents` | array of strings | Al menos uno de `mcp` o `a2a_agents` | `[]` | Globs no vacíos (`*`) de IDs de agente A2A. |
+
+```toml title="config/access_policy.toml"
+[[rules]]
+name = "finance-read-erp"
+effect = "allow"
+agents = ["spiffe://prod.acme.internal/ns/finance/sa/*"]
+tenants = ["acme"]
+scopes = ["mcp:erp:read"]
+mcp = [{ server = "erp", tools = ["get_*", "list_*"] }]
+a2a_agents = ["invoice-agent"]
+
+[[rules]]
+name = "deny-destructive-tools"
+effect = "deny"
+mcp = [{ server = "*", tools = ["delete_*", "drop_*"] }]
+```

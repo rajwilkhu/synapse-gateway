@@ -7,12 +7,15 @@ description: Todos los endpoints que sirve el binario del gateway, con sus forma
 El binario del gateway sirve tres listeners:
 
 - la **API**, en `SYNAPSE_ADDR` (por defecto `0.0.0.0:8080`), con todos los endpoints de esta
-  página salvo las métricas y los endpoints de administración de A2A;
+  página salvo las métricas y los endpoints de administración de A2A/MCP;
 - el endpoint de **métricas**, en `SYNAPSE_METRICS_ADDR` (por defecto `0.0.0.0:9090`);
-- los endpoints de **administración de A2A**, `/internal/a2a/*`, en `SYNAPSE_ADMIN_ADDR` (por
-  defecto `127.0.0.1:8081`), o en la API con `shared`.
+- los endpoints de **administración de A2A y MCP**, `/internal/a2a/*` y `/internal/mcp/*`, en
+  `SYNAPSE_ADMIN_ADDR` (por defecto `127.0.0.1:8081`), o en la API detrás de `GatewayAuth` con
+  `shared`.
 
-Todos hablan HTTP sin cifrar y ninguno autentica a los clientes; consulta
+La autenticación de entrada (`SPIFFE mTLS`, `STS RFC 8693` + `DPoP RFC 9449` y JWTs `OIDC`) se
+controla con `SYNAPSE_AUTH_MODE=disabled|permissive|strict`, y la autorización MCP/A2A se controla
+con [`access_policy.toml`](../configuration/access-policy.md); consulta
 [Seguridad](../operating/security.md).
 
 ## Endpoints {#endpoints}
@@ -33,6 +36,10 @@ Todos hablan HTTP sin cifrar y ninguno autentica a los clientes; consulta
 | `GET` | `/a2a/agents/{id}/.well-known/agent-card.json` | La agent card A2A de un agente (con `url` reescrita). |
 | `GET` | `/a2a/agents/{id}/resolve` | El endpoint en el gateway y la agent card de un agente. |
 | `POST` | `/a2a/agents/{id}` | Hace de proxy de una petición A2A JSON-RPC 2.0 o SSE hacia un agente registrado. |
+| `POST` | `/internal/mcp/servers` | Registra un servidor MCP upstream (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
+| `DELETE` | `/internal/mcp/servers/{name}` | Elimina un servidor MCP upstream (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
+| `GET` | `/mcp/servers` | Lista los servidores MCP autorizados (con `endpoint_url` reescritos al gateway). |
+| `POST` / `GET` / `DELETE` | `/mcp/{server}` | Proxy MCP gobernado sobre Streamable HTTP (`tools/list`, `tools/call`, notificaciones SSE, cierre de sesión). |
 | `GET` | `/metrics` y `/` (puerto de métricas) | Métricas de Prometheus. |
 
 Cualquier otro path devuelve `404` con el cuerpo vacío, y un path conocido con el método
@@ -98,8 +105,9 @@ usa `code`. Un cuerpo que no es JSON válido, o que no encaja con el esquema del
 rechaza antes de llegar al gateway, con un mensaje de texto plano en lugar de esta forma: `400`
 para JSON mal formado, `415` sin un encabezado `Content-Type: application/json`, y `422` para un
 campo que falta o tiene un tipo incorrecto. Los cuerpos de más de 2 MB se rechazan con `413`
-(`POST /a2a/agents/{id}` admite en cambio hasta `16 MiB` y devuelve sobres de error JSON-RPC 2.0;
-consulta [`POST /a2a/agents/{id}`](#post-a2aagentsid)).
+(`POST /a2a/agents/{id}` y `/mcp/{server}` admiten en cambio hasta `16 MiB` y devuelven sobres de
+error JSON-RPC 2.0; consulta [`POST /a2a/agents/{id}`](#post-a2aagentsid) y
+[Gateway de herramientas MCP](#mcp-tool-gateway)).
 
 Los endpoints passthrough devuelven el estado y el cuerpo del proveedor sin cambios cuando el
 proveedor responde. Consulta [Passthrough de Gemini](#gemini-passthrough) y
@@ -304,7 +312,8 @@ Los endpoints `/internal/` no tienen autenticación. Bloquéalos en tu proxy; co
 
 ### `GET /.well-known/a2a-agent-catalog.json` {#get-well-knowna2a-agent-catalogjson}
 
-Lista los agentes vigentes con `endpoint_url` y `card_url` reescritos al propio origen del gateway
+Lista los agentes vigentes (filtrados por [`access_policy.toml`](../configuration/access-policy.md)
+cuando está activa) con `endpoint_url` y `card_url` reescritos al propio origen del gateway
 (`SYNAPSE_PUBLIC_URL`, o derivado del encabezado `Host` validado y del esquema TLS del listener):
 
 ```json
@@ -324,12 +333,14 @@ Lista los agentes vigentes con `endpoint_url` y `card_url` reescritos al propio 
 ### `GET /a2a/agents/{id}/.well-known/agent-card.json` {#get-a2aagentsidwell-knownagent-cardjson}
 
 Devuelve la agent card del agente con el campo `"url"` de nivel superior reescrito a
-`{gateway}/a2a/agents/{id}`, o `404` con el cuerpo vacío.
+`{gateway}/a2a/agents/{id}`, `403 Forbidden` cuando lo deniega `access_policy.toml` (evaluado
+antes de consultar el registro), o `404` con el cuerpo vacío cuando es desconocido o ha caducado.
 
 ### `GET /a2a/agents/{id}/resolve` {#get-a2aagentsidresolve}
 
 Devuelve `{"id", "endpoint_url", "card_url", "card"}` para el agente con `endpoint_url`,
-`card_url` y `card["url"]` reescritos a la URL de proxy del gateway, o `404` con el cuerpo vacío.
+`card_url` y `card["url"]` reescritos a la URL de proxy del gateway, `403 Forbidden` cuando lo
+deniega `access_policy.toml`, o `404` con el cuerpo vacío cuando es desconocido o ha caducado.
 
 ### `POST /a2a/agents/{id}` {#post-a2aagentsid}
 
@@ -352,6 +363,8 @@ stream SSE `text/event-stream` (límite de `4 MiB` por trama, tiempo máximo de 
     sobre JSON-RPC 2.0 de petición única no válido (array por lotes, falta de `"2.0"`,
     `id`/`method`/`params` no válidos o campos desconocidos de nivel superior).
   - `413 Payload Too Large` + `-32600` cuando el cuerpo de la petición supera `16 MiB`.
+  - `403 Forbidden` + `-32005` cuando `access_policy.toml` deniega el acceso del cliente a `{id}`
+    (`"Access to A2A agent '<id>' denied by policy"`).
   - `404 Not Found` + `-32004` cuando el `id` del agente es desconocido o ha caducado.
   - `400 Bad Request` (`x-synapse-guard: blocked`) + `-32001` en bloqueo por política de entrada;
     `200 OK` (`x-synapse-guard: blocked`) + `-32001` en bloqueo de salida unaria; trama SSE
@@ -362,6 +375,89 @@ stream SSE `text/event-stream` (límite de `4 MiB` por trama, tiempo máximo de 
     (unario) o emite una trama SSE `> 4 MiB` (trama SSE terminal `-32003`).
 - Registra métricas `synapse_a2a_*` y una fila `a2a_call` en el registro de costes. Consulta
   [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
+
+## Gateway de herramientas MCP {#mcp-tool-gateway}
+
+El binario del gateway sirve un registro en memoria y un proxy MCP multitenant gobernado sobre
+Streamable HTTP, cargado al arrancar desde `mcp.toml` (`SYNAPSE_MCP_PATH`; consulta
+[Claves de configuración](./configuration-keys.md#mcptoml)). Las rutas de administración se sirven
+en `SYNAPSE_ADMIN_ADDR` (por defecto `127.0.0.1:8081`, o en `SYNAPSE_ADDR` detrás de `GatewayAuth`
+con `shared`). `GET /mcp/servers` y `/mcp/{server}` se sirven en `SYNAPSE_ADDR` detrás de
+`GatewayAuth` y [`access_policy.toml`](../configuration/access-policy.md).
+
+### `POST /internal/mcp/servers` {#post-internalmcpservers}
+
+Registra o sustituye en caliente un servidor MCP Streamable HTTP upstream:
+
+```json
+{
+  "name": "github",
+  "url": "https://mcp.github.internal/mcp",
+  "ttl_seconds": 3600,
+  "policy": "strict-tools",
+  "headers": {
+    "Authorization": "Bearer secret-gh-token"
+  }
+}
+```
+
+Devuelve `204 No Content`, o `400 Bad Request` si `name` (`1..=128` caracteres ASCII
+`[A-Za-z0-9._-]`, distinto de `.` y `..`), `url` (`http://` o `https://`, host no vacío, sin
+userinfo ni fragmento) o `headers` (nombres y valores HTTP válidos sin CR/LF) no superan la
+validación. `ttl_seconds`, `policy` y `headers` son opcionales.
+
+### `DELETE /internal/mcp/servers/{name}` {#delete-internalmcpserversname}
+
+Elimina el registro del servidor. Devuelve `204 No Content` existiera o no `name`.
+
+### `GET /mcp/servers` {#get-mcpservers}
+
+Lista los servidores MCP vigentes que el cliente tiene permitido usar según `access_policy.toml`,
+reescribiendo cada `endpoint_url` a `{gateway}/mcp/{name}` (`SYNAPSE_PUBLIC_URL`, o `Host`
+validado + esquema TLS del listener) sin exponer nunca las URLs upstream, `policy` ni los
+`headers` de salida:
+
+```json
+{
+  "version": "1.0",
+  "servers": [
+    {
+      "name": "github",
+      "endpoint_url": "https://gateway.example.com/mcp/github"
+    }
+  ]
+}
+```
+
+### `POST` / `GET` / `DELETE /mcp/{server}` {#mcp-server}
+
+Sirve el transporte MCP Streamable HTTP (límite de cuerpo de `16 MiB`; `413 Payload Too Large` por
+encima de `16 MiB`, `400 Bad Request` ante segmentos `{server}` mal formados o encabezados
+`Mcp-Session-Id` / `Content-Length` no válidos):
+
+- **Propiedad de sesión y compuerta RBAC HTTP:** el RBAC a nivel de servidor se ejecuta antes de
+  asignar una sesión. Cada `Mcp-Session-Id` emitido queda vinculado a
+  `(server, tenant, workspace, user, agent_id, scopes)` en una tabla LRU de 1024 sesiones; la
+  reutilización de una sesión desde otro principal u otro servidor, o las peticiones `GET` /
+  `DELETE` denegadas, devuelven `403 Forbidden`.
+- **Pool de credenciales de salida e identidad:** mantiene un pool LRU de hasta 256 clientes
+  `rmcp` upstream concurrentes indexado por `(server, upstream_url, headers)`, combinando los
+  `headers` estáticos del backend (de `mcp.toml` o `/internal/mcp/servers`) con los encabezados
+  verificados `x-synapse-tenant`, `x-synapse-workspace`, `x-synapse-user` y
+  `x-synapse-agent-id`.
+- **RBAC por herramienta y guardrails (`GuardLane::Mcp`):** filtra `tools/list` a las herramientas
+  autorizadas, protege `tools/call` con `access_policy.toml` e inspecciona/enmascara in situ los
+  `arguments` y `CallToolResult` (`Text`, `EmbeddedResource`, `ResourceLink`, `structured_content`)
+  bajo la `policy` de `guardrails.toml` del servidor (`"default"` por defecto).
+- **Códigos de error JSON-RPC de MCP:**
+  - `-32003`: acceso denegado por RBAC (`"Access denied to MCP server '<server>'"` o `"Access denied for tool '<tool>' on MCP server '<server>'"`).
+  - `-32001`: argumentos de entrada o salida de la herramienta bloqueados por `guardrails.toml` (`data.type = "content_policy_violation"`).
+  - `-32002`: clasificador de guardrails no disponible con `on_error = "block"`.
+  - `-32004`: servidor MCP desconocido o caducado (`"Unknown or expired MCP server '<server>'"`).
+  - `-32603`: servidor MCP upstream no disponible o con timeout (`"upstream MCP server unavailable"`).
+- Registra métricas `synapse_mcp_*` y `synapse_rbac_decisions_total` y escribe filas `mcp_call` en
+  el [registro de costes](../guides/cost-ledger.md). Consulta
+  [synapse-mcp](../synapse-family/mcp/overview.md).
 
 ## Métricas {#metrics}
 

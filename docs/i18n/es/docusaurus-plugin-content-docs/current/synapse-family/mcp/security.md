@@ -1,55 +1,95 @@
 ---
 sidebar_position: 4
 title: Seguridad de MCP
-description: Las protecciones en las que se apoya synapse-mcp, desde los listeners de loopback y las comprobaciones de Host hasta la identidad que falla de forma cerrada y lo que revelan los errores.
+description: Controles de seguridad de MCP en synapse-gateway (GatewayAuth, vinculación de propiedad de Mcp-Session-Id, RBAC, GuardLane::Mcp, aislamiento de credenciales) y en synapse-mcp independiente.
 ---
 
-`synapse-mcp` está en una frontera de confianza: código de sandbox a un lado, servidores MCP
-internos e identidad de tenant al otro. Estas son las protecciones que ofrece y las que debes
-aportar tú al montarlo.
+MCP se sitúa en una frontera de confianza crítica: agentes o código en sandbox a un lado, y
+servidores privados de herramientas MCP, credenciales de API de backend y datos de tenants al
+otro. Synapse ofrece controles en capas según ejecutes el plano de datos multitenant de
+**`synapse-gateway`** o integres **`synapse-mcp`** de forma independiente en loopback.
 
-## Escuchar solo en loopback {#listen-on-loopback-only}
+## Autenticación de entrada y propiedad de `Mcp-Session-Id` (`synapse-gateway`) {#gateway-auth-and-session-binding}
 
-Enlaza el router del gateway a `127.0.0.1` o `::1`, para que solo los procesos del mismo host,
-contenedor o pod puedan alcanzarlo. El crate no elige la dirección; la elige tu aplicación.
+Cuando los sirve `synapse-gateway`, `GET /mcp/servers` y `ANY /mcp/{server}` quedan detrás de
+`GatewayAuth` (`SYNAPSE_AUTH_MODE=disabled|permissive|strict`):
 
-## Comprobación del encabezado Host {#host-header-check}
+- **Verificación zero-trust del cliente (`SYNAPSE_AUTH_MODE=strict`):** los clientes se
+  autentican mediante SPIFFE X.509-SVID mTLS + tokens de acceso STS RFC 8693 / DPoP RFC 9449 o
+  JWTs OIDC verificados. Los encabezados `x-synapse-*` falsificados y los scopes OAuth no
+  verificados se rechazan o sobrescriben.
+- **Compuerta RBAC en la frontera HTTP antes de asignar sesión:** cuando
+  [`access_policy.toml`](../../configuration/access-policy.md) está activa, `synapse-gateway`
+  evalúa el RBAC a nivel de servidor **antes** de tocar `StreamableHttpService` o
+  `LocalSessionManager`, esté o no registrado `{server}`. Los clientes no autorizados no pueden
+  asignar sesiones, abrir streams SSE ni enumerar nombres de servidores registrados.
+- **Vinculación de propiedad `(server, principal)` de `Mcp-Session-Id`:** cada `Mcp-Session-Id`
+  establecido se vincula a `(server, tenant, workspace, user, agent_id, scopes)` en una tabla LRU
+  acotada de 1024 sesiones. Si otro tenant, usuario, agente o conjunto de scopes —o una petición
+  a otra ruta `/mcp/{other}`— reutiliza un `Mcp-Session-Id` existente en `POST`, `GET` o
+  `DELETE`, el gateway lo rechaza de inmediato con `403 Forbidden`.
+- **Guardrails de contenido en línea (`GuardLane::Mcp`):** cada `tools/call` revisa los
+  `arguments` de entrada y las hojas de salida `Text`, `EmbeddedResource`, `ResourceLink` y
+  `structured_content` bajo la política de `guardrails.toml` configurada para el servidor
+  (`"default"` por defecto), enmascarando PII/secretos in situ o bloqueando con el error JSON-RPC
+  `-32001` (`-32002` cuando un clasificador fail-closed no está disponible).
 
-El gateway mantiene activada la protección contra DNS rebinding de `rmcp`. Una petición cuyo
-encabezado `Host` no sea `localhost`, `127.0.0.1` o `::1`, en cualquier puerto, se rechaza con
-`403` antes de llegar al gateway.
-Esto impide que una página web alcance el gateway mediante un nombre de host que resuelve a
-loopback. También significa que los clientes deben dirigirse al gateway con uno de esos nombres;
-un Service de Kubernetes o la IP de un pod no funcionarán.
+## Aislamiento de credenciales de salida {#outbound-credential-isolation}
+
+Las URLs de los servidores MCP upstream y sus `headers` (por ejemplo
+`Authorization: Bearer ${GITHUB_MCP_TOKEN}` en `config/mcp.toml`) permanecen estrictamente dentro
+del gateway:
+
+- `GET /mcp/servers` reescribe cada `endpoint_url` a `{gateway}/mcp/{server}` y omite `headers` y
+  `policy`.
+- `RegisteredUpstream`, `McpRegistration`, `McpSeedServer`, `RegisterServerRequest` y la clave
+  `PoolKey` del pool de clientes redactan siempre los valores de los encabezados como
+  `"[REDACTED]"` en `Debug`, y los errores de validación informan únicamente del nombre del
+  encabezado, nunca del valor secreto.
+
+## Listener de loopback independiente (`synapse-mcp`) {#listen-on-loopback-only}
+
+Al integrar `synapse-mcp::mcp_gateway_router` de forma independiente sin `GatewayAuth`, enlaza el
+router a `127.0.0.1` o `::1` para que solo los procesos del mismo host, contenedor o pod puedan
+alcanzarlo.
+
+## Tratamiento del encabezado `Host` {#host-header-check}
+
+- **`synapse-mcp` independiente (`mcp_gateway_router`):** mantiene activada la protección contra
+  DNS rebinding de `rmcp`. Las peticiones cuyo encabezado `Host` no sea `localhost`, `127.0.0.1`
+  o `::1` (en cualquier puerto) se rechazan con `403 Forbidden`, evitando ataques de DNS
+  rebinding desde navegadores contra un listener de loopback.
+- **`synapse-gateway` (`/mcp/{server}`):** desactiva el filtro de host exclusivo de loopback de
+  `rmcp` para admitir Services de clúster y nombres de host de ingress, apoyándose en su lugar en
+  `GatewayAuth` (validación estricta de autoridad `Host` / URI / `htu` de DPoP) y
+  `SYNAPSE_PUBLIC_URL`.
 
 ## La identidad falla de forma cerrada {#identity-fails-closed}
 
-Una llamada cuyas claves de identidad `required` no estén todas fijadas se rechaza antes de
-contactar con ningún upstream, y los encabezados de identidad que envía el cliente nunca se
-reenvían. Consulta [Inyección de identidad](./identity-injection.md).
+- En **`synapse-gateway`**, los encabezados `Authorization`, `DPoP` y `x-synapse-*` enviados por
+  el cliente nunca se reenvían al upstream; solo se sellan los `headers` configurados del
+  servidor junto con los encabezados `x-synapse-*` verificados en las conexiones del pool.
+- En **`synapse-mcp` independiente**, una llamada cuyas claves `required` del `ContextStore` no
+  estén todas fijadas se rechaza antes de contactar con ningún upstream. Consulta
+  [Inyección de identidad](./identity-injection.md).
 
-## Superficies de control sin autenticación {#unauthenticated-control-surfaces}
+## Superficies de control de administración {#unauthenticated-control-surfaces}
 
-Las rutas de administración (`/internal/mcp/servers`) y el `/internal/bind` del proxy no tienen
-autenticación. Quien pueda llamarlas puede apuntar un nombre de servidor a cualquier URL, o fijar
-cualquier identidad. Asegúrate de que el código que estás aislando no pueda alcanzarlas: si el
-código del sandbox comparte una interfaz de loopback con el listener de administración, puede
-volver a fijar su propia identidad.
+`POST /internal/mcp/servers` y `DELETE /internal/mcp/servers/{name}` en un `SYNAPSE_ADMIN_ADDR`
+dedicado (`127.0.0.1:8081` por defecto) o en un listener de administración independiente no
+tienen autenticación propia (`SYNAPSE_ADMIN_ADDR=shared` las sitúa detrás de `GatewayAuth` en el
+puerto principal). Mantén los listeners de administración dedicados en loopback o en una red
+exclusiva del plano de control aislada de cargas de trabajo no confiables.
 
 ## Qué revelan los errores {#what-errors-reveal}
 
-- Las llamadas a servidores desconocidos o caducados fallan con
-  `unknown or expired mcp server '<name>'`.
-- Los fallos al conectar con un upstream se registran en el log como avisos con los detalles,
-  incluida la URL, y el cliente solo recibe `upstream MCP server unavailable`.
-- Cada `tools/list` y `tools/call`, incluida la conexión con el upstream, está limitado a 30
-  segundos. Una llamada que dura más falla con `upstream MCP call timed out`.
-- Los errores que devuelve el upstream en una conexión ya establecida, para `tools/list` o
-  `tools/call`, se pasan al cliente como texto del mensaje de error. Asegúrate de que tus
-  servidores upstream no incluyan secretos en los mensajes de error.
+- **Denegaciones RBAC (`synapse-gateway`):** devuelven JSON-RPC `-32003` (`"Access denied to MCP server '<server>'"` o `"Access denied for tool '<tool>' on MCP server '<server>'"`), de forma uniforme esté o no registrado `<server>`.
+- **Servidores desconocidos o caducados:** devuelven JSON-RPC `-32004` (`"Unknown or expired MCP server '<name>'"`) en `synapse-gateway`, o `unknown or expired mcp server '<name>'` en `synapse-mcp` independiente.
+- **Fallos de transporte, conexión o timeout con el upstream:** registran un aviso interno en el log y devuelven al cliente únicamente el mensaje genérico `upstream MCP server unavailable` (o `upstream MCP call timed out` en `synapse-mcp` independiente), sin filtrar nunca las URLs privadas del upstream. Las conexiones y llamadas RPC al upstream están acotadas por `SYNAPSE_REQUEST_TIMEOUT_SECS` (`30s` por defecto) en `synapse-gateway` y a `30s` en `synapse-mcp` independiente.
+- **Errores MCP de aplicación devueltos por el upstream:** un `McpError` devuelto por `call_tool` en una conexión ya establecida se reenvía al cliente; asegúrate de que los servidores MCP upstream no incluyan secretos en los mensajes de error de sus herramientas.
 
 ## Relacionado {#related}
 
-- [Seguridad](../../operating/security.md) del gateway.
-- [Listeners y endpoints](../proxy/listeners-and-endpoints.md) para el listener de
-  administración del proxy.
+- [Política de acceso (RBAC)](../../configuration/access-policy.md) para `config/access_policy.toml`.
+- [Seguridad](../../operating/security.md) para el endurecimiento general del gateway.
+- [Listeners y endpoints](../proxy/listeners-and-endpoints.md) para el listener de administración de `synapse-proxy`.

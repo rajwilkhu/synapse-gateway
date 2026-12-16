@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Governance metadata, validation helpers, and admin hardening (`registry`, `admin`)**:
+  - Added `is_valid_server_name` (`1..=128` ASCII `[A-Za-z0-9._-]` bytes, rejecting `.` and `..`), `validate_upstream_url` (`http://` or `https://` with non-empty host, rejecting userinfo, fragments, control/whitespace characters, and backslashes), and `validate_outbound_headers` (rejecting CR/LF and invalid HTTP header names/values without echoing secret values in errors).
+  - Extended `RegisteredUpstream` with optional normalized `policy: Option<String>` and outbound `headers: HashMap<String, String>`, and added `McpRegistration` (`name`, `url`, `ttl`, `policy`, `headers`) with secret-redacted `Debug` formatting on both structs and `RegisterServerRequest`.
+  - Added `McpRegistry::register_with_options`, `get` / `get_at`, and `list` / `list_at` (lazily sweeping expired entries while preserving existing `register` and `resolve` / `resolve_at` signatures).
+  - Extended `POST /internal/mcp/servers` (`RegisterServerRequest`) with optional `policy` and `headers`, returning `400 Bad Request` when `name`, `url`, or `headers` fail validation.
+- **Boot-time static TOML seeding (`seed`)**:
+  - Added `McpSeedFile`, `McpSeedServer`, `parse_seed_toml_with_env`, `parse_seed_toml`, `seed_servers`, `seed_from_path_with_env`, and `seed_from_path` for loading `[[mcp_servers]]` from `mcp.toml` with `${ENV_VAR}` header credential expansion (`$${LITERAL}` escaping for literal `${...}`, failing fast when a referenced environment variable is unset or empty).
+
 ## 1.0.0
 
 - Relicensed from AGPL-3.0-only to MPL-2.0 (Mozilla Public License 2.0).

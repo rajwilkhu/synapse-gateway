@@ -179,7 +179,7 @@ scanners = ["prompt_injection", "secrets", "pii", "isolation_bypass"]
 | `mode` | No | `"block"` | `"block"` (aplicar bloqueos y máscaras) u `"observe"` (modo dry-run: no bloquear ni modificar texto, solo registrar en logs y métricas). Consulta [Modos](#modes). |
 | `action` | No | severidad del escáner | En una tabla de escáner o pregunta del clasificador: `"block"`, `"mask"` o `"log"`. Sustituye la severidad por defecto. Consulta [Acciones y enmascaramiento](#actions-and-masking). |
 | `classifier` | No | — | Preguntas `noul` de TypeSafe Jev que puntúan la entrada tras pasar los escáneres. Consulta [Clasificador](#classifier). |
-| `output_scanners` | No | `[]` | Lista ordenada de escáneres aplicados a las respuestas del asistente en chat completions y a las respuestas A2A en `POST /a2a/agents/{id}`. Consulta [Escaneo de salida](#output-scanning). |
+| `output_scanners` | No | `[]` | Lista ordenada de escáneres aplicados a las respuestas del asistente en chat completions, a las respuestas A2A en `POST /a2a/agents/{id}` y a los resultados de herramientas MCP en `/mcp/{server}`. Consulta [Escaneo de salida](#output-scanning). |
 | `output_holdback_chars` | No | `256` | Número de caracteres finales retenidos mientras se escanea una respuesta de chat en streaming (mínimo `1`). |
 
 ## Aplicar una política a una ruta {#apply-a-policy-to-a-route}
@@ -222,6 +222,7 @@ Si no existe ninguno de los dos, el carril no se escanea.
 | `POST /v1/embeddings` | `policy` del alias de embeddings, si no `default` | cada elemento de `input` por separado | — |
 | `POST /typesafe/v1/systemone` | `default` | los valores de cadena de `state` y `questions` | números, booleanos, claves |
 | `POST /a2a/agents/{id}` | `policy` del agente, si no `default` | hojas `TextPart`, `DataPart` estructuradas, `metadata` y cadenas personalizadas de entrada; hojas `TextPart` y `DataPart` del agente y de artefactos en salida (unaria y SSE) | métodos de control de solo lectura (`tasks/get`, `tasks/cancel`, `tasks/resubscribe`, `tasks/pushNotificationConfig/{get,list,delete}`, `agent/authenticatedExtendedCard`), campos multimedia codificados, turnos `user` repetidos en `result.history` |
+| `/mcp/{server}` (`tools/call`) | `policy` del servidor, si no `default` | hojas de texto en `arguments` de entrada (cadenas, arrays y objetos anidados); bloques `Text`, URIs y `TextResourceContents` de `EmbeddedResource`, metadatos de `ResourceLink` (`uri`, `name`, `title`, `description`) y hojas de texto en `structured_content` de `CallToolResult` en salida | `tools/list`, bloques `Image` y `Audio`, `BlobResourceContents.blob`, campos binarios/base64 (`bytes`, `raw`, `blob`, `data` binario), data URIs `data:...;base64,...` |
 
 El escaneo de chat se hace después de encontrar la ruta y antes de una decisión de
 enrutamiento de Jev o de cualquier llamada a un proveedor. El escaneo de passthrough y de
@@ -371,9 +372,12 @@ Hojas reescritas:  [ "System prompt", "My key is [REDACTED:secrets] and email [R
   el orden de la política.
 - **En modo `observe` no se reescribe nada**: Las máscaras solo se registran como coincidencias
   con `outcome = "observe"`.
-- **Cabecera de respuesta**: Una petición enmascarada recibe el encabezado de respuesta
-  `x-synapse-guard: masked`, en chat (con y sin streaming), embeddings, el passthrough de
-  Gemini, el passthrough de Jev y `POST /a2a/agents/{id}`. Las acciones de Gemini que no se
+- **Cabecera de respuesta y enmascaramiento in situ en MCP**: Una petición HTTP enmascarada recibe el encabezado de respuesta
+  `x-synapse-guard: masked` en chat (con y sin streaming), embeddings, el passthrough de
+  Gemini, el passthrough de Jev y `POST /a2a/agents/{id}`. En `/mcp/{server}` (`tools/call`), los
+  tramos coincidentes en `arguments` y en `CallToolResult` (`Text`, `EmbeddedResource`,
+  `ResourceLink`, `structured_content`) se reescriben in situ dentro del mensaje JSON-RPC de MCP
+  antes de enviarse al servidor upstream o devolverse al cliente. Las acciones de Gemini que no se
   escanean, como `countTokens`, nunca se enmascaran.
 - **Enmascaramiento en el passthrough de Jev**: En el passthrough de Jev se escanea cada valor
   de texto de `state` y `questions`, por lo que una máscara también puede reescribir los campos
@@ -571,7 +575,7 @@ se bloquea nada. Una política sin `output_scanners` no escanea las respuestas.
 
 | Se escanea | No se escanea |
 |---|---|
-| El `content` del asistente en `POST /v1/chat/completions`, con o sin streaming, en los carriles estándar y Vertex nativo | El carril Jev, los resultados de la extracción híbrida (`jev.extract`), el passthrough de Gemini, embeddings, los argumentos de llamadas a herramientas |
+| El `content` del asistente en `POST /v1/chat/completions` (con o sin streaming, carriles estándar y Vertex nativo), las respuestas `TextPart` y `DataPart` del agente y artefactos en `POST /a2a/agents/{id}` (unarias y SSE), y los resultados de `tools/call` en `/mcp/{server}` (`Text`, `EmbeddedResource`, `ResourceLink`, `structured_content`) | El carril Jev, los resultados de la extracción híbrida (`jev.extract`), el passthrough de Gemini, embeddings, los argumentos de `tool_calls` de chat OpenAI |
 
 ### Respuestas sin streaming {#non-streaming-responses}
 
@@ -876,6 +880,7 @@ tenant:
 | Entrada bloqueada por un clasificador Jev | `guard` | `guard_classifier` | `typesafe` / `<jev_model>` | `blocked` | `input_tokens` y `output_tokens` de Jev |
 | Salida bloqueada en una chat completion | `standard` o `native` | `chat` | `provider` / `model` del tramo | `blocked` | tokens informados por el proveedor |
 | Salida bloqueada en una llamada A2A mediante proxy | `a2a` | `a2a_call` | `a2a` / `<id>` | `blocked` | `0` entrada, `0` salida |
+| Entrada o salida bloqueada en un `tools/call` MCP gobernado | `mcp` | `mcp_call` | `mcp` / `<server>/<tool>` | `blocked` | `0` entrada, `0` salida |
 
 ## Métricas {#metrics}
 
@@ -886,12 +891,12 @@ tenant:
 | `synapse_guard_scan_duration_seconds` | Histogram | `lane`, `direction`, `policy` | Tiempo dedicado a ejecutar los escáneres y el clasificador de la política. |
 | `synapse_guard_classifier_score` | Histogram | `policy`, `question` | Cada puntuación del clasificador, de 0 a 1. |
 
-`lane` es `chat`, `passthrough`, `embeddings`, `jev`, `a2a` o `write`. El gateway nunca emite
+`lane` es `chat`, `passthrough`, `embeddings`, `jev`, `a2a`, `mcp` o `write`. El gateway nunca emite
 `write`; es para quien usa la biblioteca y protege contenido que se escribe en almacenamiento. `direction` es `input`, u `output` para
 el [escaneo de salida](#output-scanning), que registra un escaneo por respuesta con el peor
 resultado visto y el tiempo total de escaneo. Un stream lo registra cuando termina la
-respuesta, cuando se bloquea o cuando el cliente se desconecta; una llamada a herramienta no lo
-registra.
+respuesta, cuando se bloquea o cuando el cliente se desconecta; un turno `tool_calls` de chat OpenAI no lo
+registra (las ejecuciones gobernadas de `tools/call` en `/mcp/{server}` registran `lane="mcp"` tanto en `input` como en `output`).
 
 Para desplegar una política, ejecútala en modo `observe` y vigila
 `synapse_guard_scans_total{outcome="observe"}`, `synapse_guard_matches_total` y los logs
