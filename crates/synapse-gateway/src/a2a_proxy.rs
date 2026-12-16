@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
@@ -87,6 +88,111 @@ pub fn a2a_proxy_router(gateway: Arc<Gateway>, registry: Arc<A2aRegistry>) -> Ro
         })
 }
 
+/// Axum middleware enforcing `AccessPolicy` across A2A discovery routes
+/// (`/.well-known/a2a-agent-catalog.json`, `/a2a/agents/{id}/.well-known/agent-card.json`,
+/// and `/a2a/agents/{id}/resolve`).
+pub async fn a2a_discovery_rbac_middleware(
+    State(gateway): State<Arc<Gateway>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let policy = gateway.access_policy();
+    if !policy.is_enforcing() {
+        return next.run(req).await;
+    }
+
+    let auth_ctx = req
+        .extensions()
+        .get::<AuthenticatedCtx>()
+        .cloned()
+        .map(axum::Extension);
+    let (mut ctx, _request_id) = stamped_ctx(auth_ctx, req.headers());
+    ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
+    let tenant = ctx
+        .tenant
+        .as_deref()
+        .unwrap_or(&gateway.default_tenant)
+        .to_string();
+
+    if req.method() == Method::GET && req.uri().path() == "/.well-known/a2a-agent-catalog.json" {
+        let resp = next.run(req).await;
+        if resp.status() != StatusCode::OK {
+            return resp;
+        }
+        let (mut parts, body) = resp.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_BODY_BYTES).await else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let Ok(mut catalog) = serde_json::from_slice::<synapse_a2a::A2aCatalog>(&bytes) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let policy = gateway.access_policy();
+        catalog
+            .agents
+            .retain(|a| policy.allows_a2a_agent(&ctx, &tenant, &a.id));
+        let Ok(filtered) = serde_json::to_vec(&catalog) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, Body::from(filtered));
+    }
+
+    if req.method() == Method::GET {
+        if let Some(raw_id) = extract_a2a_discovery_agent_id(req.uri().path()) {
+            let Some(id) = percent_decode_segment(raw_id) else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            if !is_valid_agent_id(&id) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            if !policy.allows_a2a_agent(&ctx, &tenant, &id) {
+                gateway.metrics.rbac_decision("a2a", "deny");
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            gateway.metrics.rbac_decision("a2a", "allow");
+            return next.run(req).await;
+        }
+    }
+
+    next.run(req).await
+}
+
+fn extract_a2a_discovery_agent_id(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/a2a/agents/")?;
+    rest.strip_suffix("/.well-known/agent-card.json")
+        .or_else(|| rest.strip_suffix("/resolve"))
+        .filter(|seg| !seg.contains('/'))
+}
+
+fn percent_decode_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = *bytes.get(i + 1).and_then(hex_nibble)?;
+            let lo = *bytes.get(i + 2).and_then(hex_nibble)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(b: &u8) -> Option<&'static u8> {
+    const NIBBLES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let idx = match *b {
+        b'0'..=b'9' => (b - b'0') as usize,
+        b'a'..=b'f' => (b - b'a' + 10) as usize,
+        b'A'..=b'F' => (b - b'A' + 10) as usize,
+        _ => return None,
+    };
+    NIBBLES.get(idx)
+}
+
 async fn proxy_a2a_agent(
     State(state): State<A2aProxyState>,
     auth_ctx: Option<axum::Extension<AuthenticatedCtx>>,
@@ -114,18 +220,6 @@ async fn proxy_a2a_agent(
             None,
         );
     }
-
-    let Some(agent) = state.registry.resolve(&id) else {
-        return jsonrpc_error_response(
-            StatusCode::NOT_FOUND,
-            &request_id,
-            Value::Null,
-            -32004,
-            &format!("Unknown A2A agent '{id}'"),
-            None,
-            None,
-        );
-    };
 
     let raw_bytes = match body {
         Ok(b) => b,
@@ -195,7 +289,6 @@ async fn proxy_a2a_agent(
     let wants_stream = accept_sse || STREAMING_METHODS.contains(&method.as_str());
     let initial_mode = if wants_stream { "stream" } else { "unary" };
 
-    let policy = agent.policy.as_deref().unwrap_or("default");
     let route = format!("a2a:{id}");
     let telemetry = A2aTelemetryCtx {
         gateway: &state.gateway,
@@ -207,6 +300,38 @@ async fn proxy_a2a_agent(
         request_id: &request_id,
         started,
     };
+
+    let access_policy = state.gateway.access_policy();
+    if access_policy.is_enforcing() {
+        if !access_policy.allows_a2a_agent(&ctx, &tenant, &id) {
+            state.gateway.metrics.rbac_decision("a2a", "deny");
+            telemetry.record(initial_mode, "denied", "denied");
+            return jsonrpc_error_response(
+                StatusCode::FORBIDDEN,
+                &request_id,
+                rpc_id,
+                -32005,
+                &format!("Access to A2A agent '{id}' denied by policy"),
+                None,
+                None,
+            );
+        }
+        state.gateway.metrics.rbac_decision("a2a", "allow");
+    }
+
+    let Some(agent) = state.registry.resolve(&id) else {
+        return jsonrpc_error_response(
+            StatusCode::NOT_FOUND,
+            &request_id,
+            rpc_id,
+            -32004,
+            &format!("Unknown A2A agent '{id}'"),
+            None,
+            None,
+        );
+    };
+
+    let policy = agent.policy.as_deref().unwrap_or("default");
 
     let guard_decision = {
         let mut null_params = Value::Null;

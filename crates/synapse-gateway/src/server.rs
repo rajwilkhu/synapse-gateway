@@ -115,24 +115,56 @@ pub fn apps_with_auth(
     shared_admin: bool,
     auth: GatewayAuth,
 ) -> (Router, Option<Router>) {
-    let a2a_surface = synapse_a2a::a2a_public_router_with_options(
-        registry.clone(),
+    apps_with_registries(
+        gateway,
+        registry,
+        Arc::new(synapse_mcp::McpRegistry::new()),
+        shared_admin,
+        auth,
+    )
+}
+
+/// Like [`apps_with_auth`], mounting governed A2A discovery + proxy routes,
+/// governed MCP catalog (`GET /mcp/servers`) + `/mcp/{server}` routes, and
+/// both `/internal/a2a/agents` and `/internal/mcp/servers` admin routes.
+pub fn apps_with_registries(
+    gateway: Arc<Gateway>,
+    a2a_registry: Arc<synapse_a2a::A2aRegistry>,
+    mcp_registry: Arc<synapse_mcp::McpRegistry>,
+    shared_admin: bool,
+    auth: GatewayAuth,
+) -> (Router, Option<Router>) {
+    let a2a_discovery = synapse_a2a::a2a_public_router_with_options(
+        a2a_registry.clone(),
         synapse_a2a::A2aPublicOptions {
             rewrite_urls: true,
             public_base_url: auth.public_url().map(str::to_string),
             default_https: false,
         },
     )
-    .merge(crate::a2a_proxy::a2a_proxy_router(
-        gateway.clone(),
-        registry.clone(),
-    ))
     .layer(axum::middleware::from_fn_with_state(
-        auth.clone(),
-        auth_middleware,
+        gateway.clone(),
+        crate::a2a_proxy::a2a_discovery_rbac_middleware,
     ));
-    let api = router_with_auth(gateway, auth.clone()).merge(a2a_surface);
-    let admin = synapse_a2a::a2a_admin_router(registry);
+
+    let agent_and_mcp_surface = a2a_discovery
+        .merge(crate::a2a_proxy::a2a_proxy_router(
+            gateway.clone(),
+            a2a_registry.clone(),
+        ))
+        .merge(crate::mcp_gateway::mcp_public_and_proxy_router(
+            gateway.clone(),
+            mcp_registry.clone(),
+            auth.public_url().map(str::to_string),
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            auth.clone(),
+            auth_middleware,
+        ));
+
+    let api = router_with_auth(gateway, auth.clone()).merge(agent_and_mcp_surface);
+    let admin = synapse_a2a::a2a_admin_router(a2a_registry)
+        .merge(synapse_mcp::mcp_admin_router(mcp_registry));
     if shared_admin {
         let protected_admin =
             admin.layer(axum::middleware::from_fn_with_state(auth, auth_middleware));

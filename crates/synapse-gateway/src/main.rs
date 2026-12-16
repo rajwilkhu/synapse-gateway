@@ -17,8 +17,25 @@ use synapse::providers::vertex_auth::VertexAuth;
 use synapse::providers::{unsatisfiable_providers, Catalog};
 use synapse::routing::embeddings::EmbeddingRouteTable;
 use synapse::routing::table::RouteTable;
-use synapse::server::apps_with_auth;
+use synapse::server::apps_with_registries;
 use synapse::vertex_native::VertexNativeProvider;
+
+fn read_optional_file(path: &str, label: &str) -> Result<Option<String>> {
+    let p = std::path::Path::new(path);
+    match std::fs::read_to_string(p) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && matches!(
+                    std::fs::symlink_metadata(p),
+                    Err(ref meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
+                ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err).with_context(|| format!("reading {label} '{path}'")),
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -125,16 +142,22 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let a2a_seed = if std::path::Path::new(&config.a2a_path).exists() {
-        let raw = std::fs::read_to_string(&config.a2a_path)
-            .with_context(|| format!("reading a2a seed file {}", config.a2a_path))?;
-        Some(
+    let a2a_seed = match read_optional_file(&config.a2a_path, "a2a seed file")? {
+        Some(raw) => Some(
             synapse_a2a::parse_seed_toml(&raw)
                 .with_context(|| format!("parsing {}", config.a2a_path))?,
-        )
-    } else {
-        None
+        ),
+        None => None,
     };
+    let mcp_seed = match read_optional_file(&config.mcp_path, "mcp seed file")? {
+        Some(raw) => Some(
+            synapse_mcp::parse_seed_toml_with_env(&raw, &env)
+                .with_context(|| format!("parsing {}", config.mcp_path))?,
+        ),
+        None => None,
+    };
+    let access_policy =
+        synapse::rbac::AccessPolicy::load(config.access_policy_mode, &config.access_policy_path)?;
     synapse::guard::validate_guardrails(
         config.guardrails_mode,
         &config.guardrails_path,
@@ -148,8 +171,16 @@ async fn main() -> Result<()> {
         guardrails.as_ref(),
         a2a_seed.as_ref(),
     )?;
+    synapse::guard::validate_mcp_policies(
+        config.guardrails_mode,
+        &config.guardrails_path,
+        guardrails.as_ref(),
+        mcp_seed.as_ref(),
+    )?;
     tracing::info!(
         guardrails = ?config.guardrails_mode,
+        access_policy_mode = ?config.access_policy_mode,
+        access_policy_enforcing = access_policy.is_enforcing(),
         passthrough_models = ?config.passthrough_models,
         admin_addr = ?config.admin_addr,
         "guard settings"
@@ -247,6 +278,7 @@ async fn main() -> Result<()> {
         .passthrough_models(config.passthrough_models)
         .embed_routes(embed_routes)
         .embed_default_input_per_mtok(config.embed_default_input_per_mtok)
+        .access_policy(access_policy)
         .metrics(metrics);
     if let Some(cfg) = guardrails {
         builder = builder.guardrails(cfg);
@@ -273,9 +305,19 @@ async fn main() -> Result<()> {
             "a2a seed file absent; starting with empty A2A registry"
         );
     }
-    let (app, admin_app) = apps_with_auth(
+    let mcp_registry = Arc::new(synapse_mcp::McpRegistry::new());
+    if let Some(ref mcp_seed) = mcp_seed {
+        synapse_mcp::seed_servers(&mcp_registry, &mcp_seed.mcp_servers);
+    } else {
+        tracing::info!(
+            path = %config.mcp_path,
+            "mcp seed file absent; starting with empty MCP registry"
+        );
+    }
+    let (app, admin_app) = apps_with_registries(
         Arc::new(gateway),
         a2a_registry,
+        mcp_registry,
         config.admin_addr == AdminAddr::Shared,
         auth,
     );

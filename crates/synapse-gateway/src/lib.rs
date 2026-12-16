@@ -13,6 +13,8 @@ pub mod harness_planner;
 pub mod jev_hybrid;
 pub mod jev_native;
 pub mod ledger;
+#[cfg(feature = "server")]
+pub mod mcp_gateway;
 pub mod observability;
 pub mod pricing;
 pub mod providers;
