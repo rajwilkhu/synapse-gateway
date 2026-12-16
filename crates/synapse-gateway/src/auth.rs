@@ -719,6 +719,7 @@ impl GatewayAuth {
             workspace: header_string(headers, "x-synapse-workspace"),
             user: Some(token.sub),
             agent_id,
+            scopes: token.scopes,
             thread: header_string(headers, "x-synapse-thread"),
             message: header_string(headers, "x-synapse-message"),
             user_task_type: header_string(headers, "x-synapse-user-task-type"),
@@ -739,6 +740,7 @@ fn legacy_request_ctx_with_peer(headers: &HeaderMap, peer_spiffe: Option<&Spiffe
         workspace: header_string(headers, "x-synapse-workspace"),
         user: header_string(headers, "x-synapse-user"),
         agent_id: peer_spiffe.map(ToString::to_string),
+        scopes: Vec::new(),
         thread: header_string(headers, "x-synapse-thread"),
         message: header_string(headers, "x-synapse-message"),
         user_task_type: header_string(headers, "x-synapse-user-task-type"),
@@ -1293,5 +1295,121 @@ where
         req.extensions_mut()
             .insert(PeerSpiffeId(self.peer_spiffe.clone()));
         self.inner.call(req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use synapse_identity::{DpopSigner, MintTokenParams};
+
+    #[tokio::test]
+    async fn verified_bearer_and_dpop_tokens_populate_request_ctx_scopes() {
+        let settings = IdentitySettings {
+            mode: AuthMode::Strict,
+            public_url: Some("https://gateway.acme.internal".into()),
+            sts_ephemeral_key: true,
+            ..IdentitySettings::default()
+        };
+        let auth = GatewayAuth::from_settings(&settings, GatewayMetrics::noop()).unwrap();
+        let signer = auth.sts_signer().unwrap();
+
+        let (bearer_token, _) = signer
+            .mint_access_token(&MintTokenParams {
+                sub: "alice@acme.com".into(),
+                aud: None,
+                tenant: Some("acme".into()),
+                scopes: vec!["mcp:erp:read".into(), "a2a:invoke".into()],
+                agent_id: Some("spiffe://prod.acme/ns/fin/sa/bot".into()),
+                cnf_jkt: None,
+                ttl_secs: 300,
+            })
+            .unwrap();
+
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {bearer_token}")).unwrap(),
+        );
+        let uri: Uri = "/mcp/erp".parse().unwrap();
+        let ext = Extensions::new();
+        let bearer_ctx = auth
+            .resolve_authenticated_ctx(&Method::POST, &uri, &bearer_headers, &ext)
+            .await
+            .unwrap();
+        assert_eq!(bearer_ctx.user.as_deref(), Some("alice@acme.com"));
+        assert_eq!(bearer_ctx.tenant.as_deref(), Some("acme"));
+        assert_eq!(
+            bearer_ctx.agent_id.as_deref(),
+            Some("spiffe://prod.acme/ns/fin/sa/bot")
+        );
+        assert_eq!(bearer_ctx.scopes, vec!["mcp:erp:read", "a2a:invoke"]);
+
+        let dpop_signer = DpopSigner::generate().unwrap();
+        let (dpop_token, _) = signer
+            .mint_access_token(&MintTokenParams {
+                sub: "bob@acme.com".into(),
+                aud: None,
+                tenant: Some("acme".into()),
+                scopes: vec!["mcp:github:write".into()],
+                agent_id: Some("spiffe://prod.acme/ns/eng/sa/coder".into()),
+                cnf_jkt: Some(dpop_signer.jkt().to_string()),
+                ttl_secs: 300,
+            })
+            .unwrap();
+        let proof = dpop_signer
+            .sign_proof(
+                "POST",
+                "https://gateway.acme.internal/mcp/github",
+                Some(&dpop_token),
+            )
+            .unwrap();
+        let mut dpop_headers = HeaderMap::new();
+        dpop_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("DPoP {dpop_token}")).unwrap(),
+        );
+        dpop_headers.insert("dpop", HeaderValue::from_str(&proof).unwrap());
+        let dpop_uri: Uri = "/mcp/github".parse().unwrap();
+        let dpop_ctx = auth
+            .resolve_authenticated_ctx(&Method::POST, &dpop_uri, &dpop_headers, &ext)
+            .await
+            .unwrap();
+        assert_eq!(dpop_ctx.scopes, vec!["mcp:github:write"]);
+    }
+
+    #[tokio::test]
+    async fn disabled_and_unauthenticated_permissive_requests_leave_scopes_empty() {
+        let mut spoof_headers = HeaderMap::new();
+        spoof_headers.insert("x-synapse-tenant", HeaderValue::from_static("acme"));
+        spoof_headers.insert("x-synapse-user", HeaderValue::from_static("mallory"));
+        spoof_headers.insert(
+            "x-synapse-scopes",
+            HeaderValue::from_static("mcp:erp:admin"),
+        );
+        spoof_headers.insert("scope", HeaderValue::from_static("mcp:erp:admin"));
+        let uri: Uri = "/mcp/erp".parse().unwrap();
+        let ext = Extensions::new();
+
+        let disabled_ctx = GatewayAuth::disabled()
+            .resolve_authenticated_ctx(&Method::POST, &uri, &spoof_headers, &ext)
+            .await
+            .unwrap();
+        assert!(disabled_ctx.scopes.is_empty());
+
+        let permissive = GatewayAuth::from_settings(
+            &IdentitySettings {
+                mode: AuthMode::Permissive,
+                sts_ephemeral_key: true,
+                ..IdentitySettings::default()
+            },
+            GatewayMetrics::noop(),
+        )
+        .unwrap();
+        let perm_ctx = permissive
+            .resolve_authenticated_ctx(&Method::POST, &uri, &spoof_headers, &ext)
+            .await
+            .unwrap();
+        assert!(perm_ctx.scopes.is_empty());
     }
 }

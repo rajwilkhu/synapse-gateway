@@ -16,6 +16,7 @@ pub mod ledger;
 pub mod observability;
 pub mod pricing;
 pub mod providers;
+pub mod rbac;
 pub mod resilience;
 mod route_planner;
 pub mod routing;

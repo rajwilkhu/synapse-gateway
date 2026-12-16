@@ -11,6 +11,9 @@ pub struct Config {
     pub pricing_path: String,
     pub guardrails_path: String,
     pub a2a_path: String,
+    pub mcp_path: String,
+    pub access_policy_path: String,
+    pub access_policy_mode: AccessPolicyMode,
     pub ai_task_types_path: String,
     pub ledger_backends: Vec<LedgerBackend>,
     pub default_tenant: String,
@@ -110,6 +113,44 @@ impl ProviderValidation {
 
 fn lowered(env: &HashMap<String, String>, key: &str) -> Option<String> {
     env.get(key).map(|s| s.trim().to_ascii_lowercase())
+}
+
+/// Whether `SYNAPSE_ACCESS_POLICY_PATH` is disabled, optional, or required at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessPolicyMode {
+    Disabled,
+    #[default]
+    Optional,
+    Required,
+}
+
+impl AccessPolicyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Optional => "optional",
+            Self::Required => "required",
+        }
+    }
+
+    pub fn from_env(env: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let Some(raw) = env
+            .get("SYNAPSE_ACCESS_POLICY_MODE")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(Self::Optional);
+        };
+
+        match raw.to_ascii_lowercase().as_str() {
+            "disabled" => Ok(Self::Disabled),
+            "optional" => Ok(Self::Optional),
+            "required" => Ok(Self::Required),
+            _ => anyhow::bail!(
+                "unknown SYNAPSE_ACCESS_POLICY_MODE '{raw}' (disabled|optional|required)"
+            ),
+        }
+    }
 }
 
 /// Whether the guardrails file, and every policy a route names, must exist.
@@ -414,6 +455,9 @@ impl Config {
             pricing_path: get_or("SYNAPSE_PRICING_PATH", "config/pricing.toml"),
             guardrails_path: get_or("SYNAPSE_GUARDRAILS_PATH", "config/guardrails.toml"),
             a2a_path: get_or("SYNAPSE_A2A_PATH", "config/a2a.toml"),
+            mcp_path: get_or("SYNAPSE_MCP_PATH", "config/mcp.toml"),
+            access_policy_path: get_or("SYNAPSE_ACCESS_POLICY_PATH", "config/access_policy.toml"),
+            access_policy_mode: AccessPolicyMode::from_env(env)?,
             ai_task_types_path: get_or("SYNAPSE_AI_TASK_TYPES_PATH", "config/ai_task_types.toml"),
             ledger_backends,
             default_tenant: get_or("SYNAPSE_DEFAULT_TENANT", "unattributed"),
@@ -578,6 +622,90 @@ mod tests {
         assert_eq!(c.a2a_path, "config/a2a.toml");
         let c = Config::from_env_map(&env(&[("SYNAPSE_A2A_PATH", "/etc/a2a.toml")])).unwrap();
         assert_eq!(c.a2a_path, "/etc/a2a.toml");
+    }
+
+    #[test]
+    fn mcp_and_access_policy_paths_default_and_override() {
+        let c = Config::from_env_map(&env(&[])).unwrap();
+        assert_eq!(c.mcp_path, "config/mcp.toml");
+        assert_eq!(c.access_policy_path, "config/access_policy.toml");
+
+        let c = Config::from_env_map(&env(&[
+            ("SYNAPSE_MCP_PATH", "   "),
+            ("SYNAPSE_ACCESS_POLICY_PATH", "   "),
+        ]))
+        .unwrap();
+        assert_eq!(c.mcp_path, "config/mcp.toml");
+        assert_eq!(c.access_policy_path, "config/access_policy.toml");
+
+        let c = Config::from_env_map(&env(&[
+            ("SYNAPSE_MCP_PATH", "/etc/synapse/mcp.toml"),
+            (
+                "SYNAPSE_ACCESS_POLICY_PATH",
+                "/etc/synapse/access_policy.toml",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(c.mcp_path, "/etc/synapse/mcp.toml");
+        assert_eq!(c.access_policy_path, "/etc/synapse/access_policy.toml");
+    }
+
+    #[test]
+    fn access_policy_mode_parses_and_fails_fast_on_typo() {
+        for (pairs, want, label) in [
+            (vec![], AccessPolicyMode::Optional, "optional"),
+            (
+                vec![("SYNAPSE_ACCESS_POLICY_MODE", "   ")],
+                AccessPolicyMode::Optional,
+                "optional",
+            ),
+            (
+                vec![("SYNAPSE_ACCESS_POLICY_MODE", "optional")],
+                AccessPolicyMode::Optional,
+                "optional",
+            ),
+            (
+                vec![("SYNAPSE_ACCESS_POLICY_MODE", " OPTIONAL ")],
+                AccessPolicyMode::Optional,
+                "optional",
+            ),
+            (
+                vec![("SYNAPSE_ACCESS_POLICY_MODE", "disabled")],
+                AccessPolicyMode::Disabled,
+                "disabled",
+            ),
+            (
+                vec![("SYNAPSE_ACCESS_POLICY_MODE", " Disabled ")],
+                AccessPolicyMode::Disabled,
+                "disabled",
+            ),
+            (
+                vec![("SYNAPSE_ACCESS_POLICY_MODE", "required")],
+                AccessPolicyMode::Required,
+                "required",
+            ),
+            (
+                vec![("SYNAPSE_ACCESS_POLICY_MODE", " REQUIRED ")],
+                AccessPolicyMode::Required,
+                "required",
+            ),
+        ] {
+            let e = env(&pairs);
+            let parsed = AccessPolicyMode::from_env(&e).unwrap();
+            assert_eq!(parsed, want, "for {pairs:?}");
+            assert_eq!(parsed.as_str(), label, "for {pairs:?}");
+            assert_eq!(Config::from_env_map(&e).unwrap().access_policy_mode, want);
+        }
+
+        let err = AccessPolicyMode::from_env(&env(&[("SYNAPSE_ACCESS_POLICY_MODE", "requried")]))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "unknown SYNAPSE_ACCESS_POLICY_MODE 'requried' (disabled|optional|required)"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(Config::from_env_map(&env(&[("SYNAPSE_ACCESS_POLICY_MODE", "strict")])).is_err());
     }
 
     #[test]
