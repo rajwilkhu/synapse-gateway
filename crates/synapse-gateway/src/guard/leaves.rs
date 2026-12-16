@@ -237,6 +237,87 @@ pub fn a2a_result_leaves(result: &mut Value) -> Vec<Segment<'_>> {
     vec![a2a_payload_leaves(result)]
 }
 
+/// Encoded-binary or media-type metadata keys skipped in MCP tool arguments
+/// and structured outputs in addition to [`MEDIA_KEYS`]. Notably, `"uri"`,
+/// `"url"`, `"fileWithUri"`, and `"data"` are intentionally NOT skipped so
+/// target URLs, `cortex://` URIs (`isolation_bypass` / `data_exfil`), and
+/// structured records in `"data"` are scanned.
+const MCP_BINARY_KEYS: &[&str] = &[
+    "bytes",
+    "raw",
+    "blob",
+    "fileWithBytes",
+    "file_with_bytes",
+    "mimeType",
+    "mime_type",
+    "mediaType",
+    "media_type",
+];
+
+fn is_mcp_binary_key(k: &str) -> bool {
+    MEDIA_KEYS.contains(&k) || MCP_BINARY_KEYS.contains(&k)
+}
+
+fn mcp_map_leaves(map: &mut Map<String, Value>) -> Vec<&mut String> {
+    map.iter_mut()
+        .filter(|(k, _)| !is_mcp_binary_key(k))
+        .flat_map(|(_, v)| mcp_value_leaves(v))
+        .collect()
+}
+
+fn mcp_value_leaves(v: &mut Value) -> Vec<&mut String> {
+    match v {
+        Value::String(s) => vec![s],
+        Value::Array(items) => items.iter_mut().flat_map(mcp_value_leaves).collect(),
+        Value::Object(map) => mcp_map_leaves(map),
+        _ => Vec::new(),
+    }
+}
+
+/// Input segment for an MCP `tools/call` `arguments` map. Extracts mutable
+/// string leaves across strings, arrays, and nested objects (including `"url"`,
+/// `"uri"`, `"fileWithUri"`, and `"data"`), skipping only encoded binary
+/// payload and media-type keys.
+pub fn mcp_argument_leaves(arguments: &mut Option<Map<String, Value>>) -> Vec<Segment<'_>> {
+    match arguments {
+        Some(map) => vec![mcp_map_leaves(map)],
+        None => vec![Vec::new()],
+    }
+}
+
+/// Output segment for an arbitrary MCP structured JSON value, using the same
+/// binary-payload key filter as [`mcp_argument_leaves`].
+pub fn mcp_structured_leaves(value: &mut Value) -> Vec<Segment<'_>> {
+    vec![mcp_value_leaves(value)]
+}
+
+/// Output segment for an MCP `CallToolResult`, combining text blocks,
+/// embedded `TextResourceContents`, and non-binary string leaves of
+/// `structured_content` into a single segment so screening and masking happen
+/// atomically in place while skipping `Image`, `Audio`, `ResourceLink`, and
+/// `BlobResourceContents`.
+#[cfg(feature = "server")]
+pub fn mcp_call_result_leaves(result: &mut rmcp::model::CallToolResult) -> Vec<Segment<'_>> {
+    let mut leaves = Vec::new();
+    for block in &mut result.content {
+        match block {
+            rmcp::model::ContentBlock::Text(t) => leaves.push(&mut t.text),
+            rmcp::model::ContentBlock::Resource(r) => {
+                if let rmcp::model::ResourceContents::TextResourceContents { text, .. } =
+                    &mut r.resource
+                {
+                    leaves.push(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(ref mut structured) = result.structured_content {
+        leaves.extend(mcp_value_leaves(structured));
+    }
+    vec![leaves]
+}
+
 fn is_a2a_skipped_key(k: &str) -> bool {
     A2A_ENVELOPE_KEYS.contains(&k) || MEDIA_KEYS.contains(&k) || A2A_MEDIA_KEYS.contains(&k)
 }
@@ -1034,5 +1115,176 @@ mod tests {
             "artifact_update": { "artifact": { "parts": [{ "text": "v1 art snake" }] } }
         });
         assert_eq!(one(a2a_result_leaves(&mut v1_art_snake)), "v1 art snake");
+    }
+
+    #[test]
+    fn mcp_argument_leaves_extracts_urls_uris_and_data_while_skipping_binary_keys() {
+        let mut none_args: Option<Map<String, Value>> = None;
+        assert_eq!(one(mcp_argument_leaves(&mut none_args)), "");
+
+        let mut args = json!({
+            "query": "SELECT * FROM invoices",
+            "url": "https://erp.internal.svc.cluster.local/api",
+            "uri": "cortex://acme/prod/",
+            "fileWithUri": "gs://acme-reports/q4.csv",
+            "data": {
+                "notes": ["item_one", { "detail": "item_two" }],
+                "count": 42,
+                "active": true
+            },
+            "bytes": "QUJDBYTES",
+            "raw": "QUJDRAW",
+            "blob": "QUJDBLOB",
+            "fileWithBytes": "QUJDFWB",
+            "file_with_bytes": "QUJDFWB_SNAKE",
+            "mimeType": "application/pdf",
+            "mime_type": "image/png",
+            "mediaType": "audio/wav",
+            "media_type": "video/mp4",
+            "bytesBase64Encoded": "QUJDB64",
+            "gcsUri": "gs://media-bucket/raw.bin",
+            "inlineData": { "mimeType": "image/png", "data": "QUJDINLINE" },
+            "inline_data": { "mime_type": "image/png", "data": "QUJDINLINE_SNAKE" },
+            "fileData": { "fileUri": "gs://media-bucket/doc.pdf" },
+            "file_data": { "file_uri": "gs://media-bucket/doc2.pdf" }
+        })
+        .as_object()
+        .cloned();
+
+        let segs = mcp_argument_leaves(&mut args);
+        assert_eq!(segs.len(), 1);
+        let s = joined(&segs[0]);
+        for want in [
+            "SELECT * FROM invoices",
+            "https://erp.internal.svc.cluster.local/api",
+            "cortex://acme/prod/",
+            "gs://acme-reports/q4.csv",
+            "item_one",
+            "item_two",
+        ] {
+            assert!(s.contains(want), "missing {want} in {s}");
+        }
+        for skip in [
+            "QUJDBYTES",
+            "QUJDRAW",
+            "QUJDBLOB",
+            "QUJDFWB",
+            "QUJDFWB_SNAKE",
+            "application/pdf",
+            "image/png",
+            "audio/wav",
+            "video/mp4",
+            "QUJDB64",
+            "gs://media-bucket/raw.bin",
+            "QUJDINLINE",
+            "QUJDINLINE_SNAKE",
+            "gs://media-bucket/doc.pdf",
+            "gs://media-bucket/doc2.pdf",
+        ] {
+            assert!(!s.contains(skip), "should not scan {skip} in {s}");
+        }
+
+        for leaf in segs.into_iter().flatten() {
+            *leaf = format!("[MASKED:{leaf}]");
+        }
+        let mutated = args.unwrap();
+        assert_eq!(mutated["query"], "[MASKED:SELECT * FROM invoices]");
+        assert_eq!(
+            mutated["url"],
+            "[MASKED:https://erp.internal.svc.cluster.local/api]"
+        );
+        assert_eq!(mutated["uri"], "[MASKED:cortex://acme/prod/]");
+        assert_eq!(mutated["fileWithUri"], "[MASKED:gs://acme-reports/q4.csv]");
+        assert_eq!(mutated["data"]["notes"][0], "[MASKED:item_one]");
+        assert_eq!(mutated["data"]["notes"][1]["detail"], "[MASKED:item_two]");
+        assert_eq!(mutated["bytes"], "QUJDBYTES");
+        assert_eq!(mutated["blob"], "QUJDBLOB");
+        assert_eq!(mutated["inlineData"]["data"], "QUJDINLINE");
+    }
+
+    #[test]
+    fn mcp_structured_leaves_extracts_mutable_non_binary_leaves() {
+        let mut structured = json!({
+            "status": "approved",
+            "uri": "cortex://acme/ws/doc.md",
+            "data": ["row_a", { "url": "https://api.example.com/hook" }],
+            "blob": "QUJDBLOB",
+            "bytes": "QUJDBYTES",
+            "mimeType": "application/octet-stream"
+        });
+        let segs = mcp_structured_leaves(&mut structured);
+        assert_eq!(segs.len(), 1);
+        let s = joined(&segs[0]);
+        assert_eq!(
+            s,
+            "approved\ncortex://acme/ws/doc.md\nrow_a\nhttps://api.example.com/hook"
+        );
+        for leaf in segs.into_iter().flatten() {
+            leaf.push('!');
+        }
+        assert_eq!(structured["status"], "approved!");
+        assert_eq!(structured["uri"], "cortex://acme/ws/doc.md!");
+        assert_eq!(structured["data"][0], "row_a!");
+        assert_eq!(
+            structured["data"][1]["url"],
+            "https://api.example.com/hook!"
+        );
+        assert_eq!(structured["blob"], "QUJDBLOB");
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn mcp_call_result_leaves_extracts_text_embedded_resource_and_structured_content() {
+        use rmcp::model::{CallToolResult, ContentBlock, Resource, ResourceContents};
+
+        let mut result = CallToolResult::success(vec![
+            ContentBlock::text("first text block"),
+            ContentBlock::image("QUJDIMG", "image/png"),
+            ContentBlock::audio("QUJDAUDIO", "audio/wav"),
+            ContentBlock::embedded_text("file:///notes.txt", "embedded resource text"),
+            ContentBlock::resource(ResourceContents::blob("QUJDBLOBRES", "file:///raw.bin")),
+            ContentBlock::resource_link(Resource::new("file:///linked.txt", "linked_name")),
+        ]);
+        result.structured_content = Some(json!({
+            "summary": "structured summary",
+            "data": { "url": "https://erp.example/inv/1" },
+            "blob": "QUJDSTRUCTBLOB",
+            "inlineData": { "data": "QUJDINLINE" }
+        }));
+
+        let segs = mcp_call_result_leaves(&mut result);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(
+            joined(&segs[0]),
+            "first text block\nembedded resource text\nstructured summary\nhttps://erp.example/inv/1"
+        );
+
+        for leaf in segs.into_iter().flatten() {
+            *leaf = format!("[REDACTED:{leaf}]");
+        }
+        assert_eq!(
+            result.content[0].as_text().unwrap().text,
+            "[REDACTED:first text block]"
+        );
+        assert_eq!(result.content[1].as_image().unwrap().data, "QUJDIMG");
+        assert_eq!(result.content[2].as_audio().unwrap().data, "QUJDAUDIO");
+        assert_eq!(
+            result.content[3].as_resource().unwrap().get_text(),
+            "[REDACTED:embedded resource text]"
+        );
+        match &result.content[4].as_resource().unwrap().resource {
+            ResourceContents::BlobResourceContents { blob, .. } => {
+                assert_eq!(blob, "QUJDBLOBRES");
+            }
+            other => panic!("expected BlobResourceContents, got {other:?}"),
+        }
+        assert_eq!(
+            result.content[5].as_resource_link().unwrap().uri,
+            "file:///linked.txt"
+        );
+        let sc = result.structured_content.as_ref().unwrap();
+        assert_eq!(sc["summary"], "[REDACTED:structured summary]");
+        assert_eq!(sc["data"]["url"], "[REDACTED:https://erp.example/inv/1]");
+        assert_eq!(sc["blob"], "QUJDSTRUCTBLOB");
     }
 }

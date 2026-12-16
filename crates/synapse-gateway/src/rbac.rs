@@ -513,7 +513,8 @@ impl AccessPolicy {
         if !self.enforcing {
             return true;
         }
-        if agent_id.trim().is_empty() {
+        let agent_id = agent_id.trim();
+        if agent_id.is_empty() {
             return false;
         }
         let mut allowed = false;
@@ -542,7 +543,9 @@ impl AccessPolicy {
         if !self.enforcing {
             return true;
         }
-        if server.trim().is_empty() || tool.trim().is_empty() {
+        let server = server.trim();
+        let tool = tool.trim();
+        if server.is_empty() || tool.is_empty() {
             return false;
         }
         let mut allowed = false;
@@ -565,7 +568,8 @@ impl AccessPolicy {
         if !self.enforcing {
             return true;
         }
-        if server.trim().is_empty() {
+        let server = server.trim();
+        if server.is_empty() {
             return false;
         }
         let mut allowed = false;
@@ -1327,5 +1331,51 @@ mod tests {
         assert!(glob_match("prefix*", "prefix"));
         assert!(glob_match("prefix*", "prefix_suffix"));
         assert!(!glob_match("prefix*", "pre_suffix"));
+    }
+
+    #[test]
+    fn padded_targets_are_trimmed_before_matching_and_cannot_evade_deny_rules() {
+        let policy = AccessPolicy::from_toml_str(
+            r#"
+            [[rules]]
+            name = "allow-all"
+            effect = "allow"
+            mcp = [{ server = "*", tools = ["*"] }]
+            a2a_agents = ["*"]
+
+            [[rules]]
+            name = "deny-destructive-or-restricted"
+            effect = "deny"
+            mcp = [
+                { server = "erp", tools = ["delete_*"] },
+                { server = "restricted_*", tools = ["*"] },
+            ]
+            a2a_agents = ["delete_*"]
+            "#,
+        )
+        .unwrap();
+
+        let caller = RequestCtx::default();
+
+        // Padded tool name MUST NOT match `tools = ["*"]` while evading `tools = ["delete_*"]`.
+        assert!(!policy.allows_mcp_tool(&caller, "acme", "erp", "delete_invoice"));
+        assert!(!policy.allows_mcp_tool(&caller, "acme", "erp", " delete_invoice"));
+        assert!(!policy.allows_mcp_tool(&caller, "acme", "erp", "delete_invoice "));
+        assert!(!policy.allows_mcp_tool(&caller, "acme", " erp ", " delete_invoice "));
+
+        // Padded server name MUST NOT evade `server = "restricted_*"` deny rule.
+        assert!(!policy.allows_mcp_server(&caller, "acme", "restricted_hr"));
+        assert!(!policy.allows_mcp_server(&caller, "acme", " restricted_hr "));
+        assert!(!policy.allows_mcp_tool(&caller, "acme", " restricted_hr ", "read_profile"));
+
+        // Padded A2A agent_id MUST NOT evade `a2a_agents = ["delete_*"]` deny rule.
+        assert!(!policy.allows_a2a_agent(&caller, "acme", "delete_agent"));
+        assert!(!policy.allows_a2a_agent(&caller, "acme", " delete_agent"));
+        assert!(!policy.allows_a2a_agent(&caller, "acme", "delete_agent "));
+
+        // Valid allowed targets with surrounding whitespace still match after trimming.
+        assert!(policy.allows_mcp_tool(&caller, "acme", " erp ", " get_invoice "));
+        assert!(policy.allows_mcp_server(&caller, "acme", " erp "));
+        assert!(policy.allows_a2a_agent(&caller, "acme", " get_agent "));
     }
 }

@@ -29,6 +29,7 @@ pub enum GuardLane {
     Jev,
     Write,
     A2a,
+    Mcp,
 }
 
 impl GuardLane {
@@ -40,6 +41,7 @@ impl GuardLane {
             GuardLane::Jev => "jev",
             GuardLane::Write => "write",
             GuardLane::A2a => "a2a",
+            GuardLane::Mcp => "mcp",
         }
     }
 }
@@ -990,6 +992,11 @@ mod tests {
     }
 
     #[test]
+    fn mcp_lane_label_is_mcp() {
+        assert_eq!(GuardLane::Mcp.label(), "mcp");
+    }
+
+    #[test]
     fn screen_output_segments_does_not_mask_earlier_segment_when_later_segment_blocks() {
         let e = engine(
             r#"[guardrails.p]
@@ -1117,6 +1124,206 @@ mod tests {
             r#"synapse_guard_matches_total{direction="output",lane="a2a",policy="a2a_pol",scanner="secrets",severity="block"} 2"#,
             r#"synapse_guard_matches_total{direction="output",lane="a2a",policy="a2a_pol",scanner="ban_substrings",severity="block"} 1"#,
             r#"synapse_guard_scan_duration_seconds_count{direction="output",lane="a2a",policy="a2a_pol"} 2"#,
+        ] {
+            assert!(
+                text.lines().any(|l| l == line),
+                "missing `{line}` in:\n{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_argument_leaves_mask_and_block_via_guard_engine() {
+        use crate::guard::leaves::mcp_argument_leaves;
+
+        let e = engine(
+            r#"[guardrails.mcp_pol]
+            scanners = ["isolation_bypass", "data_exfil", { type = "pii", action = "mask" }, { type = "secrets", action = "mask" }]"#,
+        );
+
+        // 1. Masking rewrites arguments in place (including nested `data` and `url`), skipping binary keys.
+        let mut args = serde_json::json!({
+            "query": format!("email jane@example.com with token {SECRET}"),
+            "url": "https://api.acme.example/v1/invoices",
+            "uri": "cortex://org/ws/agent/a1/notes.md",
+            "data": { "owner": "john@example.com" },
+            "bytes": format!("base64-{SECRET}")
+        })
+        .as_object()
+        .cloned();
+        let screened = e
+            .screen("mcp_pol", GuardLane::Mcp, mcp_argument_leaves(&mut args))
+            .await;
+        assert_eq!(screened.outcome.unwrap(), GuardDecision { masked: true });
+        let args_map = args.unwrap();
+        assert_eq!(
+            args_map["query"],
+            "email [REDACTED:pii_patterns] with token [REDACTED:secrets]"
+        );
+        assert_eq!(args_map["data"]["owner"], "[REDACTED:pii_patterns]");
+        assert_eq!(
+            args_map["bytes"],
+            format!("base64-{SECRET}"),
+            "binary `bytes` field must not be scanned or mutated"
+        );
+
+        // 2. `url` with internal cluster host triggers `isolation_bypass`.
+        let mut bypass_args = serde_json::json!({
+            "url": "http://erp.finance.svc.cluster.local/internal"
+        })
+        .as_object()
+        .cloned();
+        let bypass_err = e
+            .screen(
+                "mcp_pol",
+                GuardLane::Mcp,
+                mcp_argument_leaves(&mut bypass_args),
+            )
+            .await
+            .outcome
+            .unwrap_err();
+        match bypass_err {
+            GatewayError::ContentBlocked { scanners, .. } => {
+                assert_eq!(scanners, vec!["isolation_bypass".to_string()]);
+            }
+            other => panic!("expected ContentBlocked, got {other:?}"),
+        }
+
+        // 3. `uri` with bare tenant/workspace root triggers `data_exfil`.
+        let mut exfil_args = serde_json::json!({
+            "uri": "cortex://acme/prod/"
+        })
+        .as_object()
+        .cloned();
+        let exfil_err = e
+            .screen(
+                "mcp_pol",
+                GuardLane::Mcp,
+                mcp_argument_leaves(&mut exfil_args),
+            )
+            .await
+            .outcome
+            .unwrap_err();
+        match exfil_err {
+            GatewayError::ContentBlocked { scanners, .. } => {
+                assert_eq!(scanners, vec!["data_exfil".to_string()]);
+            }
+            other => panic!("expected ContentBlocked, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn screen_output_segments_masks_blocks_and_records_mcp_lane_metrics() {
+        use crate::guard::leaves::mcp_call_result_leaves;
+        use rmcp::model::{CallToolResult, ContentBlock, Resource, ResourceContents};
+
+        let (m, exporter) = crate::telemetry::test_metrics();
+        let e = engine(
+            r#"[guardrails.mcp_out]
+            scanners = []
+            output_scanners = [{ type = "secrets", action = "mask" },
+                               { type = "pii", action = "mask" },
+                               { type = "ban_substrings", substrings = ["halt_mcp"] }]"#,
+        )
+        .with_metrics(m);
+
+        let image_b64 = format!("IMG-{SECRET}");
+        let blob_b64 = format!("BLOB-{SECRET}");
+        let mut result = CallToolResult::success(vec![
+            ContentBlock::text(format!("invoice token {SECRET}")),
+            ContentBlock::embedded_text(
+                "file:///inv.txt",
+                "billing contact: alice@example.com".to_string(),
+            ),
+            ContentBlock::resource(ResourceContents::blob(blob_b64.clone(), "file:///raw.bin")),
+            ContentBlock::image(image_b64.clone(), "image/png"),
+            ContentBlock::audio(image_b64.clone(), "audio/wav"),
+            ContentBlock::resource_link(Resource::new(
+                format!("https://internal.example/{SECRET}"),
+                format!("link-{SECRET}"),
+            )),
+        ]);
+        result.structured_content = Some(serde_json::json!({
+            "summary": format!("approver bob@example.com key {SECRET}"),
+            "blob": blob_b64,
+        }));
+
+        let scan = e.screen_output_segments(
+            "mcp_out",
+            GuardLane::Mcp,
+            mcp_call_result_leaves(&mut result),
+        );
+        assert_eq!(scan.outcome, "masked");
+        assert!(scan.blockers.is_empty());
+        assert_eq!(
+            scan.matched,
+            vec!["pii_patterns".to_string(), "secrets".to_string()]
+        );
+
+        assert_eq!(
+            result.content[0].as_text().unwrap().text,
+            "invoice token [REDACTED:secrets]"
+        );
+        assert_eq!(
+            result.content[1].as_resource().unwrap().get_text(),
+            "billing contact: [REDACTED:pii_patterns]"
+        );
+        match &result.content[2].as_resource().unwrap().resource {
+            ResourceContents::BlobResourceContents { blob, .. } => assert_eq!(blob, &blob_b64),
+            other => panic!("expected BlobResourceContents, got {other:?}"),
+        }
+        assert_eq!(result.content[3].as_image().unwrap().data, image_b64);
+        assert_eq!(result.content[4].as_audio().unwrap().data, image_b64);
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(
+            structured["summary"],
+            "approver [REDACTED:pii_patterns] key [REDACTED:secrets]"
+        );
+        assert_eq!(structured["blob"], blob_b64);
+
+        e.record_lane_output_scan(
+            "mcp_out",
+            GuardLane::Mcp,
+            scan.outcome,
+            0.002,
+            &scan.matched,
+        );
+
+        // Atomic rollback when `structured_content` triggers a blocker: earlier `content` text stays unmasked!
+        let mut blocked_res =
+            CallToolResult::success(vec![ContentBlock::text(format!("earlier text {SECRET}"))]);
+        blocked_res.structured_content = Some(serde_json::json!({
+            "note": "must halt_mcp immediately"
+        }));
+        let blocked_scan = e.screen_output_segments(
+            "mcp_out",
+            GuardLane::Mcp,
+            mcp_call_result_leaves(&mut blocked_res),
+        );
+        assert_eq!(blocked_scan.outcome, "block");
+        assert_eq!(blocked_scan.blockers, vec!["ban_substrings".to_string()]);
+        assert_eq!(
+            blocked_res.content[0].as_text().unwrap().text,
+            format!("earlier text {SECRET}"),
+            "content text must remain unmasked when structured_content blocks in same segment"
+        );
+        e.record_lane_output_scan(
+            "mcp_out",
+            GuardLane::Mcp,
+            blocked_scan.outcome,
+            0.003,
+            &blocked_scan.matched,
+        );
+
+        let text = crate::telemetry::scrape(&exporter);
+        for line in [
+            r#"synapse_guard_scans_total{direction="output",lane="mcp",outcome="masked",policy="mcp_out"} 1"#,
+            r#"synapse_guard_scans_total{direction="output",lane="mcp",outcome="block",policy="mcp_out"} 1"#,
+            r#"synapse_guard_matches_total{direction="output",lane="mcp",policy="mcp_out",scanner="secrets",severity="block"} 3"#,
+            r#"synapse_guard_matches_total{direction="output",lane="mcp",policy="mcp_out",scanner="pii_patterns",severity="warn"} 2"#,
+            r#"synapse_guard_matches_total{direction="output",lane="mcp",policy="mcp_out",scanner="ban_substrings",severity="block"} 1"#,
+            r#"synapse_guard_scan_duration_seconds_count{direction="output",lane="mcp",policy="mcp_out"} 2"#,
         ] {
             assert!(
                 text.lines().any(|l| l == line),
