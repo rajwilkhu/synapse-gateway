@@ -91,24 +91,54 @@ pub fn parse_seed_toml(raw: &str) -> anyhow::Result<McpSeedFile> {
     parse_seed_toml_with_env(raw, &env)
 }
 
-/// Register each [`McpSeedServer`] in `registry`. Never logs header values.
+/// Register each [`McpSeedServer`] in `registry`, skipping invalid or
+/// duplicate entries with a warning. Never logs header values.
 pub fn seed_servers(registry: &McpRegistry, servers: &[McpSeedServer]) {
     let mut seeded_count = 0usize;
+    let mut seen_names = HashSet::with_capacity(servers.len());
+
     for server in servers {
-        let inserted = registry.register_with_options(McpRegistration {
+        if !is_valid_server_name(&server.name) {
+            warn!(
+                name = ?server.name,
+                "skipping mcp seed server: invalid server name"
+            );
+            continue;
+        }
+        if !seen_names.insert(server.name.clone()) {
+            warn!(
+                name = ?server.name,
+                "skipping mcp seed server: duplicate server name"
+            );
+            continue;
+        }
+        let normalized_url = match validate_upstream_url(&server.url) {
+            Ok(url) => url,
+            Err(error) => {
+                warn!(
+                    name = ?server.name,
+                    error = %error,
+                    "skipping mcp seed server: invalid upstream url"
+                );
+                continue;
+            }
+        };
+        if let Err(error) = validate_outbound_headers(&server.headers) {
+            warn!(
+                name = ?server.name,
+                error = %error,
+                "skipping mcp seed server: invalid outbound headers"
+            );
+            continue;
+        }
+        if registry.register_with_options(McpRegistration {
             name: server.name.clone(),
-            url: server.url.clone(),
+            url: normalized_url,
             ttl: server.ttl_seconds.map(Duration::from_secs),
             policy: normalize_policy(server.policy.clone()),
             headers: server.headers.clone(),
-        });
-        if inserted {
+        }) {
             seeded_count += 1;
-        } else {
-            warn!(
-                name = %server.name,
-                "skipping mcp seed server: invalid server name"
-            );
         }
     }
     info!(count = seeded_count, "seeded mcp servers");
@@ -399,5 +429,58 @@ headers = { Authorization = "Bearer ${ERP_TOKEN}" }
             entry.headers.get("Authorization").map(String::as_str),
             Some("Bearer erp-live-token")
         );
+    }
+
+    #[test]
+    fn seed_servers_skips_invalid_and_duplicate_entries() {
+        let registry = McpRegistry::new();
+        let servers = vec![
+            McpSeedServer {
+                name: "bad\nname".to_string(),
+                url: "https://bad.internal/mcp".to_string(),
+                ttl_seconds: None,
+                policy: None,
+                headers: HashMap::new(),
+            },
+            McpSeedServer {
+                name: "bad-url".to_string(),
+                url: "ftp://bad.internal/mcp".to_string(),
+                ttl_seconds: None,
+                policy: None,
+                headers: HashMap::new(),
+            },
+            McpSeedServer {
+                name: "bad-headers".to_string(),
+                url: "https://bad.internal/mcp".to_string(),
+                ttl_seconds: None,
+                policy: None,
+                headers: HashMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer bad\r\ninjected: 1".to_string(),
+                )]),
+            },
+            McpSeedServer {
+                name: "erp".to_string(),
+                url: "  HTTPS://erp-first.internal/mcp  ".to_string(),
+                ttl_seconds: Some(u64::MAX),
+                policy: Some("  strict-erp  ".to_string()),
+                headers: HashMap::new(),
+            },
+            McpSeedServer {
+                name: "erp".to_string(),
+                url: "https://erp-duplicate.internal/mcp".to_string(),
+                ttl_seconds: None,
+                policy: None,
+                headers: HashMap::new(),
+            },
+        ];
+
+        seed_servers(&registry, &servers);
+
+        let listed = registry.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "erp");
+        assert_eq!(listed[0].url, "https://erp-first.internal/mcp");
+        assert_eq!(listed[0].policy.as_deref(), Some("strict-erp"));
     }
 }

@@ -218,15 +218,21 @@ impl McpRegistry {
 
     /// Register (or hot-swap replace) an upstream with optional guardrail
     /// `policy` and outbound `headers`. Returns `false` without inserting when
-    /// `reg.name` fails [`is_valid_server_name`].
+    /// `reg.name`, `reg.url`, or `reg.headers` fail validation.
     pub fn register_with_options(&self, reg: McpRegistration) -> bool {
         if !is_valid_server_name(&reg.name) {
+            return false;
+        }
+        let Ok(normalized_url) = validate_upstream_url(&reg.url) else {
+            return false;
+        };
+        if validate_outbound_headers(&reg.headers).is_err() {
             return false;
         }
         let key = reg.name.clone();
         let entry = RegisteredUpstream {
             name: reg.name,
-            url: reg.url,
+            url: normalized_url,
             policy: normalize_policy(reg.policy),
             headers: reg.headers,
             expires_at: expiry_from_ttl(reg.ttl),
@@ -299,7 +305,7 @@ impl Default for McpRegistry {
 }
 
 fn expiry_from_ttl(ttl: Option<Duration>) -> Option<Instant> {
-    ttl.map(|d| Instant::now() + d)
+    ttl.and_then(|d| Instant::now().checked_add(d))
 }
 
 fn is_expired(entry: &RegisteredUpstream, now: Instant) -> bool {
@@ -538,5 +544,43 @@ mod tests {
             vec!["alpha"]
         );
         assert!(r.get_at("zeta", now + Duration::from_secs(20)).is_none());
+    }
+
+    #[test]
+    fn register_with_options_rejects_bad_url_or_headers_and_handles_max_ttl_without_panic() {
+        let r = McpRegistry::new();
+
+        // Invalid URL is rejected without inserting.
+        assert!(!r.register_with_options(McpRegistration {
+            name: "bad-url".to_string(),
+            url: "ftp://bad.local/mcp".to_string(),
+            ttl: None,
+            policy: None,
+            headers: HashMap::new(),
+        }));
+
+        // Invalid outbound header is rejected without inserting.
+        assert!(!r.register_with_options(McpRegistration {
+            name: "bad-hdr".to_string(),
+            url: "https://good.local/mcp".to_string(),
+            ttl: None,
+            policy: None,
+            headers: HashMap::from([(
+                "Authorization".to_string(),
+                "Bearer bad\r\ninjected: 1".to_string(),
+            )]),
+        }));
+        assert!(r.list().is_empty());
+
+        // Huge TTL saturates safely to no-expiry without panicking, and URL is normalized.
+        assert!(r.register_with_options(McpRegistration {
+            name: "max-ttl".to_string(),
+            url: "  HTTPS://good.local/mcp  ".to_string(),
+            ttl: Some(Duration::from_secs(u64::MAX)),
+            policy: None,
+            headers: HashMap::new(),
+        }));
+        let entry = r.get("max-ttl").unwrap();
+        assert_eq!(entry.url, "https://good.local/mcp");
     }
 }

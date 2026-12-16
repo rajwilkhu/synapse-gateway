@@ -218,4 +218,35 @@ mod tests {
         }
         assert!(registry.list().is_empty());
     }
+
+    #[tokio::test]
+    async fn register_handles_u64_max_ttl_seconds_without_panicking() {
+        let registry = Arc::new(McpRegistry::new());
+        let app = mcp_admin_router(registry.clone());
+
+        let body = serde_json::json!({
+            "name": "immortal",
+            "url": "https://mcp.github.internal/mcp",
+            "ttl_seconds": u64::MAX
+        })
+        .to_string();
+
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/internal/mcp/servers")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let _ = resp.into_body().collect().await;
+        assert_eq!(
+            registry.resolve("immortal").as_deref(),
+            Some("https://mcp.github.internal/mcp")
+        );
+    }
 }
