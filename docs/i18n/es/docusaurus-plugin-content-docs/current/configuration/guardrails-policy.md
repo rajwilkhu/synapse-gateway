@@ -39,7 +39,7 @@ Una política puede combinar cuatro mecanismos independientes en una sola tuber�
    de retención de caracteres en los streams de chat).
 
 ```text
-Petición entrante (chat / passthrough / embeddings / jev)
+Petición entrante (chat / passthrough / embeddings / jev / a2a / mcp)
   │
   ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -50,7 +50,7 @@ Petición entrante (chat / passthrough / embeddings / jev)
 └───────────────┬───────────────────────────────┬─────────────────────────┘
                 │ Effect::Block                 │ Sin bloqueo
                 ▼                               ▼
-     400 content_blocked             Aplicar máscaras Effect::Mask in situ
+     400 / JSON-RPC -32001           Aplicar máscaras Effect::Mask in situ
      + WARN synapse::guard           (salvo con mode = "observe")
      + fila ledger (status="blocked")           │
                                                 ▼
@@ -62,15 +62,23 @@ Petición entrante (chat / passthrough / embeddings / jev)
 └───────────────┬───────────────────────────────┬─────────────────────────┘
                 │ Effect::Block                 │ Pass / Masked / Observe / Flag
                 ▼                               ▼
-     400 content_blocked             Reenviar petición a los tramos de la ruta
+     400 / JSON-RPC -32001                      │
+     + WARN synapse::guard                      ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ 3. Google Cloud Model Armor — entrada (:sanitizeUserPrompt, opcional)   │
+│    • Inspecciona el texto post-máscara con credenciales ADC VertexAuth  │
+│    • Bloquea model_armor.<filter> o enmascara SDP in situ (sdp_action)  │
+└───────────────┬───────────────────────────────┬─────────────────────────┘
+                │ Coincidencia (block)          │ Pass / SDP Masked / Observe
+                ▼                               ▼
+     400 / JSON-RPC -32001           Reenviar a ruta upstream / MCP / A2A
      + WARN synapse::guard                      │
                                                 ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ 3. Escáneres de salida (output_scanners opcional en chat completions)   │
-│    • Sin streaming: escanea la respuesta completa; enmascara o filtra   │
-│    • Con streaming: retiene output_holdback_chars; libera el prefijo    │
-│      limpio, enmascara coincidencias que cruzan el corte o detiene el   │
-│      stream con content_filter                                          │
+│ 4. Escáneres de salida + Google Cloud Model Armor (:sanitizeModelResp)  │
+│    • Sin streaming / MCP / A2A: output_scanners → Model Armor salida    │
+│    • Chat SSE en streaming: retención OutputGuard → ventanas agrupadas  │
+│      de stream_chunk_chars en Model Armor (cero tokens sin revisar)     │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -588,7 +596,7 @@ stream_chunk_chars = 1024
 | `template` | Sí | — | Un ID corto de plantilla (`"enterprise-safety"`, `[A-Za-z0-9._-]+`) o un nombre de recurso completo (`"projects/<p>/locations/<l>/templates/<t>"`). |
 | `project` | Condicional | `VERTEX_PROJECT_ID` / `VERTEX_PROJECT` | ID de proyecto de GCP. Obligatorio cuando `template` es un ID corto y `VERTEX_PROJECT_ID` / `VERTEX_PROJECT` no están definidas; si `template` es un nombre completo y `project` también se indica, deben coincidir. |
 | `location` | Condicional | `VERTEX_LOCATION` | Ubicación regional de GCP (por ejemplo `"us-central1"`). Las plantillas de Model Armor son estrictamente regionales: `location = "global"` (o recurrir a `VERTEX_LOCATION=global`) se rechaza al arrancar. |
-| `endpoint` | No | `"https://modelarmor.<location>.rep.googleapis.com"` | URL base opcional (`http://` o `https://`, host no vacío, sin userinfo ni fragmento) para endpoints privados VPC-SC o pruebas locales. |
+| `endpoint` | No | `"https://modelarmor.<location>.rep.googleapis.com"` | URL base opcional (`http://` o `https://`, host no vacío, sin userinfo, query ni fragmento) para endpoints privados VPC-SC o pruebas locales. |
 | `direction` | No | `"both"` | `"input"` (solo `:sanitizeUserPrompt`), `"output"` (solo `:sanitizeModelResponse`) o `"both"`. |
 | `sdp_action` | No | `"block"` | `"block"` o `"mask"`. Con `"mask"`, las coincidencias exclusivamente de SDP con `deidentifyResult.data.text` reescriben el texto in situ en lugar de bloquear. |
 | `on_error` | No | `"allow"` | `"allow"` (conserva el veredicto de los escáneres locales y registra `outcome = "model_armor_error"`) o `"block"` (falla en cerrado en `mode = "block"` con `503` `guard_unavailable` / SSE `guard_unavailable` / JSON-RPC `-32002`). |

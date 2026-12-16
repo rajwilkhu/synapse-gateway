@@ -47,6 +47,7 @@ When multiple `[[extensions]]` match a request's `surface`, they execute sequent
 
 - An `Allow` verdict passes any permitted context overrides (`tenant`, `workspace`, `user`) forward to the next extension in the chain, to upstream `x-synapse-*` headers, and to the cost ledger.
 - The first `Deny` or `Unavailable` verdict stops the chain immediately; later extensions and upstream backends are not called.
+- On the two list/catalog endpoints (`GET /mcp/servers` and `GET`/`HEAD /.well-known/a2a-agent-catalog.json`), `ExtensionChain` runs **before** `AccessPolicy` filters the returned list so `allow_context_override = true` enriches `tenant`, `workspace`, and `user` prior to catalog filtering.
 
 ## Configuration schema {#configuration-schema}
 
@@ -158,7 +159,7 @@ Sends an Envoy HTTP `ext_authz`-compatible `POST {url}` check request with an em
 | `x-synapse-target-tool` | Target MCP tool name on `tools/call` |
 | `x-synapse-target-agent` | Target A2A agent ID when applicable |
 
-Synapse clears all `x-synapse-*`, `x-forwarded-*`, and `x-request-id` headers before stamping its own values so allowlisted inbound headers can never spoof absent attributes.
+Synapse clears the 13 Synapse-owned headers listed in the table above (`x-request-id`, `x-forwarded-method`, `x-forwarded-uri`, `x-synapse-{surface,operation,tenant,workspace,user,agent-id}`, and `x-synapse-target-{route,server,tool,agent}`) before stamping its own values so allowlisted inbound headers can never spoof absent attributes (while other allowlisted headers such as `x-forwarded-for` or `x-synapse-thread` pass through).
 
 Response status mapping:
 

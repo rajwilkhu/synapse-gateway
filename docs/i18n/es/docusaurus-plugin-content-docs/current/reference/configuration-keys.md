@@ -161,7 +161,7 @@ Usa `deny_unknown_fields`: las claves desconocidas detienen el arranque. Consult
 | `template` | string | Sí | — | ID corto de plantilla (`[A-Za-z0-9._-]+`) o nombre de recurso completo `"projects/<p>/locations/<l>/templates/<t>"`. |
 | `project` | string | Condicional | `VERTEX_PROJECT_ID` / `VERTEX_PROJECT` | ID de proyecto de GCP cuando `template` es un ID corto (si también se define junto a un nombre completo, debe coincidir). |
 | `location` | string | Condicional | `VERTEX_LOCATION` | Ubicación regional de GCP (`!= "global"`). |
-| `endpoint` | string | No | `"https://modelarmor.<location>.rep.googleapis.com"` | URL base `http://` o `https://` alternativa (host no vacío, sin userinfo ni fragmento). |
+| `endpoint` | string | No | `"https://modelarmor.<location>.rep.googleapis.com"` | URL base `http://` o `https://` alternativa (host no vacío, sin userinfo, query ni fragmento). |
 | `direction` | string | No | `"both"` | `"input"`, `"output"` o `"both"`. |
 | `sdp_action` | string | No | `"block"` | `"block"` o `"mask"` (aplica `deidentifyResult.data.text` de SDP in situ cuando solo coincidió SDP). |
 | `on_error` | string | No | `"allow"` | `"allow"` o `"block"` (`503` `guard_unavailable` / SSE `guard_unavailable` / JSON-RPC `-32002` en modo `block`). |

@@ -158,7 +158,7 @@ Uses `deny_unknown_fields`: unknown keys stop startup. See
 | `template` | string | Yes | — | Short template ID (`[A-Za-z0-9._-]+`) or full `"projects/<p>/locations/<l>/templates/<t>"` resource name. |
 | `project` | string | Conditional | `VERTEX_PROJECT_ID` / `VERTEX_PROJECT` | GCP project ID when `template` is a short ID (if also set alongside a full resource name, must match). |
 | `location` | string | Conditional | `VERTEX_LOCATION` | Regional GCP location (`!= "global"`). |
-| `endpoint` | string | No | `"https://modelarmor.<location>.rep.googleapis.com"` | Base `http://` or `https://` endpoint URL override (non-empty host, no userinfo/fragment). |
+| `endpoint` | string | No | `"https://modelarmor.<location>.rep.googleapis.com"` | Base `http://` or `https://` endpoint URL override (non-empty host, no userinfo, query, or fragment). |
 | `direction` | string | No | `"both"` | `"input"`, `"output"`, or `"both"`. |
 | `sdp_action` | string | No | `"block"` | `"block"` or `"mask"` (applies SDP `deidentifyResult.data.text` in place when only SDP matched). |
 | `on_error` | string | No | `"allow"` | `"allow"` or `"block"` (`503` `guard_unavailable` / SSE `guard_unavailable` / JSON-RPC `-32002` in `block` mode). |

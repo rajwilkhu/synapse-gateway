@@ -35,7 +35,7 @@ A policy can combine four independent mechanisms in a single pipeline:
    A2A, and MCP tool outputs (using a sliding character holdback window on streamed chat replies).
 
 ```text
-Incoming request (chat / passthrough / embeddings / jev)
+Incoming request (chat / passthrough / embeddings / jev / a2a / mcp)
   │
   ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -46,7 +46,7 @@ Incoming request (chat / passthrough / embeddings / jev)
 └───────────────┬───────────────────────────────┬─────────────────────────┘
                 │ Effect::Block                 │ No blocker
                 ▼                               ▼
-     400 content_blocked             Apply Effect::Mask spans in place
+     400 / JSON-RPC -32001           Apply Effect::Mask spans in place
      + WARN synapse::guard           (unless mode = "observe")
      + ledger row (status="blocked")            │
                                                 ▼
@@ -58,14 +58,23 @@ Incoming request (chat / passthrough / embeddings / jev)
 └───────────────┬───────────────────────────────┬─────────────────────────┘
                 │ Effect::Block                 │ Pass / Masked / Observe / Flag
                 ▼                               ▼
-     400 content_blocked             Forward request to route legs
+     400 / JSON-RPC -32001                      │
+     + WARN synapse::guard                      ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ 3. Google Cloud Model Armor — input (:sanitizeUserPrompt, optional)     │
+│    • Screens post-mask text via VertexAuth ADC                          │
+│    • Blocks model_armor.<filter> or masks SDP in place (sdp_action)     │
+└───────────────┬───────────────────────────────┬─────────────────────────┘
+                │ Match (block)                 │ Pass / SDP Masked / Observe
+                ▼                               ▼
+     400 / JSON-RPC -32001           Forward to upstream route / MCP / A2A
      + WARN synapse::guard                      │
                                                 ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ 3. Output span scanners (optional output_scanners on chat completions)  │
-│    • Buffered: scan full reply once; mask in place or filter content    │
-│    • Streaming: hold back output_holdback_chars; release clean prefix,  │
-│      mask crossing spans whole, or halt stream with content_filter      │
+│ 4. Output span scanners + Google Cloud Model Armor (:sanitizeModelResp) │
+│    • Buffered / MCP / A2A: local output_scanners → Model Armor output   │
+│    • Streamed Chat SSE: OutputGuard holdback → stream_chunk_chars       │
+│      coalesced Model Armor windows (zero unscreened tokens emitted)     │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -580,7 +589,7 @@ stream_chunk_chars = 1024
 | `template` | Yes | — | Either a short template ID (`"enterprise-safety"`, `[A-Za-z0-9._-]+`) or a full resource name (`"projects/<p>/locations/<l>/templates/<t>"`). |
 | `project` | Conditional | `VERTEX_PROJECT_ID` / `VERTEX_PROJECT` | GCP project ID. Required when `template` is a short ID and `VERTEX_PROJECT_ID` / `VERTEX_PROJECT` are unset; if `template` is a full resource name and `project` is also set, they must match. |
 | `location` | Conditional | `VERTEX_LOCATION` | Regional GCP location (for example `"us-central1"`). Model Armor templates are strictly regional: `location = "global"` (or falling back to `VERTEX_LOCATION=global`) is rejected at startup. |
-| `endpoint` | No | `"https://modelarmor.<location>.rep.googleapis.com"` | Optional base URL override (`http://` or `https://`, non-empty host, no userinfo or fragment) for VPC-SC private endpoints or local testing. |
+| `endpoint` | No | `"https://modelarmor.<location>.rep.googleapis.com"` | Optional base URL override (`http://` or `https://`, non-empty host, no userinfo, query, or fragment) for VPC-SC private endpoints or local testing. |
 | `direction` | No | `"both"` | `"input"` (`:sanitizeUserPrompt` only), `"output"` (`:sanitizeModelResponse` only), or `"both"`. |
 | `sdp_action` | No | `"block"` | `"block"` or `"mask"`. When `"mask"`, SDP-only matches with `deidentifyResult.data.text` rewrite text in place instead of blocking. |
 | `on_error` | No | `"allow"` | `"allow"` (keep local scanners' verdict and record `outcome = "model_armor_error"`) or `"block"` (fail closed in `mode = "block"` with `503` `guard_unavailable` / SSE `guard_unavailable` / JSON-RPC `-32002`). |

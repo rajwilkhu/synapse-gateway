@@ -47,6 +47,7 @@ Cuando varias entradas `[[extensions]]` coinciden con la `surface` de una petici
 
 - Un veredicto `Allow` propaga cualquier enriquecimiento de contexto permitido (`tenant`, `workspace`, `user`) hacia la siguiente extensión de la cadena, los encabezados `x-synapse-*` enviados al upstream y el registro de costes.
 - El primer veredicto `Deny` o `Unavailable` detiene la cadena al instante; no se invocan las extensiones posteriores ni el backend upstream.
+- En los dos endpoints de listado/catálogo (`GET /mcp/servers` y `GET`/`HEAD /.well-known/a2a-agent-catalog.json`), `ExtensionChain` se ejecuta **antes** de que `AccessPolicy` filtre la lista devuelta para que `allow_context_override = true` enriquezca `tenant`, `workspace` y `user` antes del filtrado del catálogo.
 
 ## Esquema de configuración {#configuration-schema}
 
@@ -158,7 +159,7 @@ Envía una petición de comprobación `POST {url}` compatible con Envoy HTTP `ex
 | `x-synapse-target-tool` | Nombre de la herramienta MCP destino en `tools/call` |
 | `x-synapse-target-agent` | ID del agente A2A destino cuando aplica |
 
-Synapse limpia todos los encabezados `x-synapse-*`, `x-forwarded-*` y `x-request-id` antes de estampar sus propios valores para que ningún encabezado de entrada permitido pueda suplantar atributos ausentes.
+Synapse limpia los 13 encabezados propios de Synapse listados en la tabla anterior (`x-request-id`, `x-forwarded-method`, `x-forwarded-uri`, `x-synapse-{surface,operation,tenant,workspace,user,agent-id}` y `x-synapse-target-{route,server,tool,agent}`) antes de estampar sus propios valores para que ningún encabezado de entrada permitido pueda suplantar atributos ausentes (mientras que otros encabezados incluidos en `forward_headers`, como `x-forwarded-for` o `x-synapse-thread`, se reenvían).
 
 Mapeo de estados de respuesta:
 
