@@ -1,24 +1,27 @@
 //! Governed multi-tenant MCP data plane (`GET /mcp/servers` and `ANY /mcp/{server}`).
 //!
 //! Terminates Streamable HTTP MCP sessions behind `GatewayAuth`, enforces
-//! default-deny RBAC (`AccessPolicy`) on discovery, `tools/list`, and
-//! `tools/call`, injects server-scoped outbound credentials + verified
-//! `x-synapse-*` attribution headers via a bounded LRU upstream `rmcp` client
-//! pool, screens tool arguments and results via `GuardLane::Mcp`, and records
-//! `synapse_mcp_*` / `synapse_rbac_*` metrics and `mcp_call` ledger rows.
+//! default-deny RBAC (`AccessPolicy`) at the HTTP boundary and per tool on
+//! discovery, `tools/list`, and `tools/call`, binds `Mcp-Session-Id` ownership
+//! to `(server, principal)` in a bounded LRU table, injects server-scoped
+//! outbound credentials + verified `x-synapse-*` attribution headers via a
+//! bounded LRU upstream `rmcp` client pool, screens tool arguments and results
+//! via `GuardLane::Mcp`, and records `synapse_mcp_*` / `synapse_rbac_*` metrics
+//! and `mcp_call` ledger rows.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::header::HOST;
+use axum::http::header::{CONTENT_LENGTH, HOST};
 use axum::http::uri::Authority;
-use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
-use axum::response::IntoResponse;
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
+use bytes::BytesMut;
 use futures::StreamExt;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientInfo, ErrorCode,
@@ -27,11 +30,12 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer, RunningService, ServiceError};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::session::{SessionId, SessionManager};
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{ErrorData as McpError, RoleClient, ServerHandler, ServiceExt};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use synapse_identity::PeerSpiffeId;
 use synapse_mcp::{is_valid_server_name, McpRegistry, RegisteredUpstream};
 use tower::Service;
@@ -48,12 +52,21 @@ use crate::server::stamped_ctx;
 const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum pooled upstream `rmcp` client connections across `(server, url, identity)`.
 const MAX_POOLED_CLIENTS: usize = 256;
+/// Maximum active inbound `Mcp-Session-Id` bindings tracked across all tenants/servers.
+const MAX_MCP_SESSIONS: usize = 1024;
 /// Maximum MCP tool name length in bytes.
 const MAX_TOOL_NAME_LEN: usize = 128;
+/// Maximum `Mcp-Session-Id` header value length in bytes.
+const MAX_SESSION_ID_LEN: usize = 256;
 
 const UPSTREAM_UNAVAILABLE_MESSAGE: &str = "upstream MCP server unavailable";
 
 type UpstreamClient = RunningService<RoleClient, ClientInfo>;
+
+/// Canonical server name validated at the HTTP boundary and forwarded into
+/// [`GatewayMcpHandler`] via HTTP request extensions.
+#[derive(Clone, Debug)]
+struct ResolvedMcpServer(String);
 
 /// Public `GET /mcp/servers` catalog response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,12 +89,36 @@ struct CatalogState {
     public_base_url: Option<String>,
 }
 
+#[derive(Clone)]
+struct McpProxyState {
+    gateway: Arc<Gateway>,
+    session_manager: Arc<LocalSessionManager>,
+    session_tracker: Arc<McpSessionTracker>,
+    service: StreamableHttpService<GatewayMcpHandler, LocalSessionManager>,
+}
+
 /// Build the public MCP catalog (`GET /mcp/servers`) and Streamable HTTP proxy
 /// (`ANY /mcp/{server}`) router. Callers wrap this router in `auth_middleware`.
 pub fn mcp_public_and_proxy_router(
     gateway: Arc<Gateway>,
     registry: Arc<McpRegistry>,
     public_base_url: Option<String>,
+) -> Router {
+    mcp_public_and_proxy_router_with_limits(
+        gateway,
+        registry,
+        public_base_url,
+        MAX_POOLED_CLIENTS,
+        MAX_MCP_SESSIONS,
+    )
+}
+
+fn mcp_public_and_proxy_router_with_limits(
+    gateway: Arc<Gateway>,
+    registry: Arc<McpRegistry>,
+    public_base_url: Option<String>,
+    max_pooled_clients: usize,
+    max_sessions: usize,
 ) -> Router {
     let catalog_router = Router::new()
         .route("/mcp/servers", get(list_mcp_servers))
@@ -92,67 +129,373 @@ pub fn mcp_public_and_proxy_router(
         });
 
     let handler = GatewayMcpHandler {
-        gateway,
+        gateway: gateway.clone(),
         registry,
-        pool: Arc::new(McpClientPool::new(MAX_POOLED_CLIENTS)),
+        pool: Arc::new(McpClientPool::new(max_pooled_clients)),
     };
+    let session_manager = Arc::new(LocalSessionManager::default());
+    let session_tracker = Arc::new(McpSessionTracker::new(max_sessions));
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
-        Arc::new(LocalSessionManager::default()),
+        session_manager.clone(),
         // `GatewayAuth` validates inbound `Host` / DPoP `htu`; cluster and ingress
         // deployments send non-loopback `Host` headers.
         StreamableHttpServerConfig::default().disable_allowed_hosts(),
     );
 
-    let proxy_router = Router::new().route(
-        "/mcp/{server}",
-        any(move |Path(server): Path<String>, req: Request| {
-            let mut svc = service.clone();
-            async move {
-                if !is_valid_server_name(&server) {
-                    return StatusCode::BAD_REQUEST.into_response();
-                }
-                let req = match enforce_body_limit(req) {
-                    Ok(r) => r,
-                    Err(status) => return status.into_response(),
-                };
-                match Service::call(&mut svc, req).await {
-                    Ok(response) => response.map(Body::new).into_response(),
-                    Err(never) => match never {},
-                }
-            }
-        })
-        .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES)),
-    );
+    let proxy_router = Router::new()
+        .route(
+            "/mcp/{server}",
+            any(handle_mcp_http_request).layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES)),
+        )
+        .with_state(McpProxyState {
+            gateway,
+            session_manager,
+            session_tracker,
+            service,
+        });
 
     catalog_router.merge(proxy_router)
 }
 
-fn enforce_body_limit(req: Request) -> Result<Request, StatusCode> {
-    if let Some(raw_len) = req.headers().get(axum::http::header::CONTENT_LENGTH) {
-        let len_str = raw_len.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-        let len: usize = len_str.parse().map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-        if len > MAX_MCP_BODY_BYTES {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionPrincipal {
+    tenant: String,
+    workspace: Option<String>,
+    user: Option<String>,
+    agent_id: Option<String>,
+    scopes: Vec<String>,
+}
+
+impl SessionPrincipal {
+    fn from_ctx(ctx: &RequestCtx, tenant: &str) -> Self {
+        let mut scopes: Vec<String> = ctx
+            .scopes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        scopes.sort_unstable();
+        scopes.dedup();
+        Self {
+            tenant: tenant.to_owned(),
+            workspace: ctx
+                .workspace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            user: ctx
+                .user
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            agent_id: ctx
+                .agent_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            scopes,
         }
     }
-    let (parts, body) = req.into_parts();
-    let mut seen_bytes: usize = 0;
-    let limited_stream = body.into_data_stream().map(move |chunk_res| {
-        let chunk = chunk_res.map_err(std::io::Error::other)?;
-        seen_bytes = seen_bytes.saturating_add(chunk.len());
-        if seen_bytes > MAX_MCP_BODY_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "MCP request body exceeds 16 MiB limit",
-            ));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionBinding {
+    server: String,
+    principal: SessionPrincipal,
+}
+
+struct TrackedSession {
+    binding: SessionBinding,
+    last_used: u64,
+}
+
+struct SessionTrackerInner {
+    sessions: HashMap<String, TrackedSession>,
+    clock: u64,
+}
+
+pub(crate) struct McpSessionTracker {
+    inner: parking_lot::Mutex<SessionTrackerInner>,
+    max_sessions: usize,
+}
+
+impl McpSessionTracker {
+    pub(crate) fn new(max_sessions: usize) -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(SessionTrackerInner {
+                sessions: HashMap::new(),
+                clock: 0,
+            }),
+            max_sessions: max_sessions.max(1),
         }
-        Ok(chunk)
-    });
-    Ok(Request::from_parts(
-        parts,
-        Body::from_stream(limited_stream),
-    ))
+    }
+
+    fn verify_and_touch(
+        &self,
+        session_id: &str,
+        expected: &SessionBinding,
+    ) -> Result<(), StatusCode> {
+        let mut inner = self.inner.lock();
+        let next_tick = inner.clock.saturating_add(1);
+        if let Some(entry) = inner.sessions.get_mut(session_id) {
+            if &entry.binding != expected {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            entry.last_used = next_tick;
+            inner.clock = next_tick;
+        }
+        Ok(())
+    }
+
+    fn record_if_absent(&self, session_id: String, binding: SessionBinding) -> Vec<String> {
+        let mut inner = self.inner.lock();
+        inner.clock = inner.clock.saturating_add(1);
+        let tick = inner.clock;
+
+        if let Some(existing) = inner.sessions.get_mut(&session_id) {
+            existing.last_used = tick;
+            return Vec::new();
+        }
+
+        inner.sessions.insert(
+            session_id.clone(),
+            TrackedSession {
+                binding,
+                last_used: tick,
+            },
+        );
+
+        let mut evicted = Vec::new();
+        while inner.sessions.len() > self.max_sessions {
+            let Some(lru_id) = inner
+                .sessions
+                .iter()
+                .filter(|(k, _)| *k != &session_id)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            inner.sessions.remove(&lru_id);
+            evicted.push(lru_id);
+        }
+        evicted
+    }
+
+    fn remove(&self, session_id: &str) {
+        self.inner.lock().sessions.remove(session_id);
+    }
+}
+
+fn validate_content_length(headers: &HeaderMap) -> Result<(), StatusCode> {
+    let mut vals = headers.get_all(CONTENT_LENGTH).iter();
+    let Some(first) = vals.next() else {
+        return Ok(());
+    };
+    if vals.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let raw = first.to_str().map_err(|_| StatusCode::BAD_REQUEST)?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let parsed: usize = raw.parse().map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    if parsed > MAX_MCP_BODY_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(())
+}
+
+fn extract_single_session_id(headers: &HeaderMap) -> Result<Option<String>, StatusCode> {
+    let mut vals = headers.get_all("mcp-session-id").iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let raw = first.to_str().map_err(|_| StatusCode::BAD_REQUEST)?.trim();
+    if raw.is_empty()
+        || raw.len() > MAX_SESSION_ID_LEN
+        || !raw.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+enum BodyReadError {
+    TooLarge,
+    Malformed,
+}
+
+async fn read_bounded_body(body: Body, limit: usize) -> Result<Bytes, BodyReadError> {
+    let mut out = BytesMut::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|_| BodyReadError::Malformed)?;
+        if out.len().saturating_add(chunk.len()) > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out.freeze())
+}
+
+async fn handle_mcp_http_request(
+    State(state): State<McpProxyState>,
+    Path(server): Path<String>,
+    req: Request,
+) -> Response {
+    let started = Instant::now();
+
+    // Reject percent-encoded / non-canonical `/mcp/{server}` paths and invalid server names.
+    if req.uri().path().strip_prefix("/mcp/") != Some(server.as_str())
+        || !is_valid_server_name(&server)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    if let Err(status) = validate_content_length(req.headers()) {
+        return status.into_response();
+    }
+
+    let req_session_id = match extract_single_session_id(req.headers()) {
+        Ok(sid) => sid,
+        Err(status) => return status.into_response(),
+    };
+
+    let (mut parts, body) = req.into_parts();
+    parts.extensions.insert(ResolvedMcpServer(server.clone()));
+
+    let body_bytes = match read_bounded_body(body, MAX_MCP_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(BodyReadError::Malformed) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+
+    let auth_ctx = parts
+        .extensions
+        .get::<AuthenticatedCtx>()
+        .cloned()
+        .map(axum::Extension);
+    let (mut ctx, request_id) = stamped_ctx(auth_ctx, &parts.headers);
+    ctx.tenant = ctx.tenant.filter(|s| !s.is_empty());
+    let tenant = ctx
+        .tenant
+        .as_deref()
+        .unwrap_or(&state.gateway.default_tenant)
+        .to_string();
+
+    // Gate server-level RBAC BEFORE touching `StreamableHttpService` / `LocalSessionManager`
+    // so unauthorized callers cannot allocate sessions, open SSE streams, or enumerate servers.
+    let access_policy = state.gateway.access_policy();
+    if access_policy.is_enforcing() && !access_policy.allows_mcp_server(&ctx, &tenant, &server) {
+        state.gateway.metrics.rbac_decision("mcp", "deny");
+        if parts.method == Method::POST {
+            if let Ok(Value::Object(rpc_obj)) = serde_json::from_slice::<Value>(&body_bytes) {
+                if let Some(raw_id) = rpc_obj.get("id") {
+                    let rpc_id = match raw_id {
+                        Value::String(_) | Value::Number(_) | Value::Null => raw_id.clone(),
+                        _ => Value::Null,
+                    };
+                    let elapsed = started.elapsed().as_secs_f64();
+                    match rpc_obj.get("method").and_then(Value::as_str) {
+                        Some("tools/list") => {
+                            state
+                                .gateway
+                                .metrics
+                                .mcp_request(&server, "_list", "denied", elapsed);
+                        }
+                        Some("tools/call") => {
+                            if let Some(tool) = rpc_obj
+                                .get("params")
+                                .and_then(|p| p.get("name"))
+                                .and_then(Value::as_str)
+                                .filter(|t| {
+                                    !t.trim().is_empty()
+                                        && t.len() <= MAX_TOOL_NAME_LEN
+                                        && !t.chars().any(char::is_control)
+                                })
+                            {
+                                state
+                                    .gateway
+                                    .metrics
+                                    .mcp_request(&server, tool, "denied", elapsed);
+                                enqueue_mcp_usage(
+                                    &state.gateway,
+                                    &ctx,
+                                    &tenant,
+                                    &server,
+                                    tool,
+                                    &request_id,
+                                    "denied",
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    let err_payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": {
+                            "code": -32003,
+                            "message": format!("Access denied to MCP server '{server}'"),
+                        }
+                    });
+                    return (StatusCode::OK, Json(err_payload)).into_response();
+                }
+            }
+        }
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    // Verify `(server, principal)` ownership on any incoming `Mcp-Session-Id` before
+    // `StreamableHttpService` can access, stream, notify, or delete the session.
+    let expected_binding = SessionBinding {
+        server: server.clone(),
+        principal: SessionPrincipal::from_ctx(&ctx, &tenant),
+    };
+    if let Some(ref sid) = req_session_id {
+        if let Err(status) = state
+            .session_tracker
+            .verify_and_touch(sid, &expected_binding)
+        {
+            return status.into_response();
+        }
+    }
+
+    let is_delete = parts.method == Method::DELETE;
+    let rebuilt_req = Request::from_parts(parts, Body::from(body_bytes));
+    let mut svc = state.service.clone();
+    let response = match Service::call(&mut svc, rebuilt_req).await {
+        Ok(r) => r.map(Body::new).into_response(),
+        Err(never) => match never {},
+    };
+
+    if is_delete || response.status() == StatusCode::NOT_FOUND {
+        if let Some(ref sid) = req_session_id {
+            state.session_tracker.remove(sid);
+        }
+    } else if let Some(resp_sid) = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let evicted = state
+            .session_tracker
+            .record_if_absent(resp_sid.to_owned(), expected_binding);
+        for evicted_id in evicted {
+            let sid: SessionId = evicted_id.into();
+            let _ = state.session_manager.close_session(&sid).await;
+        }
+    }
+
+    response
 }
 
 async fn list_mcp_servers(
@@ -431,7 +774,6 @@ impl McpClientPool {
             return existing.client.clone();
         }
 
-        // Only cache if the server is still registered at the same URL.
         let still_valid = registry
             .get(&key.server_name)
             .is_some_and(|u| u.url == key.upstream_url);
@@ -470,16 +812,15 @@ impl McpClientPool {
         self.inner.lock().entries.len()
     }
 
-    async fn get_or_connect(
+    async fn get_or_connect_with_key(
         &self,
         registry: &McpRegistry,
         upstream: &RegisteredUpstream,
-        ctx: &RequestCtx,
-        tenant: &str,
-    ) -> Result<(PoolKey, Arc<UpstreamClient>), ()> {
-        let (key, header_map) = build_upstream_headers(upstream, ctx, tenant)?;
-        if let Some(cached) = self.lookup_cached(registry, &key) {
-            return Ok((key, cached));
+        key: &PoolKey,
+        header_map: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<Arc<UpstreamClient>, ()> {
+        if let Some(cached) = self.lookup_cached(registry, key) {
+            return Ok(cached);
         }
 
         let config = StreamableHttpClientTransportConfig::with_uri(upstream.url.clone())
@@ -498,8 +839,22 @@ impl McpClientPool {
             );
         })?;
 
-        let pooled = self.insert_connected(registry, key.clone(), Arc::new(connected));
-        Ok((key, pooled))
+        Ok(self.insert_connected(registry, key.clone(), Arc::new(connected)))
+    }
+
+    #[cfg(test)]
+    async fn get_or_connect(
+        &self,
+        registry: &McpRegistry,
+        upstream: &RegisteredUpstream,
+        ctx: &RequestCtx,
+        tenant: &str,
+    ) -> Result<(PoolKey, Arc<UpstreamClient>), ()> {
+        let (key, header_map) = build_upstream_headers(upstream, ctx, tenant)?;
+        let client = self
+            .get_or_connect_with_key(registry, upstream, &key, header_map)
+            .await?;
+        Ok((key, client))
     }
 }
 
@@ -519,12 +874,15 @@ fn extract_request_meta(
         .get::<axum::http::request::Parts>()
         .ok_or_else(|| McpError::internal_error("missing HTTP request context", None))?;
 
-    let server = parts
-        .uri
-        .path()
-        .strip_prefix("/mcp/")
-        .filter(|rest| !rest.is_empty() && !rest.contains('/'))
-        .ok_or_else(|| McpError::invalid_request("Invalid MCP server path", None))?;
+    let server = match parts.extensions.get::<ResolvedMcpServer>() {
+        Some(ResolvedMcpServer(s)) => s.as_str(),
+        None => parts
+            .uri
+            .path()
+            .strip_prefix("/mcp/")
+            .filter(|rest| !rest.is_empty() && !rest.contains('/'))
+            .ok_or_else(|| McpError::invalid_request("Invalid MCP server path", None))?,
+    };
 
     if !is_valid_server_name(server) {
         return Err(McpError::invalid_request(
@@ -649,25 +1007,35 @@ impl ServerHandler for GatewayMcpHandler {
             ));
         };
 
+        let Ok((key, header_map)) = build_upstream_headers(&upstream, &meta.ctx, &meta.tenant)
+        else {
+            self.gateway.metrics.mcp_request(
+                &meta.server,
+                "_list",
+                "upstream_error",
+                started.elapsed().as_secs_f64(),
+            );
+            return Err(McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None));
+        };
+
         let timeout = self.timeout_duration();
         let rpc_res = tokio::time::timeout(timeout, async {
-            let (key, client) = self
+            let client = self
                 .pool
-                .get_or_connect(&self.registry, &upstream, &meta.ctx, &meta.tenant)
-                .await?;
+                .get_or_connect_with_key(&self.registry, &upstream, &key, header_map)
+                .await
+                .map_err(|()| UpstreamCallFailure::Transport)?;
             match client.list_tools(request).await {
                 Ok(res) => Ok(res),
+                Err(ServiceError::McpError(mcp_err)) => Err(UpstreamCallFailure::Rpc(mcp_err)),
                 Err(err) => {
                     tracing::warn!(
                         target: "synapse::mcp",
                         server = %meta.server,
                         error = %err,
-                        "upstream MCP list_tools failed"
+                        "upstream MCP list_tools transport error"
                     );
-                    if !matches!(err, ServiceError::McpError(_)) {
-                        self.pool.evict(&key);
-                    }
-                    Err(())
+                    Err(UpstreamCallFailure::Transport)
                 }
             }
         })
@@ -675,7 +1043,17 @@ impl ServerHandler for GatewayMcpHandler {
 
         let mut result = match rpc_res {
             Ok(Ok(r)) => r,
-            Ok(Err(())) | Err(_) => {
+            Ok(Err(UpstreamCallFailure::Rpc(_))) => {
+                self.gateway.metrics.mcp_request(
+                    &meta.server,
+                    "_list",
+                    "upstream_error",
+                    started.elapsed().as_secs_f64(),
+                );
+                return Err(McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None));
+            }
+            Ok(Err(UpstreamCallFailure::Transport)) | Err(_) => {
+                self.pool.evict(&key);
                 if rpc_res.is_err() {
                     tracing::warn!(
                         target: "synapse::mcp",
@@ -865,11 +1243,31 @@ impl ServerHandler for GatewayMcpHandler {
         }
 
         // Step 3 — Upstream `call_tool` execution.
+        let Ok((key, header_map)) = build_upstream_headers(&upstream, &meta.ctx, &meta.tenant)
+        else {
+            self.gateway.metrics.mcp_request(
+                &meta.server,
+                &tool,
+                "upstream_error",
+                started.elapsed().as_secs_f64(),
+            );
+            enqueue_mcp_usage(
+                &self.gateway,
+                &meta.ctx,
+                &meta.tenant,
+                &meta.server,
+                &tool,
+                &meta.request_id,
+                "error",
+            );
+            return Err(McpError::internal_error(UPSTREAM_UNAVAILABLE_MESSAGE, None));
+        };
+
         let timeout = self.timeout_duration();
         let upstream_res = tokio::time::timeout(timeout, async {
-            let (key, client) = self
+            let client = self
                 .pool
-                .get_or_connect(&self.registry, &upstream, &meta.ctx, &meta.tenant)
+                .get_or_connect_with_key(&self.registry, &upstream, &key, header_map)
                 .await
                 .map_err(|()| UpstreamCallFailure::Transport)?;
             match client.call_tool(request).await {
@@ -883,7 +1281,6 @@ impl ServerHandler for GatewayMcpHandler {
                         error = %err,
                         "upstream MCP call_tool transport error"
                     );
-                    self.pool.evict(&key);
                     Err(UpstreamCallFailure::Transport)
                 }
             }
@@ -911,6 +1308,7 @@ impl ServerHandler for GatewayMcpHandler {
                 return Err(mcp_err);
             }
             Ok(Err(UpstreamCallFailure::Transport)) | Err(_) => {
+                self.pool.evict(&key);
                 if upstream_res.is_err() {
                     tracing::warn!(
                         target: "synapse::mcp",
@@ -1010,8 +1408,35 @@ impl ServerHandler for GatewayMcpHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::model::{ContentBlock, Tool};
     use synapse_mcp::McpRegistration;
     use tower::ServiceExt as _;
+
+    fn test_gateway_with_timeout(first_chunk: Duration) -> Arc<Gateway> {
+        let routes =
+            crate::routing::table::RouteTable::from_toml_str("[routes.\"d\"]\nlegs = []").unwrap();
+        let catalog = crate::providers::Catalog::build(
+            &HashMap::new(),
+            &routes.referenced_providers(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let store = Arc::new(crate::ledger::InMemoryLedger::default());
+        let ledger = crate::ledger::LedgerHandle::spawn(store, 16);
+        Arc::new(
+            Gateway::builder()
+                .routes(routes)
+                .catalog(catalog)
+                .pricing(crate::pricing::PricingTable::default())
+                .ledger(ledger)
+                .timeouts(crate::routing::executor::StreamTimeouts {
+                    first_chunk,
+                    idle: Duration::from_secs(5),
+                })
+                .build()
+                .unwrap(),
+        )
+    }
 
     #[test]
     fn pool_key_debug_redacts_secret_header_values_and_strips_spoofed_synapse_headers() {
@@ -1024,7 +1449,7 @@ mod tests {
             headers: HashMap::from([
                 (
                     "Authorization".into(),
-                    "Bearer super-secret-erp-token".into()
+                    "Bearer super-secret-erp-token".into(),
                 ),
                 ("X-Synapse-Tenant".into(), "spoofed-tenant".into()),
                 ("X-Request-Id".into(), "spoofed-req-id".into()),
@@ -1148,26 +1573,197 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catalog_url_resolution_handles_fallback_public_base_and_bad_hosts() {
-        let routes =
-            crate::routing::table::RouteTable::from_toml_str("[routes.\"d\"]\nlegs = []").unwrap();
-        let catalog = crate::providers::Catalog::build(
-            &HashMap::new(),
-            &routes.referenced_providers(),
-            Duration::from_secs(2),
-        )
-        .unwrap();
-        let store = Arc::new(crate::ledger::InMemoryLedger::default());
-        let ledger = crate::ledger::LedgerHandle::spawn(store, 16);
-        let gw = Arc::new(
-            Gateway::builder()
-                .routes(routes)
-                .catalog(catalog)
-                .pricing(crate::pricing::PricingTable::default())
-                .ledger(ledger)
-                .build()
-                .unwrap(),
+    async fn pool_evicts_wedged_upstream_client_on_call_timeout() {
+        #[derive(Clone, Default)]
+        struct HangingServer;
+        impl ServerHandler for HangingServer {
+            fn get_info(&self) -> ServerInfo {
+                ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            }
+            async fn list_tools(
+                &self,
+                _req: Option<PaginatedRequestParams>,
+                _ctx: RequestContext<RoleServer>,
+            ) -> Result<ListToolsResult, McpError> {
+                Ok(ListToolsResult::with_all_items(vec![Tool::new(
+                    "hang",
+                    "hangs",
+                    serde_json::Map::new(),
+                )]))
+            }
+            async fn call_tool(
+                &self,
+                _req: CallToolRequestParams,
+                _ctx: RequestContext<RoleServer>,
+            ) -> Result<CallToolResult, McpError> {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(CallToolResult::success(vec![ContentBlock::text("late")]))
+            }
+        }
+
+        let svc = StreamableHttpService::new(
+            || Ok(HangingServer),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
         );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, Router::new().nest_service("/mcp", svc)).await;
+        });
+
+        let gw = test_gateway_with_timeout(Duration::from_millis(80));
+        let registry = Arc::new(McpRegistry::new());
+        registry.register("slow".into(), format!("http://{addr}/mcp"), None);
+        let pool = Arc::new(McpClientPool::new(8));
+        let handler = GatewayMcpHandler {
+            gateway: gw,
+            registry,
+            pool: pool.clone(),
+        };
+        let gw_svc = StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default().disable_allowed_hosts(),
+        );
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let router = Router::new().route(
+                "/mcp/{server}",
+                any(move |req: Request| {
+                    let mut s = gw_svc.clone();
+                    async move {
+                        match Service::call(&mut s, req).await {
+                            Ok(r) => r.map(Body::new).into_response(),
+                            Err(never) => match never {},
+                        }
+                    }
+                }),
+            );
+            let _ = axum::serve(gw_listener, router).await;
+        });
+
+        let transport = StreamableHttpClientTransport::from_config(
+            StreamableHttpClientTransportConfig::with_uri(format!("http://{gw_addr}/mcp/slow")),
+        );
+        let client = ClientInfo::new(
+            ClientCapabilities::default(),
+            Implementation::new("timeout-test", "1.0"),
+        )
+        .serve(transport)
+        .await
+        .unwrap();
+
+        // Warm the pool via fast list_tools -> 1 pooled upstream client
+        let _ = client.list_tools(None).await.unwrap();
+        assert_eq!(pool.len(), 1);
+
+        // Hanging call_tool hits 80ms timeout and MUST evict the wedged client from pool
+        let err = client
+            .call_tool(CallToolRequestParams::new("hang"))
+            .await
+            .expect_err("must fail with timeout internal error");
+        assert!(err.to_string().contains(UPSTREAM_UNAVAILABLE_MESSAGE));
+        assert_eq!(
+            pool.len(),
+            0,
+            "timed-out upstream client must be evicted from McpClientPool"
+        );
+        let _ = client.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn session_tracker_evicts_lru_and_closes_evicted_local_session() {
+        let gw = test_gateway_with_timeout(Duration::from_secs(2));
+        let reg = Arc::new(McpRegistry::new());
+        let app = mcp_public_and_proxy_router_with_limits(gw, reg, None, 8, 2);
+
+        let init_for_user = |user: &'static str| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/mcp/erp")
+                            .header(HOST, "localhost")
+                            .header(axum::http::header::CONTENT_TYPE, "application/json")
+                            .header(
+                                axum::http::header::ACCEPT,
+                                "application/json, text/event-stream",
+                            )
+                            .header("x-synapse-user", user)
+                            .body(Body::from(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "method": "initialize",
+                                    "params": {
+                                        "protocolVersion": "2025-03-26",
+                                        "capabilities": {},
+                                        "clientInfo": { "name": "s", "version": "1" }
+                                    }
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                resp.headers()
+                    .get("mcp-session-id")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            }
+        };
+
+        let s1 = init_for_user("u1").await;
+        let s2 = init_for_user("u2").await;
+        let _s3 = init_for_user("u3").await; // Evicts & closes s1
+
+        // s1 was closed in LocalSessionManager -> 404 Not Found
+        let stale = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/mcp/erp")
+                    .header(HOST, "localhost")
+                    .header(axum::http::header::ACCEPT, "text/event-stream")
+                    .header("mcp-session-id", &s1)
+                    .header("x-synapse-user", "u1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+
+        // s2 is still active for u2, and 403 Forbidden for u1
+        let hijack = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/mcp/erp")
+                    .header(HOST, "localhost")
+                    .header(axum::http::header::ACCEPT, "text/event-stream")
+                    .header("mcp-session-id", &s2)
+                    .header("x-synapse-user", "u1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hijack.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn catalog_url_resolution_handles_fallback_public_base_and_bad_hosts() {
+        let gw = test_gateway_with_timeout(Duration::from_secs(2));
         let reg = Arc::new(McpRegistry::new());
         reg.register("erp".into(), "http://127.0.0.1:9999/mcp".into(), None);
 

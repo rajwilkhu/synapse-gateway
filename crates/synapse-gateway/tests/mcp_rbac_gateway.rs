@@ -324,6 +324,7 @@ struct MtlsDpopAgent {
     client_tls: Arc<rustls::ClientConfig>,
     dpop_signer: Arc<DpopSigner>,
     access_token: String,
+    workspace: Option<String>,
 }
 
 impl MtlsDpopAgent {
@@ -379,29 +380,51 @@ impl MtlsDpopAgent {
             client_tls,
             dpop_signer,
             access_token: tok.access_token,
+            workspace: None,
         }
     }
 
-    async fn get(&self, path_and_query: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    fn with_workspace(mut self, ws: &str) -> Self {
+        self.workspace = Some(ws.to_string());
+        self
+    }
+
+    async fn raw_request(
+        &self,
+        http_method: &str,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
         let path_only = path_and_query.split('?').next().unwrap_or(path_and_query);
         let htu = format!("https://{}{path_only}", self.host);
         let proof = self
             .dpop_signer
-            .sign_proof("GET", &htu, Some(&self.access_token))
+            .sign_proof(http_method, &htu, Some(&self.access_token))
             .unwrap();
+        let mut builder = Request::builder()
+            .method(http_method)
+            .uri(path_and_query)
+            .header(header::HOST, &self.host)
+            .header(header::AUTHORIZATION, format!("DPoP {}", self.access_token))
+            .header("DPoP", proof);
+        if let Some(ref ws) = self.workspace {
+            builder = builder.header("x-synapse-workspace", ws.as_str());
+        }
+        for (k, v) in extra_headers {
+            builder = builder.header(*k, *v);
+        }
         send_mtls_http1(
             self.addr,
             self.client_tls.clone(),
-            Request::builder()
-                .method("GET")
-                .uri(path_and_query)
-                .header(header::HOST, &self.host)
-                .header(header::AUTHORIZATION, format!("DPoP {}", self.access_token))
-                .header("DPoP", proof)
-                .body(Body::empty())
-                .unwrap(),
+            builder.body(Body::from(body)).unwrap(),
         )
         .await
+    }
+
+    async fn get(&self, path_and_query: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        self.raw_request("GET", path_and_query, &[], Vec::new())
+            .await
     }
 
     async fn post_json(
@@ -410,28 +433,13 @@ impl MtlsDpopAgent {
         extra_headers: &[(&str, &str)],
         payload: &Value,
     ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
-        let htu = format!("https://{}{path}", self.host);
-        let proof = self
-            .dpop_signer
-            .sign_proof("POST", &htu, Some(&self.access_token))
-            .unwrap();
-        let mut builder = Request::builder()
-            .method("POST")
-            .uri(path)
-            .header(header::HOST, &self.host)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT, "application/json, text/event-stream")
-            .header(header::AUTHORIZATION, format!("DPoP {}", self.access_token))
-            .header("DPoP", proof);
-        for (k, v) in extra_headers {
-            builder = builder.header(*k, *v);
-        }
-        send_mtls_http1(
-            self.addr,
-            self.client_tls.clone(),
-            builder.body(Body::from(payload.to_string())).unwrap(),
-        )
-        .await
+        let mut hdrs = vec![
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+        ];
+        hdrs.extend_from_slice(extra_headers);
+        self.raw_request("POST", path, &hdrs, payload.to_string().into_bytes())
+            .await
     }
 
     async fn mcp_initialize(&self, server: &str) -> String {
@@ -658,7 +666,7 @@ async fn strict_spiffe_dpop_mcp_discovery_credential_isolation_multi_tenant_and_
         tenants = ["acme", "globex"]
         scopes = ["mcp:erp:read"]
         mcp = [
-          { server = "erp", tools = ["read_*", "list_*", "echo_*", "delete_*"] }
+          { server = "erp*", tools = ["read_*", "list_*", "echo_*", "delete_*"] }
         ]
 
         [[rules]]
@@ -691,6 +699,10 @@ async fn strict_spiffe_dpop_mcp_discovery_credential_isolation_multi_tenant_and_
             name = "erp"
             url = "http://{erp_addr}/mcp"
             headers = {{ Authorization = "Bearer ${{ERP_SECRET_TOKEN}}", "x-synapse-tenant" = "spoofed-static-tenant" }}
+
+            [[mcp_servers]]
+            name = "erp-secondary"
+            url = "http://{erp_addr}/mcp"
 
             [[mcp_servers]]
             name = "hr-payroll"
@@ -738,7 +750,8 @@ async fn strict_spiffe_dpop_mcp_discovery_credential_isolation_multi_tenant_and_
         "alice",
         "mcp:erp:read",
     )
-    .await;
+    .await
+    .with_workspace("ws-acme");
     let fin_globex = MtlsDpopAgent::exchange(
         addr,
         ingress_host,
@@ -748,7 +761,8 @@ async fn strict_spiffe_dpop_mcp_discovery_credential_isolation_multi_tenant_and_
         "bob",
         "mcp:erp:read",
     )
-    .await;
+    .await
+    .with_workspace("ws-globex");
     let hr_agent = MtlsDpopAgent::exchange(
         addr,
         ingress_host,
@@ -791,6 +805,10 @@ async fn strict_spiffe_dpop_mcp_discovery_credential_isolation_multi_tenant_and_
                 {
                     "name": "erp",
                     "endpoint_url": "https://gateway.acme.internal/mcp/erp"
+                },
+                {
+                    "name": "erp-secondary",
+                    "endpoint_url": "https://gateway.acme.internal/mcp/erp-secondary"
                 }
             ]
         })
@@ -801,9 +819,51 @@ async fn strict_spiffe_dpop_mcp_discovery_credential_isolation_multi_tenant_and_
     let mkt_json: Value = serde_json::from_slice(&mkt_bytes).unwrap();
     assert_eq!(mkt_json, json!({ "version": "1.0", "servers": [] }));
 
-    // Scenario 3: tools/list filtering + unauthorized caller gets -32003 without upstream contact
-    let hr_session = hr_agent.mcp_initialize("erp").await;
-    let hr_list = hr_agent.mcp_list_tools("erp", &hr_session).await;
+    // Scenario 3: Unauthorized caller is gated at the HTTP boundary BEFORE StreamableHttpService
+    // (returns -32003 on POST initialize & tools/list with zero session allocation, 403 on GET/DELETE,
+    // and identical -32003 on nonexistent servers so server names cannot be enumerated).
+    for denied_server in ["erp", "nonexistent-erp"] {
+        let path = format!("/mcp/{denied_server}");
+        let (init_status, init_hdrs, init_body) = hr_agent
+            .post_json(
+                &path,
+                &[],
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": { "name": "hr-bot", "version": "1.0" }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(init_status, StatusCode::OK);
+        assert!(
+            !init_hdrs.contains_key("mcp-session-id"),
+            "unauthorized initialize must not allocate an MCP session"
+        );
+        let init_err: Value = serde_json::from_slice(&init_body).unwrap();
+        assert_eq!(init_err["error"]["code"], -32003, "{init_err}");
+    }
+
+    let (hr_list_status, hr_list_hdrs, hr_list_body) = hr_agent
+        .post_json(
+            "/mcp/erp",
+            &[],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+    assert_eq!(hr_list_status, StatusCode::OK);
+    assert!(!hr_list_hdrs.contains_key("mcp-session-id"));
+    let hr_list: Value = serde_json::from_slice(&hr_list_body).unwrap();
     assert_eq!(hr_list["error"]["code"], -32003, "{hr_list}");
     assert_eq!(
         erp_state.list_calls.load(Ordering::SeqCst),
@@ -811,12 +871,19 @@ async fn strict_spiffe_dpop_mcp_discovery_credential_isolation_multi_tenant_and_
         "unauthorized tools/list must not contact upstream"
     );
 
-    // Also verify unauthorized tools/list on a nonexistent server returns -32003 (no server enumeration)
-    let hr_ghost_session = hr_agent.mcp_initialize("nonexistent-erp").await;
-    let hr_ghost_list = hr_agent
-        .mcp_list_tools("nonexistent-erp", &hr_ghost_session)
+    let (hr_get_status, _, _) = hr_agent
+        .raw_request(
+            "GET",
+            "/mcp/erp",
+            &[("accept", "text/event-stream")],
+            Vec::new(),
+        )
         .await;
-    assert_eq!(hr_ghost_list["error"]["code"], -32003, "{hr_ghost_list}");
+    assert_eq!(hr_get_status, StatusCode::FORBIDDEN);
+    let (hr_del_status, _, _) = hr_agent
+        .raw_request("DELETE", "/mcp/erp", &[], Vec::new())
+        .await;
+    assert_eq!(hr_del_status, StatusCode::FORBIDDEN);
 
     let acme_session = fin_acme.mcp_initialize("erp").await;
     let globex_session = fin_globex.mcp_initialize("erp").await;
@@ -844,18 +911,9 @@ async fn strict_spiffe_dpop_mcp_discovery_credential_isolation_multi_tenant_and_
             &acme_session,
             "echo_headers",
             json!({}),
-            &[
-                ("x-synapse-workspace", "ws-acme"),
-                ("x-synapse-tenant", "spoofed-by-caller")
-            ],
+            &[("x-synapse-tenant", "spoofed-by-caller")],
         ),
-        fin_globex.mcp_call_tool(
-            "erp",
-            &globex_session,
-            "echo_headers",
-            json!({}),
-            &[("x-synapse-workspace", "ws-globex")],
-        ),
+        fin_globex.mcp_call_tool("erp", &globex_session, "echo_headers", json!({}), &[],),
     );
     let acme_echo: Value =
         serde_json::from_str(acme_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -880,21 +938,70 @@ async fn strict_spiffe_dpop_mcp_discovery_credential_isolation_multi_tenant_and_
         "spiffe://prod.acme.internal/ns/finance/sa/bot-globex"
     );
 
-    // Cross-principal session-id reuse check: even if globex sends acme's Mcp-Session-Id,
-    // identity is derived per HTTP request (never trusting Mcp-Session-Id for attribution).
-    let cross_res = fin_globex
-        .mcp_call_tool(
-            "erp",
-            &acme_session,
-            "echo_headers",
-            json!({}),
-            &[("x-synapse-workspace", "ws-globex")],
+    // Session ownership enforcement:
+    // 1) Cross-tenant hijack attempts (POST, GET, DELETE) by fin_globex using fin_acme's
+    //    Mcp-Session-Id are rejected with 403 Forbidden.
+    let (hijack_post_status, _, _) = fin_globex
+        .post_json(
+            "/mcp/erp",
+            &[("mcp-session-id", &acme_session)],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": { "name": "echo_headers", "arguments": {} }
+            }),
         )
         .await;
-    let cross_echo: Value =
-        serde_json::from_str(cross_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(cross_echo["tenant"], "globex");
-    assert_eq!(cross_echo["user"], "bob");
+    assert_eq!(hijack_post_status, StatusCode::FORBIDDEN);
+
+    let (hijack_get_status, _, _) = fin_globex
+        .raw_request(
+            "GET",
+            "/mcp/erp",
+            &[
+                ("accept", "text/event-stream"),
+                ("mcp-session-id", &acme_session),
+            ],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(hijack_get_status, StatusCode::FORBIDDEN);
+
+    let (hijack_del_status, _, _) = fin_globex
+        .raw_request(
+            "DELETE",
+            "/mcp/erp",
+            &[("mcp-session-id", &acme_session)],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(hijack_del_status, StatusCode::FORBIDDEN);
+
+    // 2) Cross-server session reuse by the SAME principal (presenting /mcp/erp's session ID
+    //    against /mcp/erp-secondary) is also rejected with 403 Forbidden.
+    let (cross_srv_status, _, _) = fin_acme
+        .post_json(
+            "/mcp/erp-secondary",
+            &[("mcp-session-id", &acme_session)],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 78,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+    assert_eq!(cross_srv_status, StatusCode::FORBIDDEN);
+
+    // 3) fin_acme's session remains alive and usable by fin_acme after hijack attempts!
+    let still_alive = fin_acme
+        .mcp_call_tool("erp", &acme_session, "list_invoices", json!({}), &[])
+        .await;
+    assert_eq!(
+        still_alive["result"]["content"][0]["text"],
+        "invoices-for-acme"
+    );
 
     // Scenario 4: tools/call on denied delete_invoice returns -32003, records metrics + denied UsageEntry
     let deny_res = fin_acme
@@ -1307,45 +1414,49 @@ async fn a2a_discovery_and_proxy_enforce_default_deny_rbac_without_enumeration()
         .collect();
     assert_eq!(alice_ids, vec!["invoice-agent"]);
 
-    // 2. Alice allowed on /a2a/agents/invoice-agent/resolve & card & POST
-    let alice_resolve = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/a2a/agents/invoice-agent/resolve")
-                .header(header::HOST, "gateway.acme.internal")
-                .header("x-synapse-tenant", "acme")
-                .header("x-synapse-user", "alice")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(alice_resolve.status(), StatusCode::OK);
+    // 2. Alice allowed on GET and HEAD /a2a/agents/invoice-agent/resolve
+    for method in ["GET", "HEAD"] {
+        let alice_resolve = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/a2a/agents/invoice-agent/resolve")
+                    .header(header::HOST, "gateway.acme.internal")
+                    .header("x-synapse-tenant", "acme")
+                    .header("x-synapse-user", "alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_resolve.status(), StatusCode::OK, "method={method}");
+    }
 
-    // 3. Alice denied on registered payroll-agent AND nonexistent ghost-agent (403 on both — no enumeration!)
+    // 3. Alice denied on registered payroll-agent AND nonexistent ghost-agent across GET, HEAD, and POST (403 — no enumeration!)
     for target in ["payroll-agent", "ghost-nonexistent-agent"] {
         for suffix in ["resolve", ".well-known/agent-card.json"] {
-            let get_resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("GET")
-                        .uri(format!("/a2a/agents/{target}/{suffix}"))
-                        .header(header::HOST, "gateway.acme.internal")
-                        .header("x-synapse-tenant", "acme")
-                        .header("x-synapse-user", "alice")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                get_resp.status(),
-                StatusCode::FORBIDDEN,
-                "expected 403 on /a2a/agents/{target}/{suffix}"
-            );
+            for method in ["GET", "HEAD"] {
+                let disc_resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(format!("/a2a/agents/{target}/{suffix}"))
+                            .header(header::HOST, "gateway.acme.internal")
+                            .header("x-synapse-tenant", "acme")
+                            .header("x-synapse-user", "alice")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    disc_resp.status(),
+                    StatusCode::FORBIDDEN,
+                    "expected 403 on {method} /a2a/agents/{target}/{suffix}"
+                );
+            }
         }
 
         let post_resp = app
@@ -1503,4 +1614,74 @@ async fn rmcp_sdk_client_and_mcp_admin_router_roundtrip_via_apps_with_registries
         .await
         .unwrap();
     assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn mcp_http_boundary_rejects_percent_encoded_server_and_oversized_chunked_post() {
+    init_crypto();
+    let (gw, _store) =
+        build_governed_gateway(None, AccessPolicy::permissive(), GatewayMetrics::noop());
+    let a2a_registry = Arc::new(A2aRegistry::new());
+    let mcp_registry = Arc::new(McpRegistry::new());
+    mcp_registry.register("erp".into(), "http://127.0.0.1:9/mcp".into(), None);
+    let (app, _) = apps_with_registries(
+        gw,
+        a2a_registry,
+        mcp_registry,
+        false,
+        GatewayAuth::disabled(),
+    );
+
+    // 1. Percent-encoded `/mcp/%65rp` rejected with 400 Bad Request
+    let encoded_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/%65rp")
+                .header(header::HOST, "gateway.internal")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(encoded_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Malformed non-integer Content-Length rejected with 400 Bad Request
+    let bad_cl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/erp")
+                .header(header::HOST, "gateway.internal")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, "not-an-integer")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_cl_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Oversized >16 MiB streaming/chunked POST WITHOUT Content-Length rejected with 413 Payload Too Large
+    let chunk = axum::body::Bytes::from(vec![b'x'; 1024 * 1024]);
+    let stream =
+        futures::stream::iter((0..17).map(move |_| Ok::<_, std::io::Error>(chunk.clone())));
+    let oversized_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp/erp")
+                .header(header::HOST, "gateway.internal")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from_stream(stream))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }

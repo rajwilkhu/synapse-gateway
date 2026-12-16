@@ -114,9 +114,16 @@ pub async fn a2a_discovery_rbac_middleware(
         .unwrap_or(&gateway.default_tenant)
         .to_string();
 
-    if req.method() == Method::GET && req.uri().path() == "/.well-known/a2a-agent-catalog.json" {
-        let resp = next.run(req).await;
+    if matches!(*req.method(), Method::GET | Method::HEAD)
+        && req.uri().path() == "/.well-known/a2a-agent-catalog.json"
+    {
+        let is_head = req.method() == Method::HEAD;
+        let mut resp = next.run(req).await;
         if resp.status() != StatusCode::OK {
+            return resp;
+        }
+        if is_head {
+            resp.headers_mut().remove(header::CONTENT_LENGTH);
             return resp;
         }
         let (mut parts, body) = resp.into_parts();
@@ -137,7 +144,7 @@ pub async fn a2a_discovery_rbac_middleware(
         return Response::from_parts(parts, Body::from(filtered));
     }
 
-    if req.method() == Method::GET {
+    if matches!(*req.method(), Method::GET | Method::HEAD) {
         if let Some(raw_id) = extract_a2a_discovery_agent_id(req.uri().path()) {
             let Some(id) = percent_decode_segment(raw_id) else {
                 return StatusCode::BAD_REQUEST.into_response();
