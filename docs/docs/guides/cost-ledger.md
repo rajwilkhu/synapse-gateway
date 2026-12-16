@@ -44,14 +44,14 @@ The gateway creates the `usage_events` table on startup, in SQLite and in Postgr
 |---|---|
 | `id` | Row id. |
 | `ts` | When the request finished, in UTC. SQLite stores it as RFC 3339 text. |
-| `tenant`, `workspace`, `user_id`, `thread_id`, `message_id` | Attribution from the request headers; see [Tenant attribution](tenant-attribution.md). |
+| `tenant`, `workspace`, `user_id`, `thread_id`, `message_id` | Attribution from the request headers (or verified auth claims, plus any `tenant` / `workspace` / `user` enrichment applied by a [Service Extension](../configuration/service-extensions.md#context-enrichment) with `allow_context_override = true` across Model, MCP, and A2A surfaces); see [Tenant attribution](tenant-attribution.md). |
 | `route` | The route or embedding alias the client called, `a2a:<id>` for proxied A2A calls, or `mcp:<server>` for governed MCP tool calls. |
 | `provider`, `model` | The leg that served the request, `a2a` / `<id>` for A2A calls, `mcp` / `<server>/<tool>` for MCP tool calls, or `guard` / `typesafe` for guardrail rows. |
 | `lane` | `standard`, `native`, `jev`, `embedding`, `passthrough`, `a2a`, `mcp` or `guard`. |
 | `input_tokens`, `output_tokens` | Token counts reported by the provider. |
 | `cost_usd` | Cost computed from `pricing.toml`. See [Pricing](../configuration/pricing.md#how-cost-is-computed). |
 | `request_id` | The request id, shared by every row one request writes. |
-| `status` | `ok`, `denied` (for RBAC-denied `a2a_call` and `mcp_call` requests), `blocked` (for blocked guardrail checks, A2A calls, and MCP tool calls), or `error` for failed streams, passthrough calls, and MCP/A2A upstream or RPC errors. |
+| `status` | `ok`, `denied` (for RBAC- or [Service Extension](../configuration/service-extensions.md)-denied `a2a_call` and `mcp_call` requests), `blocked` (for blocked guardrail / Model Armor checks, A2A calls, and MCP tool calls), or `error` for failed streams, passthrough calls, unavailable service extensions or guardrails, and MCP/A2A upstream or RPC errors. |
 | `user_task_type`, `ai_task_type` | Task classification; see [AI task types](tenant-attribution.md#ai-task-types). |
 
 ## Sinks

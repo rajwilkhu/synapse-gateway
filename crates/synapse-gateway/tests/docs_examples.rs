@@ -1,10 +1,12 @@
 //! Loads every titled `routes.toml`, `pricing.toml`, `guardrails.toml`,
-//! `ai_task_types.toml` and `access_policy.toml` example in the docs site
-//! through the gateway's own parsers and startup validation, so a published
-//! config sample that would fail to parse or validate breaks the build. Unknown
-//! keys are not caught on tables without `deny_unknown_fields` (`access_policy.toml`
-//! uses `deny_unknown_fields`).
+//! `ai_task_types.toml`, `access_policy.toml`, and `extensions.toml` example in
+//! the docs site through the gateway's own parsers and startup validation, so a
+//! published config sample that would fail to parse or validate breaks the build.
+//! Unknown keys are not caught on tables without `deny_unknown_fields`
+//! (`access_policy.toml`, `extensions.toml`, and `[guardrails.<name>.model_armor]`
+//! use `deny_unknown_fields`).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -85,6 +87,30 @@ fn snippets(file: &Path) -> Vec<Snippet> {
         .collect()
 }
 
+fn synthetic_doc_env(body: &str) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'$' && bytes[i + 1] == b'$' && bytes[i + 2] == b'{' {
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            if let Some(rel_end) = body[i + 2..].find('}') {
+                let var = &body[i + 2..i + 2 + rel_end];
+                if !var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    env.insert(var.to_string(), "dummy-doc-token".to_string());
+                }
+                i += 2 + rel_end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    env
+}
+
 fn parse(snippet: &Snippet) -> Option<anyhow::Result<()>> {
     match snippet.title.rsplit('/').next()? {
         "routes.toml" => Some(RouteTable::from_toml_str(&snippet.body).map(drop)),
@@ -97,6 +123,16 @@ fn parse(snippet: &Snippet) -> Option<anyhow::Result<()>> {
         "ai_task_types.toml" => Some(AiTaskTypeTable::from_toml_str(&snippet.body).map(drop)),
         "access_policy.toml" => {
             Some(synapse::rbac::AccessPolicy::from_toml_str(&snippet.body).map(drop))
+        }
+        "extensions.toml" => {
+            let dummy_env = synthetic_doc_env(&snippet.body);
+            Some(
+                synapse::extensions::ExtensionChain::from_toml_str_with_env(
+                    &snippet.body,
+                    &dummy_env,
+                )
+                .map(drop),
+            )
         }
         _ => None,
     }

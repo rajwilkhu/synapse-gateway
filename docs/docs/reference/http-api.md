@@ -14,8 +14,10 @@ The gateway binary serves three listeners:
   `shared`.
 
 Inbound authentication (`SPIFFE mTLS`, `RFC 8693 STS` + `RFC 9449 DPoP`, and `OIDC` JWTs) is
-controlled by `SYNAPSE_AUTH_MODE=disabled|permissive|strict`, and MCP/A2A authorization is
-controlled by [`access_policy.toml`](../configuration/access-policy.md); see
+controlled by `SYNAPSE_AUTH_MODE=disabled|permissive|strict`, static MCP/A2A authorization is
+controlled by [`access_policy.toml`](../configuration/access-policy.md), and external policy
+callouts across Model, MCP, and A2A routes are controlled by
+[`extensions.toml`](../configuration/service-extensions.md); see
 [Security](../operating/security.md).
 
 ## Endpoints
@@ -53,9 +55,9 @@ and records them on the request's [cost ledger](../guides/cost-ledger.md) rows.
 
 | Header | Effect |
 |---|---|
-| `x-synapse-tenant` | Tenant. Without it, `SYNAPSE_DEFAULT_TENANT` (default `unattributed`). |
-| `x-synapse-workspace` | Workspace within the tenant. |
-| `x-synapse-user` | End user. |
+| `x-synapse-tenant` | Tenant. Without it, `SYNAPSE_DEFAULT_TENANT` (default `unattributed`). May be overridden by verified token claims or a [Service Extension](../configuration/service-extensions.md#context-enrichment) with `allow_context_override = true`. |
+| `x-synapse-workspace` | Workspace within the tenant (also overridable via `allow_context_override = true`). |
+| `x-synapse-user` | End user (overwritten by verified token `sub` under `GatewayAuth`, and overridable via `allow_context_override = true`). |
 | `x-synapse-thread` | Conversation or agent thread. |
 | `x-synapse-message` | Message id. On chat completions and the passthroughs it also becomes the request id. |
 | `x-synapse-user-task-type` | Your own label for the work, recorded as sent. |
@@ -93,11 +95,13 @@ Gateway errors are JSON in the OpenAI shape:
 |---|---|---|
 | `400` | `invalid_request_error` | The request is invalid for its route, such as an unknown `routing_strategy`, a `jev` block on the wrong kind of route, a mismatched embedding `dimensions`, or a native Vertex `4xx` that stops the chain. Also returned by a passthrough whose provider isn't configured. |
 | `400` | `native_feature_unsupported` | The request uses native Vertex features and the route has no `vertex` leg. |
-| `400` | `content_blocked` | A guardrail policy blocked the request. `type` is `content_policy_violation` and a `scanners` array names the scanners. See [Block response](../configuration/guardrails-policy.md#block-response). |
+| `400` | `content_blocked` | A guardrail policy blocked the request. `type` is `content_policy_violation` and a `scanners` array names the scanners (including `model_armor.<filter>`). See [Block response](../configuration/guardrails-policy.md#block-response). |
+| `403` | `forbidden` | Inbound workload binding failed, or a [Service Extension](../configuration/service-extensions.md) denied the Model request (`PERMISSION_DENIED` on the Gemini passthrough). |
 | `404` | `model_not_found` | The `model` is not a chat route alias (chat) or an embedding alias (embeddings). |
 | `502` | `all_legs_failed` | Every leg failed. A `failures` array lists each leg's `provider`, `model` and `message`. See [When every leg fails](../guides/fallback-chains.md#when-every-leg-fails). |
 | `502` | `upstream_error` | A provider failed where no further fallback was possible, such as the last native Vertex leg or an embedding leg. |
-| `503` | `guard_unavailable` | A guardrail classifier gave no answer under `on_error = "block"` in `block` mode. See [Classifier](../configuration/guardrails-policy.md#classifier). |
+| `503` | `guard_unavailable` | A guardrail Jev classifier or Google Cloud Model Armor check failed under `on_error = "block"` in `block` mode. See [Classifier](../configuration/guardrails-policy.md#classifier) and [Google Cloud Model Armor](../configuration/guardrails-policy.md#google-cloud-model-armor). |
+| `503` | `extension_unavailable` | A [Service Extension](../configuration/service-extensions.md) timed out, failed transport, or returned an invalid response under `on_error = "deny"`. |
 
 The `message` is human-readable and can change between versions; match on `code`. A body that
 isn't valid JSON, or doesn't match the endpoint's schema, is rejected before it reaches the
@@ -209,7 +213,10 @@ an event whose body is an error object, followed by `[DONE]`; see
 When output scanning blocks a streamed reply, the stream ends with a chunk whose
 `finish_reason` is `content_filter`, then an error event with `type`
 `content_policy_violation`, `code` `content_blocked` and the blocking `scanners`, then
-`[DONE]`. See [Output scanning](../configuration/guardrails-policy.md#streaming-responses).
+`[DONE]` (or an error event with `type` / `code` `guard_unavailable` if streamed Google Cloud
+Model Armor output screening fails under `on_error = "block"`). See
+[Output scanning](../configuration/guardrails-policy.md#streaming-responses) and
+[Google Cloud Model Armor](../configuration/guardrails-policy.md#google-cloud-model-armor).
 
 ## `POST /v1/embeddings`
 
@@ -305,7 +312,9 @@ The `/internal/` endpoints have no authentication. Block them at your proxy; see
 ### `GET /.well-known/a2a-agent-catalog.json`
 
 Lists unexpired agents (filtered by [`access_policy.toml`](../configuration/access-policy.md) when
-enforcing) with `endpoint_url` and `card_url` rewritten to the gateway's own origin
+enforcing, and gated by `surface = "a2a"` [Service Extensions](../configuration/service-extensions.md)
+returning `403` on deny or `503` when unavailable) with `endpoint_url` and `card_url` rewritten to
+the gateway's own origin
 (`SYNAPSE_PUBLIC_URL`, or derived from the validated `Host` header and TLS listener scheme):
 
 ```json
@@ -325,14 +334,16 @@ enforcing) with `endpoint_url` and `card_url` rewritten to the gateway's own ori
 ### `GET /a2a/agents/{id}/.well-known/agent-card.json`
 
 Returns the agent's card with top-level `"url"` rewritten to `{gateway}/a2a/agents/{id}`, `403
-Forbidden` when denied by `access_policy.toml` (evaluated before registry lookup), or `404` with
+Forbidden` when denied by `access_policy.toml` or a Service Extension, `503 Service Unavailable`
+when a Service Extension fails under `on_error = "deny"`, or `404` with
 an empty body when unknown or expired.
 
 ### `GET /a2a/agents/{id}/resolve`
 
 Returns `{"id", "endpoint_url", "card_url", "card"}` for the agent with `endpoint_url`,
 `card_url`, and `card["url"]` rewritten to the gateway proxy URL, `403 Forbidden` when denied by
-`access_policy.toml`, or `404` with an empty body when unknown or expired.
+`access_policy.toml` or a Service Extension, `503 Service Unavailable` when a Service Extension
+fails under `on_error = "deny"`, or `404` with an empty body when unknown or expired.
 
 ### `POST /a2a/agents/{id}`
 
@@ -354,14 +365,15 @@ body limit, HTTP redirects disabled) and returns either a unary JSON response or
     single-request JSON-RPC 2.0 envelope (batch array, missing `"2.0"`, invalid
     `id`/`method`/`params`, or unknown top-level fields).
   - `413 Payload Too Large` + `-32600` when the request body exceeds `16 MiB`.
-  - `403 Forbidden` + `-32005` when `access_policy.toml` denies the caller access to `{id}`
-    (`"Access to A2A agent '<id>' denied by policy"`).
+  - `403 Forbidden` + `-32005` when `access_policy.toml` or a `surface = "a2a"` Service Extension
+    denies the caller access to `{id}`.
   - `404 Not Found` + `-32004` when the agent `id` is unknown or expired.
   - `400 Bad Request` (`x-synapse-guard: blocked`) + `-32001` on input policy block; `200 OK`
     (`x-synapse-guard: blocked`) + `-32001` on unary output block; terminal SSE `-32001` frame on
     streamed output block.
-  - `503 Service Unavailable` + `-32002` when a guardrail classifier is unavailable under
-    `on_error = "block"`.
+  - `503 Service Unavailable` + `-32002` when a guardrail Jev classifier or Google Cloud Model Armor
+    check fails under `on_error = "block"` (or as a terminal SSE `-32002` frame on streamed output),
+    or when a `surface = "a2a"` Service Extension fails under `on_error = "deny"`.
   - `502 Bad Gateway` + `-32003` when the upstream agent is unreachable, exceeds `16 MiB` (unary),
     or emits an SSE frame `> 4 MiB` (terminal `-32003` SSE frame).
 - Records `synapse_a2a_*` metrics and an `a2a_call` ledger row. See
@@ -403,7 +415,9 @@ Removes the server registration. Returns `204 No Content` whether or not `name` 
 
 ### `GET /mcp/servers` {#get-mcpservers}
 
-Lists unexpired MCP servers the caller is allowed to use under `access_policy.toml`, rewriting
+Lists unexpired MCP servers the caller is allowed to use under `access_policy.toml` (after running
+any `surface = "mcp"` [Service Extensions](../configuration/service-extensions.md), which return
+`403 Forbidden` on deny or `503 Service Unavailable` under `on_error = "deny"`), rewriting
 every `endpoint_url` to `{gateway}/mcp/{name}` (`SYNAPSE_PUBLIC_URL`, or validated `Host` + TLS
 listener scheme) without exposing upstream URLs, `policy`, or outbound `headers`:
 
@@ -438,9 +452,9 @@ above `16 MiB`, `400 Bad Request` on malformed `{server}` path segments or inval
   `CallToolResult` (`Text`, `EmbeddedResource`, `ResourceLink`, `structured_content`) in place
   under the server's `guardrails.toml` `policy` (default `"default"`).
 - **MCP JSON-RPC error codes:**
-  - `-32003`: RBAC denied (`"Access denied to MCP server '<server>'"` or `"Access denied for tool '<tool>' on MCP server '<server>'"`).
+  - `-32003`: RBAC or `surface = "mcp"` Service Extension denied access (`tools/list` or `tools/call`).
   - `-32001`: input arguments or tool output blocked by `guardrails.toml` (`data.type = "content_policy_violation"`).
-  - `-32002`: guardrail classifier unavailable under `on_error = "block"`.
+  - `-32002`: guardrail Jev classifier or Google Cloud Model Armor unavailable under `on_error = "block"`, or Service Extension unavailable under `on_error = "deny"`.
   - `-32004`: unknown or expired MCP server (`"Unknown or expired MCP server '<server>'"`).
   - `-32603`: upstream MCP server unavailable or timed out (`"upstream MCP server unavailable"`).
 - Records `synapse_mcp_*` and `synapse_rbac_decisions_total` metrics and writes `mcp_call` rows to

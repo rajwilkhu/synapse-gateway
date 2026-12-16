@@ -766,7 +766,6 @@ impl GuardEngine {
         }
 
         let snapshot = window.clone();
-        let text = snapshot.clone();
         let mut segments: Vec<Segment<'_>> = vec![vec![window]];
         let mut v = SegmentVerdict::default();
         let mut model_armor_error = false;
@@ -778,7 +777,7 @@ impl GuardEngine {
                 "output",
                 policy.mode,
                 ma,
-                &text,
+                &snapshot,
                 &mut segments,
                 &mut v,
             )

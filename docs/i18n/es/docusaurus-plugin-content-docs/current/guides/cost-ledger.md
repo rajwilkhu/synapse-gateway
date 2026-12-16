@@ -48,14 +48,14 @@ El gateway crea la tabla `usage_events` al arrancar, en SQLite y en Postgres:
 |---|---|
 | `id` | Id de la fila. |
 | `ts` | Cuándo terminó la petición, en UTC. SQLite lo guarda como texto RFC 3339. |
-| `tenant`, `workspace`, `user_id`, `thread_id`, `message_id` | Atribución a partir de los encabezados de la petición; consulta [Atribución por tenant](tenant-attribution.md). |
+| `tenant`, `workspace`, `user_id`, `thread_id`, `message_id` | Atribución a partir de los encabezados de la petición (o claims verificadas de autenticación, más cualquier enriquecimiento de `tenant` / `workspace` / `user` aplicado por una [Extensión de Servicio](../configuration/service-extensions.md#context-enrichment) con `allow_context_override = true` en las superficies de Modelos, MCP y A2A); consulta [Atribución por tenant](tenant-attribution.md). |
 | `route` | La ruta o el alias de embeddings al que llamó el cliente, `a2a:<id>` en llamadas A2A mediante proxy, o `mcp:<server>` en llamadas gobernadas a herramientas MCP. |
 | `provider`, `model` | El tramo que sirvió la petición, `a2a` / `<id>` para llamadas A2A, `mcp` / `<server>/<tool>` para llamadas a herramientas MCP, o `guard` / `typesafe` para las filas de guardrails. |
 | `lane` | `standard`, `native`, `jev`, `embedding`, `passthrough`, `a2a`, `mcp` o `guard`. |
 | `input_tokens`, `output_tokens` | Número de tokens informado por el proveedor. |
 | `cost_usd` | Coste calculado a partir de `pricing.toml`. Consulta [Precios](../configuration/pricing.md#how-cost-is-computed). |
 | `request_id` | El id de la petición, compartido por todas las filas que escribe una misma petición. |
-| `status` | `ok`, `denied` (para peticiones `a2a_call` y `mcp_call` denegadas por RBAC), `blocked` (para comprobaciones de guardrails, llamadas A2A y herramientas MCP bloqueadas), o `error` para streams, llamadas passthrough y errores upstream o RPC de MCP/A2A. |
+| `status` | `ok`, `denied` (para peticiones `a2a_call` y `mcp_call` denegadas por RBAC o por una [Extensión de Servicio](../configuration/service-extensions.md)), `blocked` (para comprobaciones de guardrails / Model Armor, llamadas A2A y herramientas MCP bloqueadas), o `error` para streams, llamadas passthrough, extensiones de servicio o guardrails no disponibles y errores upstream o RPC de MCP/A2A. |
 | `user_task_type`, `ai_task_type` | Clasificación de la tarea; consulta [Tipos de tarea de IA](tenant-attribution.md#ai-task-types). |
 
 ## Destinos {#sinks}

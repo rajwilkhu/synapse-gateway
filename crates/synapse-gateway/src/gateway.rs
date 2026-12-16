@@ -3884,7 +3884,14 @@ mod tests {
             items,
             vec![StreamItem::Delta("safe [SDP_MASKED] answer".into()), done(),]
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while store.entries().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for ledger entry"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(store.entries()[0].status, "ok");
     }
 
@@ -3966,7 +3973,14 @@ mod tests {
             matches!(&items[1], Err(LegError::GuardUnavailable { policy }) if policy == "p"),
             "{items:?}"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while store.entries().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for ledger entry"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(store.entries()[0].status, "error");
     }
 }
