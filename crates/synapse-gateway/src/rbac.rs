@@ -53,9 +53,66 @@ struct McpTargetConfig {
     tools: Vec<String>,
 }
 
+const MAX_SPIFFE_ID_LEN: usize = 2048;
+const MAX_SPIFFE_TRUST_DOMAIN_LEN: usize = 255;
+
+fn is_valid_spiffe_trust_domain(td: &str) -> bool {
+    !td.is_empty()
+        && td.len() <= MAX_SPIFFE_TRUST_DOMAIN_LEN
+        && td.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_')
+        })
+}
+
+fn is_valid_spiffe_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.ends_with('/')
+        && path.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        })
+}
+
+fn is_valid_spiffe_path_glob(path_glob: &str) -> bool {
+    !path_glob.is_empty()
+        && !path_glob.ends_with('/')
+        && path_glob.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'*'))
+        })
+}
+
+fn is_spiffe_like(candidate: &str) -> bool {
+    candidate
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"spiffe:"))
+}
+
+fn is_canonical_spiffe_id(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.len() > MAX_SPIFFE_ID_LEN {
+        return false;
+    }
+    let Some(rest) = candidate.strip_prefix("spiffe://") else {
+        return false;
+    };
+    match rest.split_once('/') {
+        None => is_valid_spiffe_trust_domain(rest),
+        Some((td, path)) => is_valid_spiffe_trust_domain(td) && is_valid_spiffe_path(path),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AgentPattern {
-    /// `"*"` — matches any non-empty `ctx.agent_id`.
+    /// `"*"` — matches any non-empty `ctx.agent_id` (canonical SPIFFE ID if `spiffe:`-prefixed).
     Any,
     /// `"spiffe://<trust-domain>"` — exact SPIFFE trust-domain root match.
     SpiffeExact(String),
@@ -76,6 +133,11 @@ impl AgentPattern {
         if trimmed == "*" {
             return Ok(Self::Any);
         }
+        if trimmed.len() > MAX_SPIFFE_ID_LEN {
+            anyhow::bail!(
+                "access policy rule {rule_label}: 'agents' pattern exceeds {MAX_SPIFFE_ID_LEN} bytes"
+            );
+        }
 
         let Some(rest) = trimmed.strip_prefix("spiffe://") else {
             anyhow::bail!(
@@ -83,13 +145,9 @@ impl AgentPattern {
             );
         };
 
-        let is_invalid_td_char = |c: char| {
-            c.is_whitespace() || c.is_control() || matches!(c, '*' | '/' | '?' | '#' | '@' | '\\')
-        };
-
         match rest.split_once('/') {
             None => {
-                if rest.is_empty() || rest.chars().any(is_invalid_td_char) {
+                if !is_valid_spiffe_trust_domain(rest) {
                     anyhow::bail!(
                         "access policy rule {rule_label}: invalid SPIFFE trust domain in 'agents' pattern '{trimmed}'"
                     );
@@ -97,16 +155,12 @@ impl AgentPattern {
                 Ok(Self::SpiffeExact(trimmed.to_string()))
             }
             Some((td, path_glob)) => {
-                if td.is_empty() || td.chars().any(is_invalid_td_char) {
+                if !is_valid_spiffe_trust_domain(td) {
                     anyhow::bail!(
                         "access policy rule {rule_label}: invalid SPIFFE trust domain in 'agents' pattern '{trimmed}'"
                     );
                 }
-                if path_glob.is_empty()
-                    || path_glob.chars().any(|c| {
-                        c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\')
-                    })
-                {
+                if !is_valid_spiffe_path_glob(path_glob) {
                     anyhow::bail!(
                         "access policy rule {rule_label}: invalid SPIFFE workload path glob in 'agents' pattern '{trimmed}'"
                     );
@@ -121,6 +175,9 @@ impl AgentPattern {
 
     fn matches(&self, candidate: &str) -> bool {
         if candidate.is_empty() {
+            return false;
+        }
+        if is_spiffe_like(candidate) && !is_canonical_spiffe_id(candidate) {
             return false;
         }
         match self {
@@ -232,7 +289,12 @@ impl AccessRule {
 
     fn matches_principal(&self, ctx: &RequestCtx, tenant: &str) -> bool {
         if let Some(ref agent_patterns) = self.agents {
-            let Some(agent_id) = ctx.agent_id.as_deref().filter(|s| !s.is_empty()) else {
+            let Some(agent_id) = ctx
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
                 return false;
             };
             if !agent_patterns.iter().any(|p| p.matches(agent_id)) {
@@ -241,13 +303,14 @@ impl AccessRule {
         }
 
         if let Some(ref tenant_patterns) = self.tenants {
+            let tenant = tenant.trim();
             if tenant.is_empty() || !tenant_patterns.iter().any(|p| glob_match(p, tenant)) {
                 return false;
             }
         }
 
         if let Some(ref user_patterns) = self.users {
-            let Some(user) = ctx.user.as_deref().filter(|s| !s.is_empty()) else {
+            let Some(user) = ctx.user.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 return false;
             };
             if !user_patterns.iter().any(|p| glob_match(p, user)) {
@@ -259,6 +322,7 @@ impl AccessRule {
             let has_scope = ctx
                 .scopes
                 .iter()
+                .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .any(|scope| scope_patterns.iter().any(|p| glob_match(p, scope)));
             if !has_scope {
@@ -406,31 +470,31 @@ impl AccessPolicy {
         let path = path.as_ref();
         match mode {
             AccessPolicyMode::Disabled => Ok(Self::permissive()),
-            AccessPolicyMode::Optional => {
-                if !path.exists() {
+            AccessPolicyMode::Optional => match std::fs::read_to_string(path) {
+                Ok(raw) => Self::from_toml_str(&raw)
+                    .with_context(|| format!("parsing access policy '{}'", path.display())),
+                Err(err) if is_truly_absent(path, &err) => {
                     tracing::info!(
                         path = %path.display(),
                         "access policy file not found; running with permissive RBAC policy"
                     );
-                    return Ok(Self::permissive());
+                    Ok(Self::permissive())
                 }
-                let raw = std::fs::read_to_string(path)
-                    .with_context(|| format!("reading access policy '{}'", path.display()))?;
-                Self::from_toml_str(&raw)
-                    .with_context(|| format!("parsing access policy '{}'", path.display()))
-            }
-            AccessPolicyMode::Required => {
-                if !path.exists() {
-                    anyhow::bail!(
-                        "access policy file '{}' not found; set SYNAPSE_ACCESS_POLICY_MODE=optional or disabled to run without an access policy",
-                        path.display()
-                    );
+                Err(err) => {
+                    Err(err).with_context(|| format!("reading access policy '{}'", path.display()))
                 }
-                let raw = std::fs::read_to_string(path)
-                    .with_context(|| format!("reading access policy '{}'", path.display()))?;
-                Self::from_toml_str(&raw)
-                    .with_context(|| format!("parsing access policy '{}'", path.display()))
-            }
+            },
+            AccessPolicyMode::Required => match std::fs::read_to_string(path) {
+                Ok(raw) => Self::from_toml_str(&raw)
+                    .with_context(|| format!("parsing access policy '{}'", path.display())),
+                Err(err) if is_truly_absent(path, &err) => anyhow::bail!(
+                    "access policy file '{}' not found; set SYNAPSE_ACCESS_POLICY_MODE=optional or disabled to run without an access policy",
+                    path.display()
+                ),
+                Err(err) => {
+                    Err(err).with_context(|| format!("reading access policy '{}'", path.display()))
+                }
+            },
         }
     }
 
@@ -449,7 +513,7 @@ impl AccessPolicy {
         if !self.enforcing {
             return true;
         }
-        if agent_id.is_empty() {
+        if agent_id.trim().is_empty() {
             return false;
         }
         let mut allowed = false;
@@ -478,7 +542,7 @@ impl AccessPolicy {
         if !self.enforcing {
             return true;
         }
-        if server.is_empty() || tool.is_empty() {
+        if server.trim().is_empty() || tool.trim().is_empty() {
             return false;
         }
         let mut allowed = false;
@@ -501,7 +565,7 @@ impl AccessPolicy {
         if !self.enforcing {
             return true;
         }
-        if server.is_empty() {
+        if server.trim().is_empty() {
             return false;
         }
         let mut allowed = false;
@@ -517,6 +581,14 @@ impl AccessPolicy {
         }
         allowed
     }
+}
+
+fn is_truly_absent(path: &Path, read_err: &std::io::Error) -> bool {
+    read_err.kind() == std::io::ErrorKind::NotFound
+        && matches!(
+            std::fs::symlink_metadata(path),
+            Err(ref meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
+        )
 }
 
 #[cfg(test)]
@@ -1039,5 +1111,221 @@ mod tests {
         let p_req_valid = AccessPolicy::load(AccessPolicyMode::Required, &valid).unwrap();
         assert!(p_req_valid.is_enforcing());
         assert!(p_req_valid.allows_a2a_agent(&RequestCtx::default(), "acme", "invoice-agent"));
+    }
+
+    #[test]
+    fn load_fails_closed_on_directory_dangling_symlink_and_permission_denied() {
+        let dir = TempDir::new().unwrap();
+
+        // Directory target must fail closed in both Optional and Required (never "not found").
+        let sub_dir = dir.path().join("policy_dir");
+        std::fs::create_dir(&sub_dir).unwrap();
+        assert!(AccessPolicy::load(AccessPolicyMode::Optional, &sub_dir).is_err());
+        let dir_req_err = AccessPolicy::load(AccessPolicyMode::Required, &sub_dir).unwrap_err();
+        assert!(
+            !dir_req_err.to_string().contains("not found"),
+            "directory error should report I/O failure, got: {dir_req_err:#}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            // Broken / dangling symlink (e.g. broken Kubernetes ConfigMap mount) MUST fail closed
+            // in Optional mode instead of silently degrading to permissive!
+            let dangling = dir.path().join("dangling_policy.toml");
+            symlink(dir.path().join("nonexistent_target.toml"), &dangling).unwrap();
+            assert!(
+                AccessPolicy::load(AccessPolicyMode::Optional, &dangling).is_err(),
+                "dangling symlink in Optional mode must fail closed"
+            );
+            let sym_req_err =
+                AccessPolicy::load(AccessPolicyMode::Required, &dangling).unwrap_err();
+            assert!(
+                !sym_req_err
+                    .to_string()
+                    .contains("set SYNAPSE_ACCESS_POLICY_MODE=optional"),
+                "dangling symlink in Required mode must report broken symlink / I/O error, got: {sym_req_err:#}"
+            );
+
+            // Unsearchable parent directory (`0o000` -> PermissionDenied) MUST fail closed.
+            let locked_dir = dir.path().join("locked");
+            std::fs::create_dir(&locked_dir).unwrap();
+            let locked_file = locked_dir.join("access_policy.toml");
+            std::fs::write(
+                &locked_file,
+                "[[rules]]\na2a_agents = [\"invoice-agent\"]\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Skip assertion only when running as root (uid 0 bypasses 0o000 DAC checks).
+            let perm_enforced = std::fs::read_to_string(&locked_file).is_err();
+            let opt_res = AccessPolicy::load(AccessPolicyMode::Optional, &locked_file);
+            let req_res = AccessPolicy::load(AccessPolicyMode::Required, &locked_file);
+
+            // Always restore 0o700 before assertions so TempDir cleans up cleanly.
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            if perm_enforced {
+                assert!(
+                    opt_res.is_err(),
+                    "PermissionDenied in Optional mode must fail closed"
+                );
+                let req_err = req_res.unwrap_err();
+                assert!(
+                    !req_err
+                        .to_string()
+                        .contains("set SYNAPSE_ACCESS_POLICY_MODE=optional"),
+                    "PermissionDenied in Required mode must surface I/O error, got: {req_err:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_spiffe_validation_prevents_malformed_ids_and_typos_from_evading_deny() {
+        let policy = AccessPolicy::from_toml_str(
+            r#"
+            [[rules]]
+            name = "allow-any-agent"
+            effect = "allow"
+            agents = ["*"]
+            a2a_agents = ["invoice-agent"]
+
+            [[rules]]
+            name = "deny-acme-spiffe"
+            effect = "deny"
+            agents = ["spiffe://acme/*"]
+            a2a_agents = ["invoice-agent"]
+            "#,
+        )
+        .unwrap();
+
+        // Non-SPIFFE workload identifiers (e.g. OIDC client_id / act.sub) match `agents = ["*"]`.
+        assert!(policy.allows_a2a_agent(
+            &ctx(Some("oidc-service-bot"), None, &[]),
+            "acme",
+            "invoice-agent"
+        ));
+        // Valid SPIFFE ID in another trust domain matches `allow = ["*"]`.
+        assert!(policy.allows_a2a_agent(
+            &ctx(Some("spiffe://partner.io/ns/fin/sa/bot"), None, &[]),
+            "acme",
+            "invoice-agent"
+        ));
+        // Valid SPIFFE ID in `acme` is caught by `deny = ["spiffe://acme/*"]`.
+        assert!(!policy.allows_a2a_agent(
+            &ctx(Some("spiffe://acme/ns/fin/sa/bot"), None, &[]),
+            "acme",
+            "invoice-agent"
+        ));
+
+        // Malformed `spiffe:` candidates MUST be rejected before matching `allow = ["*"]`!
+        for bad_candidate in [
+            "spiffe://acme/",
+            "spiffe://acme//ns/x",
+            "SPIFFE://acme/ns/x",
+            "Spiffe://partner.io/ns/x",
+            "spiffe://acme/ns/fin/sa/../hr/bot",
+            "spiffe://partner.io/ns/./bot",
+            "spiffe://partner.io:8443/ns/bot",
+            "spiffe://PARTNER.IO/ns/bot",
+            "spiffe:acme/ns/bot",
+        ] {
+            assert!(
+                !policy.allows_a2a_agent(
+                    &ctx(Some(bad_candidate), None, &[]),
+                    "acme",
+                    "invoice-agent"
+                ),
+                "malformed SPIFFE candidate '{bad_candidate}' must not match any rule"
+            );
+        }
+
+        // Parse-time rejection of non-canonical SPIFFE patterns in `agents = [...]`.
+        for bad_pattern in [
+            "spiffe://ACME.INTERNAL/ns/fin/*",
+            "spiffe://acme:8443/ns/fin/*",
+            "spiffe://acme//ns/fin/*",
+            "spiffe://acme/ns/fin/",
+            "spiffe://acme/ns/../hr/*",
+            "spiffe://acme/ns/./fin/*",
+        ] {
+            let raw = format!(
+                "[[rules]]\nagents = [\"{bad_pattern}\"]\na2a_agents = [\"invoice-agent\"]\n"
+            );
+            assert!(
+                AccessPolicy::from_toml_str(&raw).is_err(),
+                "non-canonical pattern '{bad_pattern}' should be rejected at parse time"
+            );
+        }
+    }
+
+    #[test]
+    fn principal_whitespace_is_trimmed_and_glob_match_handles_backtracking_wildcards() {
+        let policy = AccessPolicy::from_toml_str(
+            r#"
+            [[rules]]
+            agents = ["*"]
+            tenants = ["*"]
+            users = ["*"]
+            scopes = ["*"]
+            a2a_agents = ["invoice-agent"]
+            "#,
+        )
+        .unwrap();
+
+        // Whitespace-only values must NEVER satisfy `"*"`!
+        assert!(!policy.allows_a2a_agent(
+            &ctx(Some("   "), Some("alice"), &["read"]),
+            "acme",
+            "invoice-agent"
+        ));
+        assert!(!policy.allows_a2a_agent(
+            &ctx(Some("oidc-bot"), Some(" \t "), &["read"]),
+            "acme",
+            "invoice-agent"
+        ));
+        assert!(!policy.allows_a2a_agent(
+            &ctx(Some("oidc-bot"), Some("alice"), &["   ", "\t"]),
+            "acme",
+            "invoice-agent"
+        ));
+        assert!(!policy.allows_a2a_agent(
+            &ctx(Some("oidc-bot"), Some("alice"), &["read"]),
+            "   ",
+            "invoice-agent"
+        ));
+
+        // Surrounding whitespace on valid values is trimmed before matching.
+        let exact_policy = AccessPolicy::from_toml_str(
+            r#"
+            [[rules]]
+            agents = ["spiffe://prod.acme/ns/fin/sa/bot"]
+            tenants = ["acme"]
+            users = ["alice@acme.com"]
+            scopes = ["mcp:erp:read"]
+            a2a_agents = ["invoice-agent"]
+            "#,
+        )
+        .unwrap();
+        assert!(exact_policy.allows_a2a_agent(
+            &ctx(
+                Some(" spiffe://prod.acme/ns/fin/sa/bot "),
+                Some(" alice@acme.com "),
+                &[" mcp:erp:read "],
+            ),
+            " acme ",
+            "invoice-agent"
+        ));
+
+        // Linear-time wildcard backtracking cases on `glob_match`.
+        assert!(glob_match("*a*b", "axxbxxb"));
+        assert!(!glob_match("*a*b", "axxbxxc"));
+        assert!(glob_match("**get_**invoice**", "get_paid_invoice"));
+        assert!(glob_match("prefix*", "prefix"));
+        assert!(glob_match("prefix*", "prefix_suffix"));
+        assert!(!glob_match("prefix*", "pre_suffix"));
     }
 }
