@@ -133,6 +133,7 @@ pub struct ConfigOverlay {
     pub embed_routes: BTreeMap<String, EmbeddingEntry>,
     pub ai_task_types: BTreeMap<String, String>,
     pub guardrail_policies: BTreeMap<String, Policy>,
+    pub has_access_policy: bool,
     pub access_rules: Vec<AccessRuleConfig>,
     pub mcp_servers: BTreeMap<String, synapse_mcp::McpRegistration>,
     pub a2a_agents: BTreeMap<String, DeclarativeA2aEntry>,
@@ -665,10 +666,15 @@ fn build_candidate_inputs(
         cfg.guardrails.extend(overlay.guardrail_policies);
     }
 
-    let access_policy = AccessPolicy::from_file_and_extra_rules(
+    let overlay_access_rules = if overlay.has_access_policy || !overlay.access_rules.is_empty() {
+        Some(overlay.access_rules)
+    } else {
+        None
+    };
+    let access_policy = AccessPolicy::from_file_and_overlay(
         config.access_policy_mode,
         &config.access_policy_path,
-        overlay.access_rules,
+        overlay_access_rules,
     )?;
 
     let extensions = ExtensionChain::load_with_env(

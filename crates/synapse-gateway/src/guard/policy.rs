@@ -97,6 +97,7 @@ pub struct ModelArmorConfig {
 
 /// One `noul` question; a value at or above `threshold` is a match.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClassifierQuestion {
     pub instructions: String,
     pub threshold: f64,
@@ -106,6 +107,7 @@ pub struct ClassifierQuestion {
 
 /// A policy's classifier: Jev questions answered through `route`'s typesafe legs.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClassifierConfig {
     pub route: String,
     #[serde(default, alias = "onError")]
@@ -124,6 +126,7 @@ pub enum ScannerSpec {
 /// Table form of a scanner entry. Only the fields relevant to the named
 /// scanner are read; unknown combinations are rejected when the scanner is built.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DetailedScanner {
     #[serde(rename = "type")]
     pub kind: String,

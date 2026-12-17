@@ -12,6 +12,7 @@ use crate::routing::jev_router::{order_legs, EffortPolicy};
 pub const MAX_TIERS: usize = 10;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ChainLeg {
     pub provider: String,
     pub model: String,
@@ -53,6 +54,7 @@ struct RoutesFile {
 
 /// Decision settings of a `strategy = "jev"` route.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct JevRouterConfig {
     #[serde(default = "default_jev_model")]
     pub model: String,
@@ -81,6 +83,7 @@ fn default_reasoning_threshold() -> f64 {
 
 /// One difficulty level of a `jev` route; tiers are ordered easiest → hardest.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Tier {
     pub name: String,
     /// Task difficulty in words; sent to Jev as a Score level, so it must
@@ -477,18 +480,22 @@ fn route_kind(name: &str, entry: RouteEntry) -> anyhow::Result<(Vec<ChainLeg>, O
     match (
         entry.strategy.as_deref().unwrap_or("static"),
         entry.tiers.is_empty(),
+        entry.jev_router.is_some(),
         entry.legs,
     ) {
-        ("static", false, _) => bail!("route '{name}': tiers require strategy = \"jev\""),
-        ("static", true, Some(legs)) => Ok((legs, None)),
-        ("static", true, None) => bail!("route '{name}': missing field `legs`"),
-        ("jev", _, Some(legs)) if !legs.is_empty() => {
+        ("static", false, _, _) => bail!("route '{name}': tiers require strategy = \"jev\""),
+        ("static", true, true, _) => {
+            bail!("route '{name}': jev_router requires strategy = \"jev\"")
+        }
+        ("static", true, false, Some(legs)) => Ok((legs, None)),
+        ("static", true, false, None) => bail!("route '{name}': missing field `legs`"),
+        ("jev", _, _, Some(legs)) if !legs.is_empty() => {
             bail!("route '{name}': a jev route declares tiers, not legs")
         }
-        ("jev", true, _) => bail!("route '{name}': strategy = \"jev\" requires tiers"),
-        ("jev", false, _) => validate_jev_route(name, entry.jev_router, entry.tiers)
+        ("jev", true, _, _) => bail!("route '{name}': strategy = \"jev\" requires tiers"),
+        ("jev", false, _, _) => validate_jev_route(name, entry.jev_router, entry.tiers)
             .map(|r| (r.static_legs(), Some(r))),
-        (other, _, _) => {
+        (other, _, _, _) => {
             bail!("route '{name}': unknown strategy '{other}' (expected \"static\" or \"jev\")")
         }
     }

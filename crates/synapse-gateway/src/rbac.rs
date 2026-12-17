@@ -470,14 +470,26 @@ impl AccessPolicy {
         Self::from_file_and_extra_rules(mode, path, Vec::new())
     }
 
-    /// Load an [`AccessPolicy`] from `path` and merge `extra_rules` (e.g. from
-    /// Kubernetes `SynapseAccessPolicy` CRDs). When `mode != Disabled` and either
-    /// `path` exists or `!extra_rules.is_empty()`, builds an enforcing default-deny
-    /// policy over `file_rules + extra_rules`.
+    /// Load an [`AccessPolicy`] from `path` and merge `extra_rules`. When
+    /// `mode != Disabled` and either `path` exists or `!extra_rules.is_empty()`,
+    /// builds an enforcing default-deny policy over `file_rules + extra_rules`.
     pub fn from_file_and_extra_rules(
         mode: AccessPolicyMode,
         path: impl AsRef<Path>,
         extra_rules: Vec<AccessRuleConfig>,
+    ) -> anyhow::Result<Self> {
+        let overlay = (!extra_rules.is_empty()).then_some(extra_rules);
+        Self::from_file_and_overlay(mode, path, overlay)
+    }
+
+    /// Load an [`AccessPolicy`] from `path` and merge optional `overlay_rules`
+    /// (e.g. `Some(rules)` when one or more Kubernetes `SynapseAccessPolicy` CRDs
+    /// exist—even when `rules` is empty for default-deny lockdown—or `None` when
+    /// no `SynapseAccessPolicy` CRDs are present).
+    pub fn from_file_and_overlay(
+        mode: AccessPolicyMode,
+        path: impl AsRef<Path>,
+        overlay_rules: Option<Vec<AccessRuleConfig>>,
     ) -> anyhow::Result<Self> {
         if mode == AccessPolicyMode::Disabled {
             return Ok(Self::permissive());
@@ -497,24 +509,24 @@ impl AccessPolicy {
             }
         };
 
-        match (file_rules, extra_rules.is_empty(), mode) {
-            (None, true, AccessPolicyMode::Optional) => {
+        match (file_rules, overlay_rules, mode) {
+            (None, None, AccessPolicyMode::Optional) => {
                 tracing::info!(
                     path = %path.display(),
                     "access policy file not found; running with permissive RBAC policy"
                 );
                 Ok(Self::permissive())
             }
-            (None, true, AccessPolicyMode::Required) => anyhow::bail!(
+            (None, None, AccessPolicyMode::Required) => anyhow::bail!(
                 "access policy file '{}' not found; set SYNAPSE_ACCESS_POLICY_MODE=optional or disabled to run without an access policy",
                 path.display()
             ),
-            (None, true, AccessPolicyMode::Disabled) => Ok(Self::permissive()),
-            (maybe_file_rules, _, _) => {
+            (None, None, AccessPolicyMode::Disabled) => Ok(Self::permissive()),
+            (maybe_file_rules, maybe_overlay_rules, _) => {
                 let combined: Vec<AccessRuleConfig> = maybe_file_rules
                     .unwrap_or_default()
                     .into_iter()
-                    .chain(extra_rules)
+                    .chain(maybe_overlay_rules.unwrap_or_default())
                     .collect();
                 let mut rules = Vec::with_capacity(combined.len());
                 for (idx, rule_cfg) in combined.into_iter().enumerate() {

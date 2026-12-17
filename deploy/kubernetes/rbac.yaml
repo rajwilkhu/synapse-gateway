@@ -1,0 +1,72 @@
+# Least-privilege RBAC for synapse-gateway Kubernetes CRD controller.
+# Section 1: Single-namespace watch (default when SYNAPSE_K8S_NAMESPACE is unset or set to a namespace).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: synapse-gateway
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: synapse-gateway-crd-reader
+  namespace: default
+rules:
+  - apiGroups:
+      - synapse.sustentabilitas.io
+    resources:
+      - synapseroutes
+      - synapseguardrailpolicies
+      - synapseaccesspolicies
+      - synapsemcpservers
+      - synapsea2aagents
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: synapse-gateway-crd-reader
+  namespace: default
+subjects:
+  - kind: ServiceAccount
+    name: synapse-gateway
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: synapse-gateway-crd-reader
+---
+# Section 2: Cluster-wide watch (apply only when SYNAPSE_K8S_NAMESPACE=*).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: synapse-gateway-crd-reader
+rules:
+  - apiGroups:
+      - synapse.sustentabilitas.io
+    resources:
+      - synapseroutes
+      - synapseguardrailpolicies
+      - synapseaccesspolicies
+      - synapsemcpservers
+      - synapsea2aagents
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: synapse-gateway-crd-reader
+subjects:
+  - kind: ServiceAccount
+    name: synapse-gateway
+    namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: synapse-gateway-crd-reader
