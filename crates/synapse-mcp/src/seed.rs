@@ -54,7 +54,9 @@ pub fn parse_seed_toml_with_env(
     raw: &str,
     env: &HashMap<String, String>,
 ) -> anyhow::Result<McpSeedFile> {
-    let mut file: McpSeedFile = toml::from_str(raw).context("parsing mcp seed TOML")?;
+    let mut file: McpSeedFile = toml::from_str(raw).map_err(|err| {
+        anyhow::anyhow!("parsing mcp seed TOML: {}", sanitize_toml_error(raw, &err))
+    })?;
     let mut seen_names = HashSet::with_capacity(file.mcp_servers.len());
 
     for server in &mut file.mcp_servers {
@@ -181,6 +183,49 @@ pub fn seed_from_path_with_env(
 pub fn seed_from_path(registry: &McpRegistry, path: impl AsRef<Path>) -> anyhow::Result<()> {
     let env: HashMap<String, String> = std::env::vars().collect();
     seed_from_path_with_env(registry, path, &env)
+}
+
+fn sanitize_toml_error(raw: &str, err: &toml::de::Error) -> String {
+    let msg = redact_serde_string_values(err.message());
+    match err.span() {
+        Some(span) => {
+            let byte_idx = span.start.min(raw.len());
+            let prefix = raw.get(..byte_idx).unwrap_or_default();
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let col = match prefix.rfind('\n') {
+                Some(pos) => prefix.get(pos + 1..).unwrap_or_default().chars().count() + 1,
+                None => prefix.chars().count() + 1,
+            };
+            format!("line {line}, column {col}: {msg}")
+        }
+        None => msg,
+    }
+}
+
+fn redact_serde_string_values(msg: &str) -> String {
+    const MARKER: &str = "string \"";
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(idx) = rest.find(MARKER) {
+        out.push_str(&rest[..idx]);
+        out.push_str("string \"[REDACTED]\"");
+        let after = &rest[idx + MARKER.len()..];
+        let mut escaped = false;
+        let mut end_offset = after.len();
+        for (i, ch) in after.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end_offset = i + 1;
+                break;
+            }
+        }
+        rest = &after[end_offset..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_valid_env_var_name(name: &str) -> bool {
@@ -517,5 +562,34 @@ headers = { Authorization = "Bearer ${ERP_TOKEN}" }
         assert_eq!(expanded["X-Lit"], "${KEEP}");
 
         assert!(expand_headers_with_env(&raw, &HashMap::new(), "k8s-mcp").is_err());
+    }
+
+    #[test]
+    fn parse_seed_toml_error_never_echoes_secret_source_lines_or_values() {
+        let secret = "sk-super-secret-xyz";
+        let syntax_err_toml = format!(
+            "[[mcp_servers]]\nname = \"erp\"\nurl = \"https://erp.internal/mcp\"\nheaders = {{ Authorization = \"Bearer {secret}\", broken = }}\n"
+        );
+        let err1 = format!(
+            "{:#}",
+            parse_seed_toml_with_env(&syntax_err_toml, &HashMap::new()).unwrap_err()
+        );
+        assert!(
+            !err1.contains(secret),
+            "syntax error leaked secret header line: {err1}"
+        );
+        assert!(err1.contains("line 4"), "expected line number in: {err1}");
+
+        let wrong_type_toml = format!(
+            "[[mcp_servers]]\nname = \"erp\"\nurl = \"https://erp.internal/mcp\"\nheaders = \"Bearer {secret}\"\n"
+        );
+        let err2 = format!(
+            "{:#}",
+            parse_seed_toml_with_env(&wrong_type_toml, &HashMap::new()).unwrap_err()
+        );
+        assert!(
+            !err2.contains(secret),
+            "type error leaked secret string value: {err2}"
+        );
     }
 }

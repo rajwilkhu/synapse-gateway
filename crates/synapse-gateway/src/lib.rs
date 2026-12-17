@@ -20,6 +20,8 @@ pub mod observability;
 pub mod pricing;
 pub mod providers;
 pub mod rbac;
+#[cfg(feature = "server")]
+pub mod reload;
 pub mod resilience;
 mod route_planner;
 pub mod routing;

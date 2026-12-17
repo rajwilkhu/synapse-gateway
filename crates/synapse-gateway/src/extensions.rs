@@ -450,8 +450,12 @@ impl ExtensionChain {
         raw: &str,
         env: &HashMap<String, String>,
     ) -> anyhow::Result<Self> {
-        let parsed: ExtensionsFile =
-            toml::from_str(raw).context("invalid service extensions TOML syntax")?;
+        let parsed: ExtensionsFile = toml::from_str(raw).map_err(|err| {
+            anyhow::anyhow!(
+                "invalid service extensions TOML syntax: {}",
+                sanitize_toml_error(raw, &err)
+            )
+        })?;
         let mut extensions = Vec::with_capacity(parsed.extensions.len());
         let mut seen_names = HashSet::with_capacity(parsed.extensions.len());
         let mut active_surfaces = 0u8;
@@ -1165,6 +1169,49 @@ fn expand_header_value(
     }
     out.push_str(rest);
     Ok(out)
+}
+
+fn sanitize_toml_error(raw: &str, err: &toml::de::Error) -> String {
+    let msg = redact_serde_string_values(err.message());
+    match err.span() {
+        Some(span) => {
+            let byte_idx = span.start.min(raw.len());
+            let prefix = raw.get(..byte_idx).unwrap_or_default();
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let col = match prefix.rfind('\n') {
+                Some(pos) => prefix.get(pos + 1..).unwrap_or_default().chars().count() + 1,
+                None => prefix.chars().count() + 1,
+            };
+            format!("line {line}, column {col}: {msg}")
+        }
+        None => msg,
+    }
+}
+
+fn redact_serde_string_values(msg: &str) -> String {
+    const MARKER: &str = "string \"";
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(idx) = rest.find(MARKER) {
+        out.push_str(&rest[..idx]);
+        out.push_str("string \"[REDACTED]\"");
+        let after = &rest[idx + MARKER.len()..];
+        let mut escaped = false;
+        let mut end_offset = after.len();
+        for (i, ch) in after.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end_offset = i + 1;
+                break;
+            }
+        }
+        rest = &after[end_offset..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_truly_absent(path: &Path, read_err: &std::io::Error) -> bool {

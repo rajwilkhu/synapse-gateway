@@ -154,11 +154,40 @@ impl GatewaySnapshot {
     }
 }
 
-type ModelArmorAuthTuple = (
+pub(crate) type ModelArmorAuthTuple = (
     Arc<crate::providers::vertex_auth::VertexAuth>,
     Option<String>,
     Option<String>,
 );
+
+pub(crate) fn build_guard_engine(
+    guardrails: Option<&crate::guard::GuardrailsConfig>,
+    routes: &RouteTable,
+    jev_native: Option<&JevNativeProvider>,
+    model_armor_auth: Option<&ModelArmorAuthTuple>,
+    vertex_native: Option<&VertexNativeProvider>,
+    metrics: Arc<GatewayMetrics>,
+) -> anyhow::Result<GuardEngine> {
+    let Some(cfg) = guardrails else {
+        return Ok(GuardEngine::empty().with_metrics(metrics));
+    };
+    let (ma_auth, ma_project, ma_location) = match model_armor_auth {
+        Some((auth, proj, loc)) => (Some(auth.clone()), proj.as_deref(), loc.as_deref()),
+        None => match vertex_native {
+            Some(v) => (
+                Some(v.auth().clone()),
+                Some(v.project()),
+                Some(v.location()).filter(|l| !l.eq_ignore_ascii_case("global")),
+            ),
+            None => (None, None, None),
+        },
+    };
+    crate::guard::validate_policy_keys(cfg, routes)?;
+    Ok(GuardEngine::from_config(cfg)?
+        .with_classifiers(cfg, routes, jev_native)?
+        .with_model_armor(cfg, ma_auth, ma_project, ma_location)?
+        .with_metrics(metrics))
+}
 
 /// Embeddable gateway handle. Construct with [`Gateway::builder`].
 #[derive(Clone)]
@@ -1570,25 +1599,14 @@ impl GatewayBuilder {
             (Some(_), Some(_)) => {
                 anyhow::bail!("Gateway: set either guard or guardrails, not both")
             }
-            (Some(cfg), None) => {
-                let (ma_auth, ma_project, ma_location) = match &self.model_armor_auth {
-                    Some((auth, proj, loc)) => {
-                        (Some(auth.clone()), proj.as_deref(), loc.as_deref())
-                    }
-                    None => match &self.vertex_native {
-                        Some(v) => (
-                            Some(v.auth().clone()),
-                            Some(v.project()),
-                            Some(v.location()).filter(|l| !l.eq_ignore_ascii_case("global")),
-                        ),
-                        None => (None, None, None),
-                    },
-                };
-                crate::guard::validate_policy_keys(cfg, &routes)?;
-                GuardEngine::from_config(cfg)?
-                    .with_classifiers(cfg, &routes, self.jev_native.as_ref())?
-                    .with_model_armor(cfg, ma_auth, ma_project, ma_location)?
-            }
+            (Some(cfg), None) => build_guard_engine(
+                Some(cfg),
+                &routes,
+                self.jev_native.as_ref(),
+                self.model_armor_auth.as_ref(),
+                self.vertex_native.as_ref(),
+                metrics.clone(),
+            )?,
             (None, Some(g)) => {
                 if let Some(policy) = g.unwired_classifier() {
                     anyhow::bail!(
@@ -1600,9 +1618,9 @@ impl GatewayBuilder {
                         "policy '{policy}': its model_armor is not wired; use GatewayBuilder::guardrails"
                     );
                 }
-                g
+                g.with_metrics(metrics.clone())
             }
-            (None, None) => GuardEngine::empty(),
+            (None, None) => build_guard_engine(None, &routes, None, None, None, metrics.clone())?,
         };
         let snapshot = GatewaySnapshot::new(GatewaySnapshotParts {
             routes: Arc::new(routes),
@@ -1617,7 +1635,7 @@ impl GatewayBuilder {
             ),
             embed_routes: Arc::new(self.embed_routes.unwrap_or_default()),
             embedders: self.embedders.unwrap_or_default(),
-            guard: Arc::new(guard.with_metrics(metrics.clone())),
+            guard: Arc::new(guard),
             ai_task_types: Arc::new(self.ai_task_types.unwrap_or_default()),
             harnesses: Arc::new(self.harnesses.unwrap_or_default()),
             access_policy: self

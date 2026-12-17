@@ -167,7 +167,7 @@ pub fn escalation_order(len: usize, start: usize) -> Vec<usize> {
     (start..len).chain((0..start).rev()).collect()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RouteTable {
     /// Every route's legs; a `jev` route's in static order.
     routes: HashMap<String, Vec<ChainLeg>>,

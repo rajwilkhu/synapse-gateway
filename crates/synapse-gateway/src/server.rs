@@ -134,6 +134,26 @@ pub fn apps_with_registries(
     shared_admin: bool,
     auth: GatewayAuth,
 ) -> (Router, Option<Router>) {
+    apps_with_reload(
+        gateway,
+        a2a_registry,
+        mcp_registry,
+        None,
+        shared_admin,
+        auth,
+    )
+}
+
+/// Like [`apps_with_registries`], additionally mounting `/internal/reload` and
+/// `/internal/reload/status` on the admin surface when `reload` is `Some`.
+pub fn apps_with_reload(
+    gateway: Arc<Gateway>,
+    a2a_registry: Arc<synapse_a2a::A2aRegistry>,
+    mcp_registry: Arc<synapse_mcp::McpRegistry>,
+    reload: Option<Arc<crate::reload::ReloadCoordinator>>,
+    shared_admin: bool,
+    auth: GatewayAuth,
+) -> (Router, Option<Router>) {
     let a2a_discovery = synapse_a2a::a2a_public_router_with_options(
         a2a_registry.clone(),
         synapse_a2a::A2aPublicOptions {
@@ -163,8 +183,11 @@ pub fn apps_with_registries(
         ));
 
     let api = router_with_auth(gateway, auth.clone()).merge(agent_and_mcp_surface);
-    let admin = synapse_a2a::a2a_admin_router(a2a_registry)
+    let mut admin = synapse_a2a::a2a_admin_router(a2a_registry)
         .merge(synapse_mcp::mcp_admin_router(mcp_registry));
+    if let Some(coordinator) = reload {
+        admin = admin.merge(crate::reload::reload_admin_router(coordinator));
+    }
     if shared_admin {
         let protected_admin =
             admin.layer(axum::middleware::from_fn_with_state(auth, auth_middleware));
