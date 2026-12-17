@@ -2,12 +2,13 @@
 //! by a background writer; on a full channel we drop + count, never block.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::telemetry::GatewayMetrics;
 
@@ -80,10 +81,16 @@ impl LedgerStore for NoopLedger {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
+enum LedgerCommand {
+    Entry(UsageEntry),
+    Flush(oneshot::Sender<()>),
+}
+
 /// Fire-and-forget handle. Cloneable; the hot path calls `enqueue`.
 #[derive(Clone)]
 pub struct LedgerHandle {
-    tx: mpsc::Sender<UsageEntry>,
+    tx: mpsc::Sender<LedgerCommand>,
     metrics: Arc<GatewayMetrics>,
 }
 
@@ -100,18 +107,25 @@ impl LedgerHandle {
         capacity: usize,
         metrics: Arc<GatewayMetrics>,
     ) -> Self {
-        let (tx, mut rx) = mpsc::channel::<UsageEntry>(capacity);
+        let (tx, mut rx) = mpsc::channel::<LedgerCommand>(capacity);
         let writer_metrics = metrics.clone();
         tokio::spawn(async move {
-            while let Some(entry) = rx.recv().await {
-                if let Err(e) = store.record(&entry).await {
-                    tracing::warn!(
-                        error = %e,
-                        tenant = %entry.tenant,
-                        request_id = %entry.request_id,
-                        "ledger write failed"
-                    );
-                    writer_metrics.ledger_error("writer");
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    LedgerCommand::Entry(entry) => {
+                        if let Err(e) = store.record(&entry).await {
+                            tracing::warn!(
+                                error = %e,
+                                tenant = %entry.tenant,
+                                request_id = %entry.request_id,
+                                "ledger write failed"
+                            );
+                            writer_metrics.ledger_error("writer");
+                        }
+                    }
+                    LedgerCommand::Flush(ack_tx) => {
+                        let _ = ack_tx.send(());
+                    }
                 }
             }
             tracing::warn!("ledger background writer stopped");
@@ -121,9 +135,22 @@ impl LedgerHandle {
 
     /// Non-blocking enqueue. Never awaits the write; drops + counts on full.
     pub fn enqueue(&self, entry: UsageEntry) {
-        if self.tx.try_send(entry).is_err() {
+        if self.tx.try_send(LedgerCommand::Entry(entry)).is_err() {
             self.metrics.ledger_dropped();
         }
+    }
+
+    /// Deterministically flush every usage entry queued ahead of this barrier on
+    /// the FIFO writer channel within `timeout`. Returns `true` once acknowledged
+    /// by the writer (even if cloned [`LedgerHandle`]s remain alive) and `false`
+    /// if `timeout` elapses or the writer has stopped.
+    pub async fn shutdown(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, async {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            self.tx.send(LedgerCommand::Flush(ack_tx)).await.is_ok() && ack_rx.await.is_ok()
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -330,6 +357,55 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .unwrap();
         assert!(dropped >= 1, "expected at least one drop, got {dropped}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_all_queued_entries_with_cloned_handle_and_times_out_when_blocked() {
+        struct DelayedLedger {
+            delay: Duration,
+            recorded: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl LedgerStore for DelayedLedger {
+            async fn record(&self, e: &UsageEntry) -> Result<(), LedgerError> {
+                tokio::time::sleep(self.delay).await;
+                self.recorded.lock().push(e.request_id.clone());
+                Ok(())
+            }
+        }
+
+        let slow_store = Arc::new(DelayedLedger {
+            delay: Duration::from_millis(2),
+            recorded: Mutex::new(Vec::new()),
+        });
+        let handle = LedgerHandle::spawn(slow_store.clone() as Arc<dyn LedgerStore>, 128);
+        let lingering_clone = handle.clone();
+
+        for idx in 0..50 {
+            let mut e = entry();
+            e.request_id = format!("req-{idx}");
+            handle.enqueue(e);
+        }
+
+        assert!(handle.shutdown(Duration::from_secs(5)).await);
+        let ids = slow_store.recorded.lock().clone();
+        assert_eq!(ids.len(), 50);
+        assert_eq!(ids.first().map(String::as_str), Some("req-0"));
+        assert_eq!(ids.last().map(String::as_str), Some("req-49"));
+        // Verify `lingering_clone` stayed alive across `shutdown`.
+        lingering_clone.enqueue(entry());
+        assert!(lingering_clone.shutdown(Duration::from_secs(5)).await);
+        assert_eq!(slow_store.recorded.lock().len(), 51);
+
+        // Verify `shutdown` returns `false` cleanly when `timeout` is shorter than a blocked store.
+        let blocked_store = Arc::new(DelayedLedger {
+            delay: Duration::from_secs(10),
+            recorded: Mutex::new(Vec::new()),
+        });
+        let blocked_handle = LedgerHandle::spawn(blocked_store as Arc<dyn LedgerStore>, 16);
+        blocked_handle.enqueue(entry());
+        assert!(!blocked_handle.shutdown(Duration::from_millis(25)).await);
     }
 
     #[cfg(feature = "server")]
