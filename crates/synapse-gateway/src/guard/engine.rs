@@ -153,6 +153,14 @@ impl GuardEngine {
         Self::default()
     }
 
+    pub fn len(&self) -> usize {
+        self.policies.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.policies.is_empty()
+    }
+
     /// Compile every policy in `cfg` into a pipeline. Errors on unknown
     /// scanner names, bad params, one scanner given two actions, or a policy
     /// key `validate_policy_keys` rejects without a route table.

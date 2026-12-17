@@ -6,8 +6,8 @@
 //! testable. No lock is ever held across an `.await` — all operations
 //! here are synchronous by construction.
 
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer};
@@ -45,6 +45,13 @@ where
     Option::<String>::deserialize(deserializer).map(normalize_policy)
 }
 
+/// Origin of an A2A agent registration in [`A2aRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrationSource {
+    Runtime,
+    Declarative,
+}
+
 /// A single registered A2A agent, including its agent-card JSON.
 #[derive(Debug, Clone)]
 pub struct RegisteredA2aAgent {
@@ -56,6 +63,7 @@ pub struct RegisteredA2aAgent {
     pub tags: Vec<String>,
     pub card: Value,
     pub policy: Option<String>,
+    pub source: RegistrationSource,
     expires_at: Option<Instant>,
 }
 
@@ -89,10 +97,18 @@ impl A2aRegistry {
     /// Insert-only registration. Returns `true` if inserted, `false` if `id`
     /// is invalid or already present (existing entry is left unchanged).
     pub fn try_register(&self, reg: A2aRegistration) -> bool {
+        self.try_register_with_source(reg, RegistrationSource::Runtime)
+    }
+
+    pub(crate) fn try_register_with_source(
+        &self,
+        reg: A2aRegistration,
+        source: RegistrationSource,
+    ) -> bool {
         if !is_valid_agent_id(&reg.id) {
             return false;
         }
-        let mut guard = self.inner.write().unwrap();
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         if guard.contains_key(&reg.id) {
             return false;
         }
@@ -108,15 +124,54 @@ impl A2aRegistry {
                 tags: reg.tags,
                 card: reg.card,
                 policy: normalize_policy(reg.policy),
+                source,
                 expires_at: expiry_from_ttl(reg.ttl),
             },
         );
         true
     }
 
+    /// Reconcile declarative A2A registrations atomically under a single write lock:
+    /// - Filters `desired` to valid agent IDs (`is_valid_agent_id`).
+    /// - Removes any existing `Declarative` entry whose ID is absent from `desired`.
+    /// - Inserts or replaces every entry in `desired` with `RegistrationSource::Declarative`.
+    /// - Leaves all other `RegistrationSource::Runtime` entries untouched.
+    pub fn reconcile_declarative(&self, desired: Vec<A2aRegistration>) {
+        let valid: Vec<A2aRegistration> = desired
+            .into_iter()
+            .filter(|reg| is_valid_agent_id(&reg.id))
+            .collect();
+        let desired_ids: HashSet<&str> = valid.iter().map(|r| r.id.as_str()).collect();
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|id, existing| {
+            existing.source != RegistrationSource::Declarative || desired_ids.contains(id.as_str())
+        });
+        for reg in valid {
+            let id = reg.id.clone();
+            guard.insert(
+                id,
+                RegisteredA2aAgent {
+                    id: reg.id,
+                    name: reg.name,
+                    description: reg.description,
+                    endpoint_url: reg.endpoint_url,
+                    card_url: reg.card_url,
+                    tags: reg.tags,
+                    card: reg.card,
+                    policy: normalize_policy(reg.policy),
+                    source: RegistrationSource::Declarative,
+                    expires_at: expiry_from_ttl(reg.ttl),
+                },
+            );
+        }
+    }
+
     /// Remove an agent by id. No-op if absent.
     pub fn deregister(&self, id: &str) {
-        self.inner.write().unwrap().remove(id);
+        self.inner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
     }
 
     /// Resolve an agent by id if present and unexpired. An expired entry
@@ -127,7 +182,7 @@ impl A2aRegistry {
 
     /// Test seam: resolve as of `now` instead of `Instant::now()`.
     pub fn resolve_at(&self, id: &str, now: Instant) -> Option<RegisteredA2aAgent> {
-        let mut guard = self.inner.write().unwrap();
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         match guard.get(id) {
             Some(entry) if is_expired(entry, now) => {
                 guard.remove(id);
@@ -145,7 +200,7 @@ impl A2aRegistry {
 
     /// Test seam: list as of `now` instead of `Instant::now()`.
     pub fn list_at(&self, now: Instant) -> Vec<RegisteredA2aAgent> {
-        let mut guard = self.inner.write().unwrap();
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         guard.retain(|_, agent| !is_expired(agent, now));
         guard.values().cloned().collect()
     }
@@ -159,7 +214,7 @@ impl Default for A2aRegistry {
 
 /// Convert an optional TTL into an absolute `expires_at` instant.
 fn expiry_from_ttl(ttl: Option<Duration>) -> Option<Instant> {
-    ttl.map(|d| Instant::now() + d)
+    ttl.and_then(|d| Instant::now().checked_add(d))
 }
 
 fn is_expired(agent: &RegisteredA2aAgent, now: Instant) -> bool {
@@ -326,5 +381,92 @@ mod tests {
         for good_id in ["ghg-emissions", "agent_v1.2", &"a".repeat(128)] {
             assert!(is_valid_agent_id(good_id), "expected valid id {good_id:?}");
         }
+    }
+
+    #[test]
+    fn reconcile_declarative_preserves_runtime_replaces_declared_and_prunes_stale() {
+        let r = A2aRegistry::new();
+        register_sample(&r, "runtime-keep", "http://runtime/keep", None);
+        register_sample(&r, "shared-id", "http://runtime/old", None);
+        assert_eq!(
+            r.resolve("runtime-keep").unwrap().source,
+            RegistrationSource::Runtime
+        );
+
+        // First declarative reconcile: claims `shared-id`, adds `decl-a` and `decl-b`,
+        // ignores invalid id `../bad`, and leaves `runtime-keep` untouched.
+        r.reconcile_declarative(vec![
+            A2aRegistration {
+                id: "shared-id".into(),
+                name: "Shared Declarative".into(),
+                description: "d".into(),
+                endpoint_url: "http://declarative/shared-v1".into(),
+                card_url: "http://declarative/shared/card.json".into(),
+                tags: vec!["v1".into()],
+                card: serde_json::json!({"v": 1}),
+                ttl: None,
+                policy: Some("  strict-a2a  ".into()),
+            },
+            A2aRegistration {
+                id: "decl-a".into(),
+                name: "Decl A".into(),
+                description: "d".into(),
+                endpoint_url: "http://declarative/a-v1".into(),
+                card_url: "http://declarative/a/card.json".into(),
+                tags: vec![],
+                card: serde_json::json!({}),
+                ttl: None,
+                policy: None,
+            },
+            A2aRegistration {
+                id: "../bad".into(),
+                name: "Bad".into(),
+                description: "d".into(),
+                endpoint_url: "http://declarative/bad".into(),
+                card_url: "http://declarative/bad/card.json".into(),
+                tags: vec![],
+                card: serde_json::json!({}),
+                ttl: None,
+                policy: None,
+            },
+        ]);
+
+        let runtime_keep = r.resolve("runtime-keep").unwrap();
+        assert_eq!(runtime_keep.source, RegistrationSource::Runtime);
+        assert_eq!(runtime_keep.endpoint_url, "http://runtime/keep");
+
+        let shared = r.resolve("shared-id").unwrap();
+        assert_eq!(shared.source, RegistrationSource::Declarative);
+        assert_eq!(shared.endpoint_url, "http://declarative/shared-v1");
+        assert_eq!(shared.policy.as_deref(), Some("strict-a2a"));
+
+        assert_eq!(
+            r.resolve("decl-a").unwrap().source,
+            RegistrationSource::Declarative
+        );
+        assert!(r.resolve("../bad").is_none());
+
+        // Second declarative reconcile: updates `decl-a`, drops `shared-id` (was Declarative),
+        // and still preserves `runtime-keep`!
+        r.reconcile_declarative(vec![A2aRegistration {
+            id: "decl-a".into(),
+            name: "Decl A v2".into(),
+            description: "d".into(),
+            endpoint_url: "http://declarative/a-v2".into(),
+            card_url: "http://declarative/a/card.json".into(),
+            tags: vec![],
+            card: serde_json::json!({"v": 2}),
+            ttl: None,
+            policy: None,
+        }]);
+
+        assert!(r.resolve("shared-id").is_none());
+        let decl_a = r.resolve("decl-a").unwrap();
+        assert_eq!(decl_a.endpoint_url, "http://declarative/a-v2");
+        assert_eq!(decl_a.source, RegistrationSource::Declarative);
+        assert_eq!(
+            r.resolve("runtime-keep").unwrap().endpoint_url,
+            "http://runtime/keep"
+        );
     }
 }

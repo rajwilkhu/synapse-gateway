@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tap::{Pipe, Tap, TapFallible};
 
 use crate::error::{GatewayError, LegFailure};
-use crate::gateway::{Gateway, RequestCtx};
+use crate::gateway::{Gateway, GatewaySnapshot, RequestCtx};
 use crate::jev_native::JevNativeProvider;
 use crate::ledger::UsageEntry;
 use crate::routing::effort::Effort;
@@ -209,6 +209,7 @@ impl Gateway {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn plan_harness_route(
         &self,
+        snap: &GatewaySnapshot,
         route_alias: &str,
         harness_cfg: &ConfiguredHarness,
         req: &UhpCreateRequest,
@@ -217,11 +218,11 @@ impl Gateway {
         session_id: &str,
         response_id: &str,
     ) -> Result<HarnessRoutePlan, GatewayError> {
-        let static_legs = self
+        let static_legs = snap
             .harnesses
             .static_legs(route_alias)
             .ok_or_else(|| GatewayError::UnknownModel(route_alias.to_string()))?;
-        let jev_route = self.harnesses.jev_route(route_alias);
+        let jev_route = snap.harnesses.jev_route(route_alias);
         let mode = jev_router::resolve_mode(jev_route.is_some(), req.routing_strategy.as_deref())
             .map_err(GatewayError::BadRequest)?;
         let reqs = self.extract_requirements(req, harness_cfg, prior_session);
@@ -229,6 +230,7 @@ impl Gateway {
         match (mode, jev_route) {
             (RoutingMode::Jev | RoutingMode::StaticOverride, Some(route)) => {
                 self.plan_jev_harness(
+                    snap,
                     route_alias,
                     harness_cfg,
                     req,
@@ -338,6 +340,7 @@ impl Gateway {
     #[allow(clippy::too_many_arguments)]
     async fn plan_jev_harness(
         &self,
+        snap: &GatewaySnapshot,
         route_alias: &str,
         harness_cfg: &ConfiguredHarness,
         req: &UhpCreateRequest,
@@ -349,7 +352,7 @@ impl Gateway {
         route: &HarnessJevRoute,
         mode: RoutingMode,
     ) -> Result<HarnessRoutePlan, GatewayError> {
-        let grid = eligible_grid(route, self.harnesses.bases(), reqs).ok_or_else(|| {
+        let grid = eligible_grid(route, snap.harnesses.bases(), reqs).ok_or_else(|| {
             if let Some(m) = &reqs.client_model {
                 GatewayError::ModelUnavailable(format!(
                     "model '{m}' is not available on harness route '{route_alias}' for the required capabilities"
@@ -379,6 +382,7 @@ impl Gateway {
             ),
             _ => {
                 self.decide_harness_2d(
+                    snap,
                     route_alias,
                     harness_cfg,
                     req,
@@ -453,6 +457,7 @@ impl Gateway {
     #[allow(clippy::too_many_arguments)]
     async fn decide_harness_2d(
         &self,
+        snap: &GatewaySnapshot,
         route_alias: &str,
         harness_cfg: &ConfiguredHarness,
         req: &UhpCreateRequest,
@@ -537,7 +542,7 @@ impl Gateway {
             let tier_name = route.tiers[selection.tier].name.as_str();
             let composite_tier = format!("{prof_name}/{base_name}/{tier_name}");
 
-            let attr = self.attribution_of(ctx, route_alias);
+            let attr = Self::attribution_of_snap(snap, ctx, route_alias);
             self.ledger.enqueue(UsageEntry {
                 ts: Utc::now(),
                 tenant: self.tenant_of(ctx).to_string(),
@@ -551,7 +556,7 @@ impl Gateway {
                 lane: "jev".into(),
                 input_tokens: d.input_tokens,
                 output_tokens: d.output_tokens,
-                cost_usd: self.pricing.cost_usd(
+                cost_usd: snap.pricing.cost_usd(
                     "typesafe",
                     &route.router.model,
                     d.input_tokens,
@@ -581,6 +586,16 @@ impl Gateway {
         req: UhpCreateRequest,
         ctx: &RequestCtx,
     ) -> Result<(Value, HarnessRoutingReport), GatewayError> {
+        let snap = self.snapshot();
+        self.uhp_response_with_snapshot(&snap, req, ctx).await
+    }
+
+    pub(crate) async fn uhp_response_with_snapshot(
+        &self,
+        snap: &GatewaySnapshot,
+        req: UhpCreateRequest,
+        ctx: &RequestCtx,
+    ) -> Result<(Value, HarnessRoutingReport), GatewayError> {
         let prior = match req.previous_response_id.as_deref() {
             Some(prev_id) => Some(self.uhp_sessions.get_response(prev_id).ok_or_else(|| {
                 GatewayError::BadRequest(format!("unknown previous_response_id '{prev_id}'"))
@@ -597,7 +612,7 @@ impl Gateway {
             }
             (Some(requested), _) => requested.to_string(),
             (None, Some(prev)) => prev.session.harness_id.clone(),
-            (None, None) => self
+            (None, None) => snap
                 .harnesses
                 .harnesses()
                 .keys()
@@ -613,7 +628,7 @@ impl Gateway {
             system_prompt: String::new(),
             disabled_tools: Vec::new(),
         };
-        let harness_cfg = self
+        let harness_cfg = snap
             .harnesses
             .harness(&harness_id)
             .unwrap_or(&default_harness);
@@ -632,6 +647,7 @@ impl Gateway {
 
         let plan = self
             .plan_harness_route(
+                snap,
                 &route_alias,
                 harness_cfg,
                 &req,
@@ -684,13 +700,13 @@ impl Gateway {
                         elapsed_secs,
                     );
 
-                    let cost = self.pricing.cost_usd(
+                    let cost = snap.pricing.cost_usd(
                         &planned.leg.provider,
                         &planned.leg.model,
                         output.input_tokens,
                         output.output_tokens,
                     );
-                    let attr = self.attribution_of(ctx, &route_alias);
+                    let attr = Self::attribution_of_snap(snap, ctx, &route_alias);
                     self.ledger.enqueue(UsageEntry {
                         ts: Utc::now(),
                         tenant: self.tenant_of(ctx).to_string(),

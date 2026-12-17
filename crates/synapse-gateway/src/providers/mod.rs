@@ -124,79 +124,46 @@ impl Catalog {
         referenced: &std::collections::HashSet<String>,
         request_timeout: Duration,
     ) -> anyhow::Result<Self> {
-        let get = |k: &str| env.get(k).cloned().filter(|s| !s.trim().is_empty());
         let mut providers: HashMap<String, Arc<Provider>> = HashMap::new();
-
         for id in referenced {
-            let provider = match id.as_str() {
-                "vertex" => {
-                    let project = vertex_project_from_env(env).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "route references provider 'vertex' but VERTEX_PROJECT_ID and VERTEX_PROJECT are unset"
-                        )
-                    })?;
-                    build_vertex_provider(
-                        "vertex",
-                        VertexProviderConfig {
-                            project,
-                            region: "global".into(),
-                            request_timeout,
-                            endpoint_override: None,
-                        },
-                        Arc::new(VertexAuth::from_adc()),
-                    )?
+            if let Some(provider) = build_single_provider(id, env, request_timeout)? {
+                providers.insert(id.clone(), Arc::new(provider));
+            }
+        }
+        Ok(Self { providers })
+    }
+
+    /// Build a catalog for `referenced`, reusing `Arc<Provider>` instances from
+    /// `existing` verbatim so live `CircuitBreaker` state and HTTP connection pools
+    /// survive configuration reloads, and attaching `metrics` to newly built providers.
+    pub fn rebuild_preserving(
+        existing: Option<&Catalog>,
+        env: &HashMap<String, String>,
+        referenced: &std::collections::HashSet<String>,
+        request_timeout: Duration,
+        metrics: &Arc<GatewayMetrics>,
+    ) -> anyhow::Result<Self> {
+        let mut providers: HashMap<String, Arc<Provider>> = HashMap::new();
+        for id in referenced {
+            if id == "typesafe" {
+                let has_key = env
+                    .get("TYPESAFE_API_KEY")
+                    .is_some_and(|v| !v.trim().is_empty());
+                if !has_key {
+                    anyhow::bail!(
+                        "route references provider 'typesafe' but TYPESAFE_API_KEY is unset"
+                    );
                 }
-                "qwen" => build_openai_compat_provider(
-                    "qwen",
-                    OpenAiCompatConfig {
-                        base_url: get("DASHSCOPE_BASE_URL").unwrap_or_else(|| {
-                            "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into()
-                        }),
-                        api_key: get("DASHSCOPE_API_KEY").ok_or_else(|| {
-                            anyhow::anyhow!("route references provider 'qwen' but DASHSCOPE_API_KEY is unset")
-                        })?,
-                        request_timeout,
-                        endpoint_override: None,
-                    },
-                )?,
-                "openai" => build_openai_compat_provider(
-                    "openai",
-                    OpenAiCompatConfig {
-                        base_url: get("OPENAI_BASE_URL").unwrap_or_else(|| "https://api.openai.com/v1".into()),
-                        api_key: get("OPENAI_API_KEY").ok_or_else(|| {
-                            anyhow::anyhow!("route references provider 'openai' but OPENAI_API_KEY is unset")
-                        })?,
-                        request_timeout,
-                        endpoint_override: None,
-                    },
-                )?,
-                // TypeSafe System One (Jev) has no genai client: the leg runs
-                // through `JevNativeProvider` on the Gateway, like the native
-                // Vertex lane. Validate the credential here for fail-fast
-                // parity; the leg itself is consumed by the Jev lane before
-                // the standard executor ever sees it.
-                "typesafe" => {
-                    if get("TYPESAFE_API_KEY").is_none() {
-                        anyhow::bail!(
-                            "route references provider 'typesafe' but TYPESAFE_API_KEY is unset"
-                        );
-                    }
-                    continue;
-                }
-                "oai_compat" => build_openai_compat_provider(
-                    "oai_compat",
-                    OpenAiCompatConfig {
-                        base_url: get("OAI_COMPAT_BASE_URL").ok_or_else(|| {
-                            anyhow::anyhow!("route references provider 'oai_compat' but OAI_COMPAT_BASE_URL is unset")
-                        })?,
-                        api_key: get("OAI_COMPAT_API_KEY").unwrap_or_else(|| "not-needed".into()),
-                        request_timeout,
-                        endpoint_override: None,
-                    },
-                )?,
-                other => anyhow::bail!("unknown provider id in route table: '{other}'"),
-            };
-            providers.insert(id.clone(), Arc::new(provider));
+                continue;
+            }
+            if let Some(existing_provider) = existing.and_then(|cat| cat.get(id)) {
+                providers.insert(id.clone(), Arc::clone(existing_provider));
+                continue;
+            }
+            if let Some(provider) = build_single_provider(id, env, request_timeout)? {
+                provider.breaker.attach_metrics(metrics.clone());
+                providers.insert(id.clone(), Arc::new(provider));
+            }
         }
         Ok(Self { providers })
     }
@@ -225,6 +192,88 @@ impl Catalog {
         }
         Self { providers }
     }
+}
+
+fn build_single_provider(
+    id: &str,
+    env: &HashMap<String, String>,
+    request_timeout: Duration,
+) -> anyhow::Result<Option<Provider>> {
+    let get = |k: &str| env.get(k).cloned().filter(|s| !s.trim().is_empty());
+    let provider = match id {
+        "vertex" => {
+            let project = vertex_project_from_env(env).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "route references provider 'vertex' but VERTEX_PROJECT_ID and VERTEX_PROJECT are unset"
+                )
+            })?;
+            build_vertex_provider(
+                "vertex",
+                VertexProviderConfig {
+                    project,
+                    region: "global".into(),
+                    request_timeout,
+                    endpoint_override: None,
+                },
+                Arc::new(VertexAuth::from_adc()),
+            )?
+        }
+        "qwen" => build_openai_compat_provider(
+            "qwen",
+            OpenAiCompatConfig {
+                base_url: get("DASHSCOPE_BASE_URL").unwrap_or_else(|| {
+                    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into()
+                }),
+                api_key: get("DASHSCOPE_API_KEY").ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "route references provider 'qwen' but DASHSCOPE_API_KEY is unset"
+                    )
+                })?,
+                request_timeout,
+                endpoint_override: None,
+            },
+        )?,
+        "openai" => build_openai_compat_provider(
+            "openai",
+            OpenAiCompatConfig {
+                base_url: get("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| "https://api.openai.com/v1".into()),
+                api_key: get("OPENAI_API_KEY").ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "route references provider 'openai' but OPENAI_API_KEY is unset"
+                    )
+                })?,
+                request_timeout,
+                endpoint_override: None,
+            },
+        )?,
+        // TypeSafe System One (Jev) has no genai client: the leg runs
+        // through `JevNativeProvider` on the Gateway, like the native
+        // Vertex lane. Validate the credential here for fail-fast
+        // parity; the leg itself is consumed by the Jev lane before
+        // the standard executor ever sees it.
+        "typesafe" => {
+            if get("TYPESAFE_API_KEY").is_none() {
+                anyhow::bail!("route references provider 'typesafe' but TYPESAFE_API_KEY is unset");
+            }
+            return Ok(None);
+        }
+        "oai_compat" => build_openai_compat_provider(
+            "oai_compat",
+            OpenAiCompatConfig {
+                base_url: get("OAI_COMPAT_BASE_URL").ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "route references provider 'oai_compat' but OAI_COMPAT_BASE_URL is unset"
+                    )
+                })?,
+                api_key: get("OAI_COMPAT_API_KEY").unwrap_or_else(|| "not-needed".into()),
+                request_timeout,
+                endpoint_override: None,
+            },
+        )?,
+        other => anyhow::bail!("unknown provider id in route table: '{other}'"),
+    };
+    Ok(Some(provider))
 }
 
 #[cfg(test)]
@@ -370,6 +419,46 @@ mod catalog_tests {
     fn unknown_provider_id_errors() {
         let err = Catalog::build(&env(&[]), &refs(&["bogus"]), Duration::from_secs(5)).unwrap_err();
         assert!(err.to_string().contains("unknown provider id"));
+    }
+
+    #[test]
+    fn rebuild_preserving_reuses_live_circuit_breaker_and_builds_new_providers() {
+        let e = env(&[
+            ("DASHSCOPE_API_KEY", "sk-qwen"),
+            ("OPENAI_API_KEY", "sk-openai"),
+            ("TYPESAFE_API_KEY", "sk-jev"),
+        ]);
+        let initial = Catalog::rebuild_preserving(
+            None,
+            &e,
+            &refs(&["qwen", "typesafe"]),
+            Duration::from_secs(5),
+            &GatewayMetrics::noop(),
+        )
+        .unwrap();
+        let qwen_before = Arc::clone(initial.get("qwen").unwrap());
+        assert!(initial.get("typesafe").is_none());
+
+        // Trip qwen's circuit breaker to open (5 consecutive failures).
+        for _ in 0..5 {
+            qwen_before.breaker.record(&Err::<(), _>("upstream 503"));
+        }
+        assert!(qwen_before.breaker.guard().is_err());
+
+        // Rebuild referencing both `qwen` and newly added `openai`.
+        let next = Catalog::rebuild_preserving(
+            Some(&initial),
+            &e,
+            &refs(&["qwen", "openai", "typesafe"]),
+            Duration::from_secs(5),
+            &GatewayMetrics::noop(),
+        )
+        .unwrap();
+        let qwen_after = next.get("qwen").unwrap();
+        assert!(Arc::ptr_eq(&qwen_before, qwen_after));
+        assert!(qwen_after.breaker.guard().is_err());
+        assert!(next.get("openai").is_some());
+        assert!(next.get("typesafe").is_none());
     }
 
     #[cfg(feature = "server")]

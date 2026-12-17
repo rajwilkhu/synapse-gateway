@@ -82,13 +82,16 @@ pub struct ModelArmorConfig {
     pub endpoint: Option<String>,
     #[serde(default)]
     pub direction: ModelArmorDirection,
-    #[serde(default)]
+    #[serde(default, alias = "sdpAction")]
     pub sdp_action: SdpAction,
-    #[serde(default)]
+    #[serde(default, alias = "onError")]
     pub on_error: OnError,
-    #[serde(default = "default_model_armor_timeout_ms")]
+    #[serde(default = "default_model_armor_timeout_ms", alias = "timeoutMs")]
     pub timeout_ms: u64,
-    #[serde(default = "default_model_armor_stream_chunk_chars")]
+    #[serde(
+        default = "default_model_armor_stream_chunk_chars",
+        alias = "streamChunkChars"
+    )]
     pub stream_chunk_chars: usize,
 }
 
@@ -105,7 +108,7 @@ pub struct ClassifierQuestion {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClassifierConfig {
     pub route: String,
-    #[serde(default)]
+    #[serde(default, alias = "onError")]
     pub on_error: OnError,
     pub questions: BTreeMap<String, ClassifierQuestion>,
 }
@@ -128,7 +131,7 @@ pub struct DetailedScanner {
     pub substrings: Vec<String>,
     #[serde(default)]
     pub severity: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "maxChars")]
     pub max_chars: Option<usize>,
     #[serde(default)]
     pub threshold: Option<usize>,
@@ -162,11 +165,11 @@ pub struct Policy {
     pub scanners: Vec<ScannerSpec>,
     #[serde(default)]
     pub classifier: Option<ClassifierConfig>,
-    #[serde(default)]
+    #[serde(default, alias = "modelArmor")]
     pub model_armor: Option<ModelArmorConfig>,
-    #[serde(default)]
+    #[serde(default, alias = "outputScanners")]
     pub output_scanners: Vec<ScannerSpec>,
-    #[serde(default = "default_holdback")]
+    #[serde(default = "default_holdback", alias = "outputHoldbackChars")]
     pub output_holdback_chars: usize,
 }
 
@@ -347,5 +350,39 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(unknown.contains("bogus_field"), "{unknown}");
+    }
+
+    #[test]
+    fn parses_camelcase_json_policy_for_kubernetes_crd() {
+        let crd_spec = serde_json::json!({
+            "mode": "observe",
+            "scanners": ["secrets", { "type": "token_limit", "maxChars": 4096 }],
+            "outputScanners": [{ "type": "pii", "action": "mask" }],
+            "outputHoldbackChars": 128,
+            "classifier": {
+                "route": "guard-classifier",
+                "onError": "block",
+                "questions": {
+                    "inj": { "instructions": "injection?", "threshold": 0.9 }
+                }
+            },
+            "modelArmor": {
+                "template": "enterprise-t1",
+                "sdpAction": "mask",
+                "onError": "block",
+                "timeoutMs": 3000,
+                "streamChunkChars": 512
+            }
+        });
+        let policy: Policy = serde_json::from_value(crd_spec).unwrap();
+        assert_eq!(policy.mode, PolicyMode::Observe);
+        assert_eq!(policy.output_scanners.len(), 1);
+        assert_eq!(policy.output_holdback_chars, 128);
+        assert_eq!(policy.classifier.unwrap().on_error, OnError::Block);
+        let ma = policy.model_armor.unwrap();
+        assert_eq!(ma.sdp_action, SdpAction::Mask);
+        assert_eq!(ma.on_error, OnError::Block);
+        assert_eq!(ma.timeout_ms, 3000);
+        assert_eq!(ma.stream_chunk_chars, 512);
     }
 }

@@ -1,5 +1,6 @@
 //! Boot-time seed of `A2aRegistry` from TOML + HTTP card fetch.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
-use crate::registry::{is_valid_agent_id, normalize_policy, A2aRegistration, A2aRegistry};
+use crate::registry::{
+    is_valid_agent_id, normalize_policy, A2aRegistration, A2aRegistry, RegistrationSource,
+};
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct A2aSeedFile {
@@ -110,6 +113,44 @@ async fn fetch_card(client: &reqwest::Client, card_url: &str) -> Result<Value> {
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// Validate agent IDs, reject duplicates, and fetch/parse every agent's card
+/// all-or-nothing without mutating an [`A2aRegistry`].
+pub async fn build_seed_registrations(
+    agents: &[A2aSeedAgent],
+    client: &reqwest::Client,
+) -> Result<Vec<A2aRegistration>> {
+    let mut seen_ids = HashSet::with_capacity(agents.len());
+    let mut registrations = Vec::with_capacity(agents.len());
+
+    for agent in agents {
+        if !is_valid_agent_id(&agent.id) {
+            anyhow::bail!("invalid a2a seed agent id {:?}", agent.id);
+        }
+        if !seen_ids.insert(agent.id.clone()) {
+            anyhow::bail!("duplicate a2a seed agent id {:?}", agent.id);
+        }
+        let card = fetch_card(client, &agent.card_url).await.with_context(|| {
+            format!(
+                "fetching agent card for '{}' from {}",
+                agent.id, agent.card_url
+            )
+        })?;
+        registrations.push(A2aRegistration {
+            id: agent.id.clone(),
+            name: agent.name.clone(),
+            description: agent.description.clone(),
+            endpoint_url: agent.endpoint_url.clone(),
+            card_url: agent.card_url.clone(),
+            tags: agent.tags.clone(),
+            card,
+            ttl: agent.ttl_seconds.map(Duration::from_secs),
+            policy: normalize_policy(agent.policy.clone()),
+        });
+    }
+
+    Ok(registrations)
+}
+
 /// Fetch cards and insert-only register each agent.
 ///
 /// Unreachable or invalid cards are **skipped** after retries (warn + continue)
@@ -140,17 +181,20 @@ pub async fn seed_agents(
                 continue;
             }
         };
-        let inserted = registry.try_register(A2aRegistration {
-            id: agent.id.clone(),
-            name: agent.name.clone(),
-            description: agent.description.clone(),
-            endpoint_url: agent.endpoint_url.clone(),
-            card_url: agent.card_url.clone(),
-            tags: agent.tags.clone(),
-            card,
-            ttl: agent.ttl_seconds.map(Duration::from_secs),
-            policy: normalize_policy(agent.policy.clone()),
-        });
+        let inserted = registry.try_register_with_source(
+            A2aRegistration {
+                id: agent.id.clone(),
+                name: agent.name.clone(),
+                description: agent.description.clone(),
+                endpoint_url: agent.endpoint_url.clone(),
+                card_url: agent.card_url.clone(),
+                tags: agent.tags.clone(),
+                card,
+                ttl: agent.ttl_seconds.map(Duration::from_secs),
+                policy: normalize_policy(agent.policy.clone()),
+            },
+            RegistrationSource::Declarative,
+        );
         if inserted {
             info!(id = %agent.id, "seeded a2a agent");
         } else {
@@ -478,5 +522,63 @@ card_url = "http://ploutonion/card.json"
             .unwrap();
         seed_agents(&registry, &[bad], &client).await.unwrap();
         assert!(registry.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn build_seed_registrations_validates_all_or_nothing_without_mutating_registry() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ok.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(sample_card()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/missing.json"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let ok_agent = A2aSeedAgent {
+            id: "ghg-emissions".into(),
+            name: "GHG".into(),
+            description: "d".into(),
+            endpoint_url: "http://p/a2a".into(),
+            card_url: format!("{}/ok.json", server.uri()),
+            tags: vec!["ghg".into()],
+            ttl_seconds: Some(60),
+            policy: Some("  strict  ".into()),
+        };
+        let built = build_seed_registrations(std::slice::from_ref(&ok_agent), &client)
+            .await
+            .unwrap();
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0].id, "ghg-emissions");
+        assert_eq!(built[0].policy.as_deref(), Some("strict"));
+
+        // Duplicate ID fails all-or-nothing.
+        let dup_err = build_seed_registrations(&[ok_agent.clone(), ok_agent.clone()], &client)
+            .await
+            .unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate"));
+
+        // Failed card fetch fails all-or-nothing.
+        let bad_card = A2aSeedAgent {
+            id: "broken".into(),
+            name: "Broken".into(),
+            description: "d".into(),
+            endpoint_url: "http://p/a2a".into(),
+            card_url: format!("{}/missing.json", server.uri()),
+            tags: vec![],
+            ttl_seconds: None,
+            policy: None,
+        };
+        assert!(build_seed_registrations(&[ok_agent, bad_card], &client)
+            .await
+            .is_err());
     }
 }

@@ -25,32 +25,32 @@ struct AccessPolicyFile {
     rules: Vec<AccessRuleConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct AccessRuleConfig {
+pub struct AccessRuleConfig {
     #[serde(default)]
-    name: Option<String>,
+    pub name: Option<String>,
     #[serde(default)]
-    effect: Effect,
+    pub effect: Effect,
     #[serde(default)]
-    agents: Option<Vec<String>>,
+    pub agents: Option<Vec<String>>,
     #[serde(default)]
-    tenants: Option<Vec<String>>,
+    pub tenants: Option<Vec<String>>,
     #[serde(default)]
-    users: Option<Vec<String>>,
+    pub users: Option<Vec<String>>,
     #[serde(default)]
-    scopes: Option<Vec<String>>,
+    pub scopes: Option<Vec<String>>,
     #[serde(default)]
-    mcp: Option<Vec<McpTargetConfig>>,
-    #[serde(default)]
-    a2a_agents: Option<Vec<String>>,
+    pub mcp: Option<Vec<McpTargetConfig>>,
+    #[serde(default, alias = "a2aAgents")]
+    pub a2a_agents: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct McpTargetConfig {
-    server: String,
-    tools: Vec<String>,
+pub struct McpTargetConfig {
+    pub server: String,
+    pub tools: Vec<String>,
 }
 
 const MAX_SPIFFE_ID_LEN: usize = 2048;
@@ -467,34 +467,64 @@ impl AccessPolicy {
 
     /// Load an [`AccessPolicy`] from `path` according to [`AccessPolicyMode`].
     pub fn load(mode: AccessPolicyMode, path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        Self::from_file_and_extra_rules(mode, path, Vec::new())
+    }
+
+    /// Load an [`AccessPolicy`] from `path` and merge `extra_rules` (e.g. from
+    /// Kubernetes `SynapseAccessPolicy` CRDs). When `mode != Disabled` and either
+    /// `path` exists or `!extra_rules.is_empty()`, builds an enforcing default-deny
+    /// policy over `file_rules + extra_rules`.
+    pub fn from_file_and_extra_rules(
+        mode: AccessPolicyMode,
+        path: impl AsRef<Path>,
+        extra_rules: Vec<AccessRuleConfig>,
+    ) -> anyhow::Result<Self> {
+        if mode == AccessPolicyMode::Disabled {
+            return Ok(Self::permissive());
+        }
         let path = path.as_ref();
-        match mode {
-            AccessPolicyMode::Disabled => Ok(Self::permissive()),
-            AccessPolicyMode::Optional => match std::fs::read_to_string(path) {
-                Ok(raw) => Self::from_toml_str(&raw)
-                    .with_context(|| format!("parsing access policy '{}'", path.display())),
-                Err(err) if is_truly_absent(path, &err) => {
-                    tracing::info!(
-                        path = %path.display(),
-                        "access policy file not found; running with permissive RBAC policy"
-                    );
-                    Ok(Self::permissive())
+        let file_rules = match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                let parsed: AccessPolicyFile = toml::from_str(&raw)
+                    .context("invalid access policy TOML syntax")
+                    .with_context(|| format!("parsing access policy '{}'", path.display()))?;
+                Some(parsed.rules)
+            }
+            Err(err) if is_truly_absent(path, &err) => None,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("reading access policy '{}'", path.display()));
+            }
+        };
+
+        match (file_rules, extra_rules.is_empty(), mode) {
+            (None, true, AccessPolicyMode::Optional) => {
+                tracing::info!(
+                    path = %path.display(),
+                    "access policy file not found; running with permissive RBAC policy"
+                );
+                Ok(Self::permissive())
+            }
+            (None, true, AccessPolicyMode::Required) => anyhow::bail!(
+                "access policy file '{}' not found; set SYNAPSE_ACCESS_POLICY_MODE=optional or disabled to run without an access policy",
+                path.display()
+            ),
+            (None, true, AccessPolicyMode::Disabled) => Ok(Self::permissive()),
+            (maybe_file_rules, _, _) => {
+                let combined: Vec<AccessRuleConfig> = maybe_file_rules
+                    .unwrap_or_default()
+                    .into_iter()
+                    .chain(extra_rules)
+                    .collect();
+                let mut rules = Vec::with_capacity(combined.len());
+                for (idx, rule_cfg) in combined.into_iter().enumerate() {
+                    rules.push(AccessRule::from_config(idx, rule_cfg)?);
                 }
-                Err(err) => {
-                    Err(err).with_context(|| format!("reading access policy '{}'", path.display()))
-                }
-            },
-            AccessPolicyMode::Required => match std::fs::read_to_string(path) {
-                Ok(raw) => Self::from_toml_str(&raw)
-                    .with_context(|| format!("parsing access policy '{}'", path.display())),
-                Err(err) if is_truly_absent(path, &err) => anyhow::bail!(
-                    "access policy file '{}' not found; set SYNAPSE_ACCESS_POLICY_MODE=optional or disabled to run without an access policy",
-                    path.display()
-                ),
-                Err(err) => {
-                    Err(err).with_context(|| format!("reading access policy '{}'", path.display()))
-                }
-            },
+                Ok(Self {
+                    enforcing: true,
+                    rules,
+                })
+            }
         }
     }
 
@@ -1377,5 +1407,53 @@ mod tests {
         assert!(policy.allows_mcp_tool(&caller, "acme", " erp ", " get_invoice "));
         assert!(policy.allows_mcp_server(&caller, "acme", " erp "));
         assert!(policy.allows_a2a_agent(&caller, "acme", " get_agent "));
+    }
+
+    #[test]
+    fn from_file_and_extra_rules_merges_crd_rules_and_parses_camelcase_a2a_agents() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("absent.toml");
+        let file = dir.path().join("access_policy.toml");
+        std::fs::write(
+            &file,
+            r#"
+            [[rules]]
+            tenants = ["acme"]
+            mcp = [{ server = "erp", tools = ["get_*"] }]
+            "#,
+        )
+        .unwrap();
+
+        let crd_rule: AccessRuleConfig = serde_json::from_value(serde_json::json!({
+            "name": "k8s-a2a-allow",
+            "effect": "allow",
+            "tenants": ["globex"],
+            "a2aAgents": ["ghg-agent"]
+        }))
+        .unwrap();
+
+        // Absent file + non-empty extra_rules in Optional mode activates default-deny enforcement!
+        let k8s_only = AccessPolicy::from_file_and_extra_rules(
+            AccessPolicyMode::Optional,
+            &missing,
+            vec![crd_rule.clone()],
+        )
+        .unwrap();
+        assert!(k8s_only.is_enforcing());
+        assert_eq!(k8s_only.rules().len(), 1);
+        assert!(k8s_only.allows_a2a_agent(&RequestCtx::default(), "globex", "ghg-agent"));
+        assert!(!k8s_only.allows_a2a_agent(&RequestCtx::default(), "acme", "ghg-agent"));
+
+        // File + extra_rules combines both rule sets.
+        let merged = AccessPolicy::from_file_and_extra_rules(
+            AccessPolicyMode::Optional,
+            &file,
+            vec![crd_rule],
+        )
+        .unwrap();
+        assert!(merged.is_enforcing());
+        assert_eq!(merged.rules().len(), 2);
+        assert!(merged.allows_mcp_tool(&RequestCtx::default(), "acme", "erp", "get_invoice"));
+        assert!(merged.allows_a2a_agent(&RequestCtx::default(), "globex", "ghg-agent"));
     }
 }

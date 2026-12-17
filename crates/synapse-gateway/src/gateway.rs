@@ -33,30 +33,148 @@ use crate::routing::table::{ChainLeg, RouteTable};
 use crate::telemetry::GatewayMetrics;
 use crate::vertex_native::VertexNativeProvider;
 
-/// Embeddable gateway handle. Construct with [`Gateway::builder`].
-#[derive(Clone)]
-pub struct Gateway {
+/// Immutable, versioned configuration snapshot swapped atomically on hot-reload.
+///
+/// Every request pins one `Arc<GatewaySnapshot>` at entry (`let snap = gateway.snapshot();`)
+/// so routing, guardrails, pricing, RBAC, and extensions remain self-consistent
+/// for the lifetime of that request or SSE stream.
+pub struct GatewaySnapshot {
+    pub revision: u64,
+    pub loaded_at: chrono::DateTime<chrono::Utc>,
     pub(crate) routes: Arc<RouteTable>,
     pub(crate) catalog: Arc<Catalog>,
     pub(crate) pricing: Arc<PricingTable>,
-    pub(crate) ledger: LedgerHandle,
-    pub(crate) vertex_native: Option<Arc<VertexNativeProvider>>,
-    pub(crate) jev_native: Option<Arc<JevNativeProvider>>,
-    pub(crate) timeouts: StreamTimeouts,
-    pub(crate) default_tenant: String,
     pub(crate) embed_routes: Arc<crate::routing::embeddings::EmbeddingRouteTable>,
     pub(crate) embedders:
         std::collections::HashMap<String, Arc<dyn crate::embeddings::EmbeddingProvider>>,
-    pub(crate) embed_default_input_per_mtok: f64,
     pub(crate) guard: Arc<GuardEngine>,
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    pub(crate) passthrough_models: crate::config::PassthroughModels,
     pub(crate) ai_task_types: Arc<crate::ai_task_type::AiTaskTypeTable>,
     pub(crate) harnesses: Arc<crate::routing::harness_table::HarnessRouteTable>,
-    pub(crate) uhp_sessions: Arc<crate::harness_planner::UhpSessionStore>,
-    pub(crate) uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
     pub(crate) access_policy: Arc<crate::rbac::AccessPolicy>,
     pub(crate) extensions: Arc<crate::extensions::ExtensionChain>,
+}
+
+/// Components used to construct a candidate [`GatewaySnapshot`] before atomic swap.
+pub struct GatewaySnapshotParts {
+    pub routes: Arc<RouteTable>,
+    pub catalog: Arc<Catalog>,
+    pub pricing: Arc<PricingTable>,
+    pub embed_routes: Arc<crate::routing::embeddings::EmbeddingRouteTable>,
+    pub embedders: std::collections::HashMap<String, Arc<dyn crate::embeddings::EmbeddingProvider>>,
+    pub guard: Arc<GuardEngine>,
+    pub ai_task_types: Arc<crate::ai_task_type::AiTaskTypeTable>,
+    pub harnesses: Arc<crate::routing::harness_table::HarnessRouteTable>,
+    pub access_policy: Arc<crate::rbac::AccessPolicy>,
+    pub extensions: Arc<crate::extensions::ExtensionChain>,
+}
+
+impl GatewaySnapshot {
+    /// Construct a candidate snapshot (initial `revision = 1`, `loaded_at = Utc::now()`).
+    pub fn new(parts: GatewaySnapshotParts) -> Self {
+        Self {
+            revision: 1,
+            loaded_at: Utc::now(),
+            routes: parts.routes,
+            catalog: parts.catalog,
+            pricing: parts.pricing,
+            embed_routes: parts.embed_routes,
+            embedders: parts.embedders,
+            guard: parts.guard,
+            ai_task_types: parts.ai_task_types,
+            harnesses: parts.harnesses,
+            access_policy: parts.access_policy,
+            extensions: parts.extensions,
+        }
+    }
+
+    pub fn routes(&self) -> &Arc<RouteTable> {
+        &self.routes
+    }
+
+    pub fn catalog(&self) -> &Arc<Catalog> {
+        &self.catalog
+    }
+
+    pub fn pricing(&self) -> &Arc<PricingTable> {
+        &self.pricing
+    }
+
+    pub fn embed_routes(&self) -> &Arc<crate::routing::embeddings::EmbeddingRouteTable> {
+        &self.embed_routes
+    }
+
+    pub fn embedders(
+        &self,
+    ) -> &std::collections::HashMap<String, Arc<dyn crate::embeddings::EmbeddingProvider>> {
+        &self.embedders
+    }
+
+    pub fn guard(&self) -> &Arc<GuardEngine> {
+        &self.guard
+    }
+
+    pub fn ai_task_types(&self) -> &Arc<crate::ai_task_type::AiTaskTypeTable> {
+        &self.ai_task_types
+    }
+
+    pub fn harnesses(&self) -> &Arc<crate::routing::harness_table::HarnessRouteTable> {
+        &self.harnesses
+    }
+
+    pub fn access_policy(&self) -> &Arc<crate::rbac::AccessPolicy> {
+        &self.access_policy
+    }
+
+    pub fn extensions(&self) -> &Arc<crate::extensions::ExtensionChain> {
+        &self.extensions
+    }
+
+    pub fn routes_count(&self) -> usize {
+        self.routes.len()
+    }
+
+    pub fn embedding_routes_count(&self) -> usize {
+        self.embed_routes.len()
+    }
+
+    pub fn harnesses_count(&self) -> usize {
+        self.harnesses.harnesses().len()
+    }
+
+    pub fn guardrail_policies_count(&self) -> usize {
+        self.guard.len()
+    }
+
+    pub fn access_rules_count(&self) -> usize {
+        self.access_policy.rules().len()
+    }
+
+    pub fn extensions_count(&self) -> usize {
+        self.extensions.len()
+    }
+}
+
+type ModelArmorAuthTuple = (
+    Arc<crate::providers::vertex_auth::VertexAuth>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Embeddable gateway handle. Construct with [`Gateway::builder`].
+#[derive(Clone)]
+pub struct Gateway {
+    state: Arc<parking_lot::RwLock<Arc<GatewaySnapshot>>>,
+    pub(crate) ledger: LedgerHandle,
+    pub(crate) vertex_native: Option<Arc<VertexNativeProvider>>,
+    pub(crate) jev_native: Option<Arc<JevNativeProvider>>,
+    pub(crate) model_armor_auth: Option<ModelArmorAuthTuple>,
+    pub(crate) timeouts: StreamTimeouts,
+    pub(crate) default_tenant: String,
+    pub(crate) embed_default_input_per_mtok: f64,
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) passthrough_models: crate::config::PassthroughModels,
+    pub(crate) uhp_sessions: Arc<crate::harness_planner::UhpSessionStore>,
+    pub(crate) uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
     pub(crate) metrics: Arc<GatewayMetrics>,
 }
 
@@ -207,31 +325,75 @@ impl Gateway {
         GatewayBuilder::default()
     }
 
+    /// Pin the currently active [`GatewaySnapshot`] for consistent per-request reads.
+    pub fn snapshot(&self) -> Arc<GatewaySnapshot> {
+        self.state.read().clone()
+    }
+
+    /// Atomically swap in `next`, stamping `revision = prev + 1` and `loaded_at = Utc::now()`.
+    pub fn swap_snapshot(&self, mut next: GatewaySnapshot) -> Arc<GatewaySnapshot> {
+        let mut guard = self.state.write();
+        next.revision = guard.revision.saturating_add(1);
+        next.loaded_at = Utc::now();
+        let shared = Arc::new(next);
+        *guard = Arc::clone(&shared);
+        shared
+    }
+
+    /// Active configuration snapshot revision (starts at `1` at boot).
+    pub fn revision(&self) -> u64 {
+        self.state.read().revision
+    }
+
+    /// Timestamp (`UTC`) when the active configuration snapshot was loaded.
+    pub fn loaded_at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.state.read().loaded_at
+    }
+
     /// Active RBAC [`crate::rbac::AccessPolicy`] governing MCP and A2A surfaces.
-    pub fn access_policy(&self) -> &Arc<crate::rbac::AccessPolicy> {
-        &self.access_policy
+    pub fn access_policy(&self) -> Arc<crate::rbac::AccessPolicy> {
+        self.snapshot().access_policy.clone()
     }
 
     /// Active [`crate::extensions::ExtensionChain`] governing Model, MCP, and A2A surfaces.
-    pub fn extensions(&self) -> &Arc<crate::extensions::ExtensionChain> {
-        &self.extensions
+    pub fn extensions(&self) -> Arc<crate::extensions::ExtensionChain> {
+        self.snapshot().extensions.clone()
     }
 
     /// Client-facing model aliases (for `/v1/models` and discovery).
     pub fn model_aliases(&self) -> Vec<String> {
-        self.routes.aliases()
+        self.snapshot().routes.aliases()
+    }
+
+    pub fn vertex_native(&self) -> Option<&Arc<VertexNativeProvider>> {
+        self.vertex_native.as_ref()
+    }
+
+    pub fn jev_native(&self) -> Option<&Arc<JevNativeProvider>> {
+        self.jev_native.as_ref()
+    }
+
+    pub fn metrics(&self) -> &Arc<GatewayMetrics> {
+        &self.metrics
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn model_armor_auth(&self) -> Option<&ModelArmorAuthTuple> {
+        self.model_armor_auth.as_ref()
     }
 
     /// Screen the request input under the route's policy, else `default`.
     pub(crate) async fn guard_input(
         &self,
+        snap: &GatewaySnapshot,
         req: &mut ChatRequest,
         ctx: &RequestCtx,
         request_id: &str,
     ) -> Result<crate::guard::GuardDecision, GatewayError> {
         let route = req.model.clone();
-        let policy = self.routes.policy_of(&route).map(str::to_string);
+        let policy = snap.routes.policy_of(&route).map(str::to_string);
         self.guard_lane(
+            snap,
             &route,
             policy.as_deref(),
             crate::guard::GuardLane::Chat,
@@ -245,8 +407,10 @@ impl Gateway {
     /// Screen a lane's text under `policy`, else `default`. A classifier answer
     /// writes one `guard` ledger row, whether or not the request is blocked;
     /// an input block without a classifier row writes a 0-token `guard` row.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn guard_lane(
         &self,
+        snap: &GatewaySnapshot,
         route: &str,
         policy: Option<&str>,
         lane: crate::guard::GuardLane,
@@ -255,12 +419,13 @@ impl Gateway {
         request_id: &str,
     ) -> Result<crate::guard::GuardDecision, GatewayError> {
         let policy = policy.unwrap_or("default");
-        let screened = self.guard.screen(policy, lane, segments).await;
+        let screened = snap.guard.screen(policy, lane, segments).await;
         let blocked = matches!(screened.outcome, Err(GatewayError::ContentBlocked { .. }));
         if let (Some(s), Some(classifier_route)) =
-            (&screened.classifier, self.guard.classifier_route(policy))
+            (&screened.classifier, snap.guard.classifier_route(policy))
         {
             self.record_guard_classifier(
+                snap,
                 ctx,
                 classifier_route,
                 request_id,
@@ -268,7 +433,7 @@ impl Gateway {
                 if blocked { "blocked" } else { "ok" },
             );
         } else if blocked {
-            self.record_guard_input_block(ctx, route, policy, request_id);
+            self.record_guard_input_block(snap, ctx, route, policy, request_id);
         }
         screened.outcome
     }
@@ -276,13 +441,14 @@ impl Gateway {
     /// One ledger row per classifier answer, joined to the request by `request_id`.
     fn record_guard_classifier(
         &self,
+        snap: &GatewaySnapshot,
         ctx: &RequestCtx,
         classifier_route: &str,
         request_id: &str,
         s: &crate::guard::classifier::Scored,
         status: &'static str,
     ) {
-        let attr = self.attribution_of(ctx, classifier_route);
+        let attr = Self::attribution_of_snap(snap, ctx, classifier_route);
         self.ledger.enqueue(UsageEntry {
             ts: Utc::now(),
             tenant: self.tenant_of(ctx).to_string(),
@@ -296,7 +462,7 @@ impl Gateway {
             lane: "guard".into(),
             input_tokens: s.input_tokens,
             output_tokens: s.output_tokens,
-            cost_usd: self
+            cost_usd: snap
                 .pricing
                 .cost_usd("typesafe", &s.model, s.input_tokens, s.output_tokens),
             request_id: request_id.to_string(),
@@ -315,12 +481,13 @@ impl Gateway {
     /// a classifier row.
     fn record_guard_input_block(
         &self,
+        snap: &GatewaySnapshot,
         ctx: &RequestCtx,
         route: &str,
         policy: &str,
         request_id: &str,
     ) {
-        let attr = self.attribution_of(ctx, route);
+        let attr = Self::attribution_of_snap(snap, ctx, route);
         self.ledger.enqueue(UsageEntry {
             ts: Utc::now(),
             tenant: self.tenant_of(ctx).to_string(),
@@ -351,26 +518,39 @@ impl Gateway {
         ctx.tenant.as_deref().unwrap_or(&self.default_tenant)
     }
 
-    /// Resolve the AI task type for a call: the caller's header when non-empty,
-    /// else the task type configured for `alias`, else `"simple"`.
-    pub(crate) fn ai_task_type_of(&self, ctx: &RequestCtx, alias: &str) -> String {
+    /// Resolve the AI task type for a call against a pinned [`GatewaySnapshot`].
+    pub(crate) fn ai_task_type_of_snap(
+        snap: &GatewaySnapshot,
+        ctx: &RequestCtx,
+        alias: &str,
+    ) -> String {
         ctx.ai_task_type
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.ai_task_types.resolve(alias))
+            .unwrap_or_else(|| snap.ai_task_types.resolve(alias))
             .to_string()
     }
 
-    /// Everything a ledger row needs from the request, resolved once so every
-    /// record site (buffered, streaming, embedding, passthrough) agrees.
-    pub(crate) fn attribution_of(&self, ctx: &RequestCtx, alias: &str) -> Attribution {
+    #[cfg(test)]
+    pub(crate) fn ai_task_type_of(&self, ctx: &RequestCtx, alias: &str) -> String {
+        let snap = self.snapshot();
+        Self::ai_task_type_of_snap(&snap, ctx, alias)
+    }
+
+    /// Everything a ledger row needs from the request, resolved once against `snap`
+    /// so every record site (buffered, streaming, embedding, passthrough) agrees.
+    pub(crate) fn attribution_of_snap(
+        snap: &GatewaySnapshot,
+        ctx: &RequestCtx,
+        alias: &str,
+    ) -> Attribution {
         Attribution {
             workspace: ctx.workspace.clone(),
             user: ctx.user.clone(),
             thread: ctx.thread.clone(),
             message: ctx.message.clone(),
             user_task_type: ctx.user_task_type.clone(),
-            ai_task_type: self.ai_task_type_of(ctx, alias),
+            ai_task_type: Self::ai_task_type_of_snap(snap, ctx, alias),
         }
     }
 
@@ -378,6 +558,7 @@ impl Gateway {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &self,
+        snap: &GatewaySnapshot,
         ctx: &RequestCtx,
         route: &str,
         lane: &'static str,
@@ -387,10 +568,10 @@ impl Gateway {
         started: Instant,
         status: &'static str,
     ) {
-        let cost = self
+        let cost = snap
             .pricing
             .cost_usd(&c.provider, &c.model, c.input_tokens, c.output_tokens);
-        let attr = self.attribution_of(ctx, route);
+        let attr = Self::attribution_of_snap(snap, ctx, route);
         self.ledger.enqueue(UsageEntry {
             ts: Utc::now(),
             tenant: self.tenant_of(ctx).to_string(),
@@ -682,6 +863,16 @@ impl Gateway {
     /// `GuardedStream` that yields items and fires side-effects on completion/drop.
     pub async fn chat_stream(
         &self,
+        req: ChatRequest,
+        ctx: &RequestCtx,
+    ) -> Result<GuardedStream, GatewayError> {
+        let snap = self.snapshot();
+        self.chat_stream_with_snapshot(&snap, req, ctx).await
+    }
+
+    pub(crate) async fn chat_stream_with_snapshot(
+        &self,
+        snap: &GatewaySnapshot,
         mut req: ChatRequest,
         ctx: &RequestCtx,
     ) -> Result<GuardedStream, GatewayError> {
@@ -690,7 +881,7 @@ impl Gateway {
         let request_id = ctx
             .resolved_request_id()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let plan = self.plan_route(&mut req, ctx, &request_id).await?;
+        let plan = self.plan_route(snap, &mut req, ctx, &request_id).await?;
         let legs = plan.chain();
         let vertex_leg_count = legs.iter().filter(|l| l.provider == "vertex").count() as u32;
         require_jev_block(&req, &legs)?;
@@ -704,7 +895,7 @@ impl Gateway {
         let (committed, lane_str, legs_attempted) = match classify(&req) {
             Lane::Standard => (
                 execute_streaming_with_timeouts(
-                    &self.catalog,
+                    &snap.catalog,
                     &req.model,
                     &legs,
                     &req,
@@ -747,7 +938,7 @@ impl Gateway {
                     } else {
                         (
                             execute_streaming_with_timeouts(
-                                &self.catalog,
+                                &snap.catalog,
                                 &req.model,
                                 &rest,
                                 &req,
@@ -768,11 +959,11 @@ impl Gateway {
         )));
         let guard = StreamSideEffects::new(
             self.ledger.clone(),
-            self.pricing.clone(),
+            snap.pricing.clone(),
             self.metrics.clone(),
             req.model.clone(),
             self.tenant_of(ctx).to_string(),
-            self.attribution_of(ctx, &req.model),
+            Self::attribution_of_snap(snap, ctx, &req.model),
             committed.provider.clone(),
             committed.model.clone(),
             lane_str,
@@ -780,20 +971,20 @@ impl Gateway {
             legs_attempted,
             started,
         );
-        let policy = self
+        let policy = snap
             .routes
             .policy_of(&req.model)
             .unwrap_or("default")
             .to_string();
         // The Jev lane has neither output screening nor a reasoning producer,
         // so one condition decides both guards.
-        let screened = lane_str != "jev" && self.guard.has_output(&policy);
-        let output = screened.then(|| OutputGuard::new(self.guard.clone(), policy.clone()));
-        let reasoning = ReasoningScreen::new(screened, &self.guard, &policy);
-        let armor = (lane_str != "jev" && self.guard.has_output_model_armor(&policy)).then(|| {
+        let screened = lane_str != "jev" && snap.guard.has_output(&policy);
+        let output = screened.then(|| OutputGuard::new(snap.guard.clone(), policy.clone()));
+        let reasoning = ReasoningScreen::new(screened, &snap.guard, &policy);
+        let armor = (lane_str != "jev" && snap.guard.has_output_model_armor(&policy)).then(|| {
             StreamModelArmor::new(
-                self.guard.clone(),
-                self.guard.model_armor_stream_chunk_chars(&policy),
+                snap.guard.clone(),
+                snap.guard.model_armor_stream_chunk_chars(&policy),
             )
         });
         Ok(GuardedStream::new(
@@ -822,6 +1013,16 @@ impl Gateway {
     /// degradation), for callers that surface it (the HTTP layer's headers).
     pub async fn chat_routed(
         &self,
+        req: ChatRequest,
+        ctx: &RequestCtx,
+    ) -> Result<(ChatOutcome, RoutingReport), GatewayError> {
+        let snap = self.snapshot();
+        self.chat_routed_with_snapshot(&snap, req, ctx).await
+    }
+
+    pub(crate) async fn chat_routed_with_snapshot(
+        &self,
+        snap: &GatewaySnapshot,
         mut req: ChatRequest,
         ctx: &RequestCtx,
     ) -> Result<(ChatOutcome, RoutingReport), GatewayError> {
@@ -829,7 +1030,7 @@ impl Gateway {
         let request_id = ctx
             .resolved_request_id()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let plan = self.plan_route(&mut req, ctx, &request_id).await?;
+        let plan = self.plan_route(snap, &mut req, ctx, &request_id).await?;
         let legs = plan.chain();
         require_jev_block(&req, &legs)?;
         if let Err(message) = crate::routing::jev_extract::validate_extract(
@@ -841,13 +1042,13 @@ impl Gateway {
         }
         if req.jev.as_ref().and_then(|j| j.extract.as_ref()).is_some() {
             let outcome = self
-                .chat_hybrid(req, ctx, &legs, started, &request_id)
+                .chat_hybrid(snap, req, ctx, &legs, started, &request_id)
                 .await?;
             return Ok((ChatOutcome::Hybrid(outcome), plan.report_for(None)));
         }
         let (mut completion, lane_str, legs_n) = match classify(&req) {
             Lane::Standard => execute_buffered_with_timeouts(
-                &self.catalog,
+                &snap.catalog,
                 &req.model,
                 &legs,
                 &req,
@@ -892,7 +1093,7 @@ impl Gateway {
                         )
                     } else {
                         execute_buffered_with_timeouts(
-                            &self.catalog,
+                            &snap.catalog,
                             &req.model,
                             &rest,
                             &req,
@@ -904,16 +1105,16 @@ impl Gateway {
                 }
             },
         };
-        let policy = self
+        let policy = snap
             .routes
             .policy_of(&req.model)
             .unwrap_or("default")
             .to_string();
         let mut guard_signal = plan.guard;
         let mut status = "ok";
-        if lane_str != "jev" && self.guard.has_output(&policy) {
+        if lane_str != "jev" && snap.guard.has_output(&policy) {
             let scan_started = Instant::now();
-            let scan = match self
+            let scan = match snap
                 .guard
                 .screen_output_async(
                     &policy,
@@ -924,7 +1125,7 @@ impl Gateway {
             {
                 Ok(scan) => scan,
                 Err(err @ GatewayError::GuardUnavailable { .. }) => {
-                    self.guard.record_output_scan_with_scanners(
+                    snap.guard.record_output_scan_with_scanners(
                         &policy,
                         "model_armor_error",
                         scan_started.elapsed().as_secs_f64(),
@@ -934,7 +1135,7 @@ impl Gateway {
                 }
                 Err(err) => return Err(err),
             };
-            self.guard.record_output_scan_with_scanners(
+            snap.guard.record_output_scan_with_scanners(
                 &policy,
                 scan.outcome,
                 scan_started.elapsed().as_secs_f64(),
@@ -957,9 +1158,10 @@ impl Gateway {
             // `guard_signal` stay exactly as the answer's own scan left them,
             // so a blocked reasoning can never fail the request.
             completion.reasoning =
-                screen_reasoning_async(&self.guard, &policy, completion.reasoning.take()).await?;
+                screen_reasoning_async(&snap.guard, &policy, completion.reasoning.take()).await?;
         }
         self.record(
+            snap,
             ctx,
             &req.model,
             lane_str,
@@ -1002,8 +1204,24 @@ impl Gateway {
         ),
         GatewayError,
     > {
+        let snap = self.snapshot();
+        self.embed_routed_with_snapshot(&snap, req, ctx).await
+    }
+
+    pub(crate) async fn embed_routed_with_snapshot(
+        &self,
+        snap: &GatewaySnapshot,
+        req: crate::embeddings::EmbeddingRequest,
+        ctx: RequestCtx,
+    ) -> Result<
+        (
+            crate::embeddings::EmbeddingResponse,
+            crate::guard::GuardDecision,
+        ),
+        GatewayError,
+    > {
         let alias = req.model.clone();
-        let dims = self
+        let dims = snap
             .embed_routes
             .dimensions(&alias)
             .ok_or_else(|| GatewayError::UnknownModel(alias.clone()))?;
@@ -1024,15 +1242,16 @@ impl Gateway {
         };
         let decision = self
             .guard_lane(
+                snap,
                 &alias,
-                self.embed_routes.policy_of(&alias),
+                snap.embed_routes.policy_of(&alias),
                 crate::guard::GuardLane::Embeddings,
                 crate::guard::leaves::embedding_leaves(&mut inputs),
                 &ctx,
                 &request_id,
             )
             .await?;
-        let legs = self
+        let legs = snap
             .embed_routes
             .legs(&alias)
             .ok_or_else(|| GatewayError::UnknownModel(alias.clone()))?
@@ -1040,7 +1259,7 @@ impl Gateway {
 
         let mut last_err: Option<GatewayError> = None;
         for (i, leg) in legs.iter().enumerate() {
-            let Some(embedder) = self.embedders.get(&leg.provider) else {
+            let Some(embedder) = snap.embedders.get(&leg.provider) else {
                 continue;
             };
             let limit = match leg.provider.as_str() {
@@ -1059,7 +1278,7 @@ impl Gateway {
                         &leg.provider,
                         started.elapsed().as_secs_f64(),
                     );
-                    self.record_embed_usage(&ctx, &alias, leg, out.input_tokens);
+                    self.record_embed_usage(snap, &ctx, &alias, leg, out.input_tokens);
                     return Ok((crate::embeddings::build_response(alias, out), decision));
                 }
                 Err(e) => {
@@ -1111,14 +1330,21 @@ impl Gateway {
     }
 
     /// Fire one cost + ledger row for a completed embedding call (input tokens only).
-    fn record_embed_usage(&self, ctx: &RequestCtx, alias: &str, leg: &ChainLeg, input_tokens: u64) {
-        let cost = self.pricing.embedding_cost_usd(
+    fn record_embed_usage(
+        &self,
+        snap: &GatewaySnapshot,
+        ctx: &RequestCtx,
+        alias: &str,
+        leg: &ChainLeg,
+        input_tokens: u64,
+    ) {
+        let cost = snap.pricing.embedding_cost_usd(
             &leg.provider,
             &leg.model,
             input_tokens,
             self.embed_default_input_per_mtok,
         );
-        let attr = self.attribution_of(ctx, alias);
+        let attr = Self::attribution_of_snap(snap, ctx, alias);
         self.ledger.enqueue(UsageEntry {
             ts: Utc::now(),
             tenant: self.tenant_of(ctx).to_string(),
@@ -1378,7 +1604,8 @@ impl GatewayBuilder {
             }
             (None, None) => GuardEngine::empty(),
         };
-        Ok(Gateway {
+        let snapshot = GatewaySnapshot::new(GatewaySnapshotParts {
+            routes: Arc::new(routes),
             catalog: Arc::new(
                 self.catalog
                     .ok_or_else(|| anyhow::anyhow!("Gateway: catalog required"))?
@@ -1388,29 +1615,32 @@ impl GatewayBuilder {
                 self.pricing
                     .ok_or_else(|| anyhow::anyhow!("Gateway: pricing required"))?,
             ),
-            ledger: self
-                .ledger
-                .ok_or_else(|| anyhow::anyhow!("Gateway: ledger required"))?,
-            vertex_native: self.vertex_native.map(Arc::new),
-            jev_native: self.jev_native.map(Arc::new),
-            timeouts: self.timeouts.unwrap_or_default(),
-            default_tenant: self.default_tenant.unwrap_or_else(|| "unattributed".into()),
             embed_routes: Arc::new(self.embed_routes.unwrap_or_default()),
             embedders: self.embedders.unwrap_or_default(),
-            embed_default_input_per_mtok: self.embed_default_input_per_mtok.unwrap_or(0.10),
             guard: Arc::new(guard.with_metrics(metrics.clone())),
-            passthrough_models: self.passthrough_models.unwrap_or_default(),
             ai_task_types: Arc::new(self.ai_task_types.unwrap_or_default()),
             harnesses: Arc::new(self.harnesses.unwrap_or_default()),
-            uhp_sessions: Arc::new(crate::harness_planner::UhpSessionStore::default()),
-            uhp_runner: self.uhp_runner,
             access_policy: self
                 .access_policy
                 .unwrap_or_else(|| Arc::new(crate::rbac::AccessPolicy::permissive())),
             extensions: self
                 .extensions
                 .unwrap_or_else(|| Arc::new(crate::extensions::ExtensionChain::noop())),
-            routes: Arc::new(routes),
+        });
+        Ok(Gateway {
+            state: Arc::new(parking_lot::RwLock::new(Arc::new(snapshot))),
+            ledger: self
+                .ledger
+                .ok_or_else(|| anyhow::anyhow!("Gateway: ledger required"))?,
+            vertex_native: self.vertex_native.map(Arc::new),
+            jev_native: self.jev_native.map(Arc::new),
+            model_armor_auth: self.model_armor_auth,
+            timeouts: self.timeouts.unwrap_or_default(),
+            default_tenant: self.default_tenant.unwrap_or_else(|| "unattributed".into()),
+            embed_default_input_per_mtok: self.embed_default_input_per_mtok.unwrap_or(0.10),
+            passthrough_models: self.passthrough_models.unwrap_or_default(),
+            uhp_sessions: Arc::new(crate::harness_planner::UhpSessionStore::default()),
+            uhp_runner: self.uhp_runner,
             metrics,
         })
     }
@@ -3680,7 +3910,7 @@ mod tests {
             .access_policy_arc(Arc::clone(&shared))
             .build()
             .unwrap();
-        assert!(Arc::ptr_eq(gw_arc.access_policy(), &shared));
+        assert!(Arc::ptr_eq(&gw_arc.access_policy(), &shared));
     }
 
     #[tokio::test]
@@ -3734,7 +3964,10 @@ mod tests {
             )
             .build()
             .unwrap();
-        assert!(gw_explicit.guard.has_output_model_armor("strict"));
+        assert!(gw_explicit
+            .snapshot()
+            .guard
+            .has_output_model_armor("strict"));
 
         // 4. `.vertex_native(...)` with regional location auto-wires Model Armor.
         let v_regional = VertexNativeProvider::new(
@@ -3749,7 +3982,7 @@ mod tests {
             .guardrails(guardrails(ma_policy))
             .build()
             .unwrap();
-        assert!(gw_vertex.guard.has_output_model_armor("strict"));
+        assert!(gw_vertex.snapshot().guard.has_output_model_armor("strict"));
 
         // 5. `.vertex_native(...)` with location = "global" filters out default_location,
         // so short template without explicit location fails fast!
@@ -3782,7 +4015,10 @@ mod tests {
             .guardrails(guardrails(ma_with_loc))
             .build()
             .unwrap();
-        assert!(gw_global_override.guard.has_output_model_armor("strict"));
+        assert!(gw_global_override
+            .snapshot()
+            .guard
+            .has_output_model_armor("strict"));
     }
 
     #[tokio::test]
@@ -3982,5 +4218,66 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(store.entries()[0].status, "error");
+    }
+
+    #[tokio::test]
+    async fn snapshot_swap_bumps_revision_and_isolates_pinned_in_flight_readers() {
+        let gw = test_gateway();
+        assert_eq!(gw.revision(), 1);
+        let pinned_v1 = gw.snapshot();
+        assert_eq!(pinned_v1.revision, 1);
+        assert_eq!(pinned_v1.routes_count(), 1);
+        assert_eq!(pinned_v1.routes().aliases(), vec!["fast".to_string()]);
+
+        let next_routes = Arc::new(
+            RouteTable::from_toml_str(
+                r#"
+                [routes."fast"]
+                legs = [{ provider = "qwen", model = "qwen-max" }]
+                [routes."deep"]
+                legs = [{ provider = "qwen", model = "qwen-plus" }]
+                "#,
+            )
+            .unwrap(),
+        );
+        let next_access = Arc::new(
+            crate::rbac::AccessPolicy::from_toml_str(
+                r#"
+                [[rules]]
+                tenants = ["acme"]
+                a2a_agents = ["ghg"]
+                "#,
+            )
+            .unwrap(),
+        );
+        let candidate = GatewaySnapshot::new(GatewaySnapshotParts {
+            routes: next_routes,
+            catalog: Arc::clone(pinned_v1.catalog()),
+            pricing: Arc::clone(pinned_v1.pricing()),
+            embed_routes: Arc::clone(pinned_v1.embed_routes()),
+            embedders: pinned_v1.embedders().clone(),
+            guard: Arc::clone(pinned_v1.guard()),
+            ai_task_types: Arc::clone(pinned_v1.ai_task_types()),
+            harnesses: Arc::clone(pinned_v1.harnesses()),
+            access_policy: next_access,
+            extensions: Arc::clone(pinned_v1.extensions()),
+        });
+
+        let swapped_v2 = gw.swap_snapshot(candidate);
+        assert_eq!(swapped_v2.revision, 2);
+        assert_eq!(gw.revision(), 2);
+        assert!(swapped_v2.loaded_at >= pinned_v1.loaded_at);
+        assert_eq!(
+            gw.model_aliases(),
+            vec!["deep".to_string(), "fast".to_string()]
+        );
+        assert_eq!(swapped_v2.routes_count(), 2);
+        assert_eq!(swapped_v2.access_rules_count(), 1);
+        assert!(gw.access_policy().is_enforcing());
+
+        // Pinned v1 handle remains isolated from v2 swap.
+        assert_eq!(pinned_v1.revision, 1);
+        assert_eq!(pinned_v1.routes().aliases(), vec!["fast".to_string()]);
+        assert!(!pinned_v1.access_policy().is_enforcing());
     }
 }

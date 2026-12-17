@@ -6,7 +6,7 @@
 //! deterministically testable. No lock is ever held across an `.await` — all
 //! operations here are synchronous by construction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -142,6 +142,13 @@ impl std::fmt::Debug for RedactedHeaders<'_> {
     }
 }
 
+/// Origin of an upstream MCP server registration in [`McpRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrationSource {
+    Runtime,
+    Declarative,
+}
+
 /// A single registered upstream MCP server.
 #[derive(Clone)]
 pub struct RegisteredUpstream {
@@ -149,6 +156,7 @@ pub struct RegisteredUpstream {
     pub url: String,
     pub policy: Option<String>,
     pub headers: HashMap<String, String>,
+    pub source: RegistrationSource,
     expires_at: Option<Instant>,
 }
 
@@ -159,6 +167,7 @@ impl std::fmt::Debug for RegisteredUpstream {
             .field("url", &self.url)
             .field("policy", &self.policy)
             .field("headers", &RedactedHeaders(&self.headers))
+            .field("source", &self.source)
             .field("expires_at", &self.expires_at)
             .finish()
     }
@@ -208,6 +217,7 @@ impl McpRegistry {
             url,
             policy: None,
             headers: HashMap::new(),
+            source: RegistrationSource::Runtime,
             expires_at: expiry_from_ttl(ttl),
         };
         self.servers
@@ -235,6 +245,7 @@ impl McpRegistry {
             url: normalized_url,
             policy: normalize_policy(reg.policy),
             headers: reg.headers,
+            source: RegistrationSource::Runtime,
             expires_at: expiry_from_ttl(reg.ttl),
         };
         self.servers
@@ -242,6 +253,44 @@ impl McpRegistry {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, entry);
         true
+    }
+
+    /// Reconcile declarative MCP registrations atomically under a single write lock:
+    /// - Filters `desired` to valid names (`is_valid_server_name`), URLs, and outbound headers.
+    /// - Removes any existing `Declarative` entry whose name is absent from `desired`.
+    /// - Inserts or replaces every entry in `desired` with `RegistrationSource::Declarative`.
+    /// - Leaves all other `RegistrationSource::Runtime` entries untouched.
+    pub fn reconcile_declarative(&self, desired: Vec<McpRegistration>) {
+        let valid: Vec<(String, RegisteredUpstream)> = desired
+            .into_iter()
+            .filter_map(|reg| {
+                if !is_valid_server_name(&reg.name) {
+                    return None;
+                }
+                let normalized_url = validate_upstream_url(&reg.url).ok()?;
+                validate_outbound_headers(&reg.headers).ok()?;
+                let key = reg.name.clone();
+                Some((
+                    key,
+                    RegisteredUpstream {
+                        name: reg.name,
+                        url: normalized_url,
+                        policy: normalize_policy(reg.policy),
+                        headers: reg.headers,
+                        source: RegistrationSource::Declarative,
+                        expires_at: expiry_from_ttl(reg.ttl),
+                    },
+                ))
+            })
+            .collect();
+        let desired_names: HashSet<&str> = valid.iter().map(|(name, _)| name.as_str()).collect();
+        let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|name, entry| {
+            entry.source != RegistrationSource::Declarative || desired_names.contains(name.as_str())
+        });
+        for (key, entry) in valid {
+            guard.insert(key, entry);
+        }
     }
 
     /// Remove an upstream by name. No-op if absent.
@@ -582,5 +631,75 @@ mod tests {
         }));
         let entry = r.get("max-ttl").unwrap();
         assert_eq!(entry.url, "https://good.local/mcp");
+    }
+
+    #[test]
+    fn reconcile_declarative_preserves_runtime_replaces_declared_and_prunes_stale() {
+        let r = McpRegistry::new();
+        r.register(
+            "runtime-keep".into(),
+            "http://runtime.local/mcp".into(),
+            None,
+        );
+        r.register(
+            "shared-srv".into(),
+            "http://runtime-old.local/mcp".into(),
+            None,
+        );
+        assert_eq!(
+            r.get("runtime-keep").unwrap().source,
+            RegistrationSource::Runtime
+        );
+
+        r.reconcile_declarative(vec![
+            McpRegistration {
+                name: "shared-srv".into(),
+                url: "https://decl-v1.local/mcp".into(),
+                ttl: None,
+                policy: Some("  strict  ".into()),
+                headers: HashMap::new(),
+            },
+            McpRegistration {
+                name: "decl-erp".into(),
+                url: "https://erp-v1.local/mcp".into(),
+                ttl: None,
+                policy: None,
+                headers: HashMap::new(),
+            },
+            McpRegistration {
+                name: "../invalid".into(),
+                url: "https://bad.local/mcp".into(),
+                ttl: None,
+                policy: None,
+                headers: HashMap::new(),
+            },
+        ]);
+
+        let rt = r.get("runtime-keep").unwrap();
+        assert_eq!(rt.source, RegistrationSource::Runtime);
+        assert_eq!(rt.url, "http://runtime.local/mcp");
+
+        let shared = r.get("shared-srv").unwrap();
+        assert_eq!(shared.source, RegistrationSource::Declarative);
+        assert_eq!(shared.url, "https://decl-v1.local/mcp");
+        assert_eq!(shared.policy.as_deref(), Some("strict"));
+        assert!(r.get("../invalid").is_none());
+
+        // Second reconcile removes `shared-srv` (was Declarative), updates `decl-erp`,
+        // and leaves `runtime-keep` untouched.
+        r.reconcile_declarative(vec![McpRegistration {
+            name: "decl-erp".into(),
+            url: "https://erp-v2.local/mcp".into(),
+            ttl: None,
+            policy: None,
+            headers: HashMap::new(),
+        }]);
+
+        assert!(r.get("shared-srv").is_none());
+        assert_eq!(r.get("decl-erp").unwrap().url, "https://erp-v2.local/mcp");
+        assert_eq!(
+            r.get("runtime-keep").unwrap().url,
+            "http://runtime.local/mcp"
+        );
     }
 }

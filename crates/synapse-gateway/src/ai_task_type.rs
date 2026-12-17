@@ -11,7 +11,7 @@
 //! It is inverted to an alias → task lookup at load, so resolution is O(1) on
 //! the hot path.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Recorded when neither a caller header nor the table supplies a task type.
 pub const DEFAULT_AI_TASK_TYPE: &str = "simple";
@@ -57,6 +57,25 @@ impl AiTaskTypeTable {
             .get(alias)
             .map(String::as_str)
             .unwrap_or(DEFAULT_AI_TASK_TYPE)
+    }
+
+    /// Merge `alias -> task_type` overlays (e.g. from `SynapseRoute` CRDs) onto `self`.
+    pub fn with_overlays(&self, overlays: BTreeMap<String, String>) -> anyhow::Result<Self> {
+        let mut by_alias = self.by_alias.clone();
+        for (alias, raw_task) in overlays {
+            let alias_trimmed = alias.trim();
+            anyhow::ensure!(
+                !alias_trimmed.is_empty(),
+                "ai task type overlay route alias must not be empty"
+            );
+            let task = raw_task.trim();
+            anyhow::ensure!(
+                !task.is_empty() && !task.chars().any(char::is_control),
+                "invalid ai task type '{raw_task}' for route alias '{alias_trimmed}'"
+            );
+            by_alias.insert(alias_trimmed.to_string(), task.to_string());
+        }
+        Ok(Self { by_alias })
     }
 }
 
@@ -117,5 +136,23 @@ mod tests {
     #[test]
     fn malformed_toml_is_an_error() {
         assert!(AiTaskTypeTable::from_toml_str("conversation = 5").is_err());
+    }
+
+    #[test]
+    fn with_overlays_overrides_alias_and_rejects_blank_task_type() {
+        let base = AiTaskTypeTable::from_toml_str(SAMPLE).unwrap();
+        let overlaid = base
+            .with_overlays(BTreeMap::from([
+                ("planning".into(), "reasoning".into()),
+                ("crd-route".into(), "agent".into()),
+            ]))
+            .unwrap();
+        assert_eq!(overlaid.resolve("planning"), "reasoning");
+        assert_eq!(overlaid.resolve("crd-route"), "agent");
+        assert_eq!(overlaid.resolve("conversation"), "conversation");
+
+        assert!(base
+            .with_overlays(BTreeMap::from([("planning".into(), "   ".into())]))
+            .is_err());
     }
 }

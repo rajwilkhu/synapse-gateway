@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tap::Tap;
 
 use crate::routing::effort::Effort;
@@ -27,20 +27,24 @@ pub struct ChainLeg {
     pub effort: Option<Effort>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct RouteEntry {
+/// Declarative route specification for a single alias (TOML `[routes.<alias>]`
+/// or Kubernetes `SynapseRoute` CRD `spec`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+pub struct RouteEntry {
     /// Optional only so `jev` routes can omit it; static routes still require it.
     #[serde(default)]
-    legs: Option<Vec<ChainLeg>>,
+    pub legs: Option<Vec<ChainLeg>>,
     #[serde(default)]
-    policy: Option<String>,
+    pub policy: Option<String>,
     #[serde(default)]
-    strategy: Option<String>,
+    pub strategy: Option<String>,
+    #[serde(default, alias = "jevRouter")]
+    pub jev_router: Option<JevRouterConfig>,
     #[serde(default)]
-    jev_router: Option<JevRouterConfig>,
-    #[serde(default)]
-    tiers: Vec<Tier>,
+    pub tiers: Vec<Tier>,
 }
+
+pub type RouteSpec = RouteEntry;
 
 #[derive(Debug, Clone, Deserialize)]
 struct RoutesFile {
@@ -48,16 +52,17 @@ struct RoutesFile {
 }
 
 /// Decision settings of a `strategy = "jev"` route.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct JevRouterConfig {
     #[serde(default = "default_jev_model")]
     pub model: String,
+    #[serde(alias = "defaultTier")]
     pub default_tier: String,
-    #[serde(default = "default_timeout_ms")]
+    #[serde(default = "default_timeout_ms", alias = "timeoutMs")]
     pub timeout_ms: u64,
-    #[serde(default = "default_min_confidence")]
+    #[serde(default = "default_min_confidence", alias = "minConfidence")]
     pub min_confidence: f64,
-    #[serde(default = "default_reasoning_threshold")]
+    #[serde(default = "default_reasoning_threshold", alias = "reasoningThreshold")]
     pub reasoning_threshold: f64,
 }
 
@@ -75,7 +80,7 @@ fn default_reasoning_threshold() -> f64 {
 }
 
 /// One difficulty level of a `jev` route; tiers are ordered easiest → hardest.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Tier {
     pub name: String,
     /// Task difficulty in words; sent to Jev as a Score level, so it must
@@ -234,6 +239,57 @@ impl RouteTable {
         let mut v: Vec<String> = self.routes.keys().cloned().collect();
         v.sort();
         v
+    }
+
+    pub fn len(&self) -> usize {
+        self.routes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    /// Merge `overlays` (e.g. Kubernetes `SynapseRoute` CRDs) on top of `self`,
+    /// validating every overlaid entry with the same rules as [`Self::from_toml_str`].
+    pub fn with_overlays(&self, overlays: BTreeMap<String, RouteEntry>) -> anyhow::Result<Self> {
+        if overlays.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut routes = self.routes.clone();
+        let mut policies = self.policies.clone();
+        let mut jev = self.jev.clone();
+        let mut jev_declared = self.jev_declared.clone();
+
+        for (name, entry) in overlays {
+            let policy = entry.policy.clone();
+            let (legs, maybe_jev) = route_kind(&name, entry)?;
+            routes.insert(name.clone(), legs);
+            match policy {
+                Some(p) => {
+                    policies.insert(name.clone(), p);
+                }
+                None => {
+                    policies.remove(&name);
+                }
+            }
+            match maybe_jev {
+                Some(j) => {
+                    jev.insert(name.clone(), j);
+                    jev_declared.insert(name);
+                }
+                None => {
+                    jev.remove(&name);
+                    jev_declared.remove(&name);
+                }
+            }
+        }
+
+        Ok(Self {
+            routes,
+            policies,
+            jev,
+            jev_declared,
+        })
     }
 
     /// Provider ids referenced by any leg, plus `typesafe` when a `jev` route
@@ -1142,5 +1198,68 @@ mod tests {
             .join("\n");
         let t = RouteTable::from_toml_str(&example).unwrap();
         assert_eq!(t.jev_route("auto").unwrap().tiers.len(), 4);
+    }
+
+    #[test]
+    fn with_overlays_parses_camelcase_crd_spec_and_validates_entries() {
+        let base = RouteTable::from_toml_str(
+            r#"
+            [routes."fast"]
+            policy = "strict"
+            legs = [{ provider = "vertex", model = "gemini-3-flash" }]
+            "#,
+        )
+        .unwrap();
+
+        let crd_json = serde_json::json!({
+            "strategy": "jev",
+            "policy": "enterprise",
+            "jevRouter": {
+                "defaultTier": "easy",
+                "timeoutMs": 500,
+                "minConfidence": 0.6,
+                "reasoningThreshold": 0.8
+            },
+            "tiers": [
+                {
+                    "name": "easy",
+                    "description": "routine queries",
+                    "effort": "low",
+                    "legs": [{ "provider": "qwen", "model": "qwen-plus" }]
+                },
+                {
+                    "name": "hard",
+                    "description": "deep analysis",
+                    "effort": "high",
+                    "legs": [{ "provider": "vertex", "model": "gemini-3-pro" }]
+                }
+            ]
+        });
+        let jev_entry: RouteEntry = serde_json::from_value(crd_json).unwrap();
+        let plain_override: RouteEntry = serde_json::from_value(serde_json::json!({
+            "legs": [{ "provider": "openai", "model": "gpt-4o-mini" }]
+        }))
+        .unwrap();
+
+        let merged = base
+            .with_overlays(BTreeMap::from([
+                ("auto-crd".into(), jev_entry),
+                ("fast".into(), plain_override),
+            ]))
+            .unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged.legs("fast").unwrap()[0].provider, "openai");
+        assert_eq!(merged.policy_of("fast"), None);
+        assert_eq!(merged.policy_of("auto-crd"), Some("enterprise"));
+        assert_eq!(merged.jev_route("auto-crd").unwrap().router.timeout_ms, 500);
+
+        let invalid_overlay: RouteEntry = serde_json::from_value(serde_json::json!({
+            "strategy": "jev",
+            "tiers": []
+        }))
+        .unwrap();
+        assert!(base
+            .with_overlays(BTreeMap::from([("broken".into(), invalid_overlay)]))
+            .is_err());
     }
 }

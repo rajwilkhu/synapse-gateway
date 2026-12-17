@@ -10,7 +10,7 @@ use serde_json::Value;
 use tap::{Pipe, Tap, TapFallible};
 
 use crate::error::GatewayError;
-use crate::gateway::{Gateway, RequestCtx};
+use crate::gateway::{Gateway, GatewaySnapshot, RequestCtx};
 use crate::jev_native::JevNativeProvider;
 use crate::ledger::UsageEntry;
 use crate::routing::classify::vertex_triggers;
@@ -33,21 +33,22 @@ impl Gateway {
     /// Jev's difficulty rating.
     pub(crate) async fn plan_route(
         &self,
+        snap: &GatewaySnapshot,
         req: &mut ChatRequest,
         ctx: &RequestCtx,
         request_id: &str,
     ) -> Result<RoutePlan, GatewayError> {
-        let legs = self
+        let legs = snap
             .routes
             .legs(&req.model)
             .ok_or_else(|| GatewayError::UnknownModel(req.model.clone()))?;
-        let jev_route = self.routes.jev_route(&req.model);
+        let jev_route = snap.routes.jev_route(&req.model);
         let mode = jev_router::resolve_mode(jev_route.is_some(), req.routing_strategy.as_deref())
             .map_err(GatewayError::BadRequest)?;
-        let decision = self.guard_input(req, ctx, request_id).await?;
+        let decision = self.guard_input(snap, req, ctx, request_id).await?;
         let plan = match (mode, jev_route) {
             (RoutingMode::Jev | RoutingMode::StaticOverride, Some(route)) => {
-                self.plan_tiered(&*req, ctx, request_id, route, mode)
+                self.plan_tiered(snap, &*req, ctx, request_id, route, mode)
                     .await?
             }
             _ => RoutePlan::static_legs(legs, client_sets_effort(&*req)),
@@ -60,6 +61,7 @@ impl Gateway {
 
     async fn plan_tiered(
         &self,
+        snap: &GatewaySnapshot,
         req: &ChatRequest,
         ctx: &RequestCtx,
         request_id: &str,
@@ -78,7 +80,7 @@ impl Gateway {
                 },
                 None,
             ),
-            _ => self.decide(req, ctx, request_id, route).await,
+            _ => self.decide(snap, req, ctx, request_id, route).await,
         };
         let start = jev_router::nearest_serving(&tiers, selection.tier)
             .ok_or_else(|| no_eligible_legs(req))?;
@@ -122,6 +124,7 @@ impl Gateway {
     /// for every call made and a ledger row for every parsed decision.
     async fn decide(
         &self,
+        snap: &GatewaySnapshot,
         req: &ChatRequest,
         ctx: &RequestCtx,
         request_id: &str,
@@ -162,6 +165,7 @@ impl Gateway {
             jev_router::select(result.as_ref().map(|d| d.answers).map_err(|&e| e), route);
         if let Ok(d) = &result {
             self.record_route_decision(
+                snap,
                 ctx,
                 &req.model,
                 request_id,
@@ -178,6 +182,7 @@ impl Gateway {
     #[allow(clippy::too_many_arguments)]
     fn record_route_decision(
         &self,
+        snap: &GatewaySnapshot,
         ctx: &RequestCtx,
         route: &str,
         request_id: &str,
@@ -186,7 +191,7 @@ impl Gateway {
         tier: &str,
         outcome: DecisionOutcome,
     ) {
-        let attr = self.attribution_of(ctx, route);
+        let attr = Self::attribution_of_snap(snap, ctx, route);
         self.ledger.enqueue(UsageEntry {
             ts: Utc::now(),
             tenant: self.tenant_of(ctx).to_string(),
@@ -200,7 +205,7 @@ impl Gateway {
             lane: "jev".into(),
             input_tokens: d.input_tokens,
             output_tokens: d.output_tokens,
-            cost_usd: self
+            cost_usd: snap
                 .pricing
                 .cost_usd("typesafe", model, d.input_tokens, d.output_tokens),
             request_id: request_id.to_string(),
