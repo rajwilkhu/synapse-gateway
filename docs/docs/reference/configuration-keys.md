@@ -8,26 +8,34 @@ This page lists every key the gateway reads from its TOML files, on one page for
 [configuration pages](../configuration/environment-variables.md) explain what the keys do and
 how they combine; each section below links to its page.
 
-The gateway reads every file once at startup; restart it to apply a change. Except in
+The gateway loads every file at startup and can hot-reload all of them atomically at runtime
+without dropping in-flight streams via `POST /internal/reload`, `SIGHUP`,
+`SYNAPSE_CONFIG_WATCH=true` (polling every `SYNAPSE_CONFIG_WATCH_INTERVAL_SECS`), or the Kubernetes
+CRD Watch controller (`SYNAPSE_K8S_WATCH=true`, configured with `SYNAPSE_K8S_API_URL`,
+`SYNAPSE_K8S_NAMESPACE`, `SYNAPSE_K8S_TOKEN_PATH`, and `SYNAPSE_K8S_CA_PATH`), and drains cleanly on
+`SIGTERM` within `SYNAPSE_SHUTDOWN_TIMEOUT_SECS`; see
+[Kubernetes and hot-reload](../deployment/kubernetes-and-hot-reload.md). Except in
 `access_policy.toml`, `extensions.toml`, and `[guardrails.<name>.model_armor]` (which use
-`deny_unknown_fields` and reject unknown keys at startup), keys the gateway doesn't know are
+`deny_unknown_fields` and reject unknown keys), keys the gateway doesn't know are
 ignored without an error, so a misspelled optional key silently has no effect.
 
 ## Files
 
 | File | Path variable | Default path | If the file is missing |
 |---|---|---|---|
-| `routes.toml` | `SYNAPSE_ROUTES_PATH` | `config/routes.toml` | The gateway doesn't start. |
-| `pricing.toml` | `SYNAPSE_PRICING_PATH` | `config/pricing.toml` | The gateway doesn't start. |
-| `guardrails.toml` | `SYNAPSE_GUARDRAILS_PATH` | `config/guardrails.toml` | The gateway doesn't start, unless `SYNAPSE_GUARDRAILS=optional`, which runs with guardrails off. |
-| `ai_task_types.toml` | `SYNAPSE_AI_TASK_TYPES_PATH` | `config/ai_task_types.toml` | Every request records the AI task type `simple`. |
-| `a2a.toml` | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | The A2A registry starts empty. |
-| `mcp.toml` | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | The MCP registry starts empty. |
-| `access_policy.toml` | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Permissive under `SYNAPSE_ACCESS_POLICY_MODE=optional` (default) or `disabled`; refuses to start under `required`. |
+| `routes.toml` | `SYNAPSE_ROUTES_PATH` | `config/routes.toml` | The gateway doesn't start (unless `SYNAPSE_K8S_WATCH=true`, which starts with an empty base table overlaid by `SynapseRoute` CRDs). |
+| `pricing.toml` | `SYNAPSE_PRICING_PATH` | `config/pricing.toml` | The gateway doesn't start (unless `SYNAPSE_K8S_WATCH=true`). |
+| `guardrails.toml` | `SYNAPSE_GUARDRAILS_PATH` | `config/guardrails.toml` | The gateway doesn't start, unless `SYNAPSE_GUARDRAILS=optional` (guardrails off) or `SynapseGuardrailPolicy` CRDs supply the required policies. |
+| `harnesses.toml` | `SYNAPSE_HARNESSES_PATH` | `config/harnesses.toml` | No UHP harness seeds or 2D harness routes are loaded. See [Jev 2D harness router](../guides/jev-harness-router.md). |
+| `ai_task_types.toml` | `SYNAPSE_AI_TASK_TYPES_PATH` | `config/ai_task_types.toml` | Every request records the AI task type `simple` (unless overridden by `x-synapse-ai-task-type` or `SynapseRoute.spec.aiTaskType`). |
+| `a2a.toml` | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | The A2A registry starts empty (unless populated by `SynapseA2aAgent` CRDs). |
+| `mcp.toml` | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | The MCP registry starts empty (unless populated by `SynapseMcpServer` CRDs). |
+| `access_policy.toml` | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Permissive under `SYNAPSE_ACCESS_POLICY_MODE=optional` (default) or `disabled` unless a `SynapseAccessPolicy` CRD is present; refuses to start under `required` if neither file nor CRD exists. |
 | `extensions.toml` | `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | Runs without extensions under `SYNAPSE_EXTENSIONS_MODE=optional` (default) or `disabled`; refuses to start under `required` (and fails closed on broken symlinks, directories, or permission errors). |
 
-A file that exists but doesn't parse, or fails validation, stops the gateway at startup with a
-message naming the problem. Environment variables are listed in
+A file that exists but doesn't parse, or fails validation, stops the gateway at startup (or rejects
+a candidate hot-reload with `422 Unprocessable Entity` while keeping the active snapshot serving)
+with a message naming the problem. Environment variables are listed in
 [Environment variables](../configuration/environment-variables.md).
 
 ## `routes.toml`

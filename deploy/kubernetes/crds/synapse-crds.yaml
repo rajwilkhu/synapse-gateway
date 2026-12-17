@@ -1,0 +1,600 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: synapseroutes.synapse.sustentabilitas.io
+spec:
+  group: synapse.sustentabilitas.io
+  scope: Namespaced
+  names:
+    plural: synapseroutes
+    singular: synapseroute
+    kind: SynapseRoute
+    listKind: SynapseRouteList
+    shortNames:
+      - sroute
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            spec:
+              type: object
+              description: Declarative chat or embedding model route served by synapse-gateway.
+              properties:
+                alias:
+                  type: string
+                  minLength: 1
+                  description: Client-facing model alias (defaults to metadata.name when omitted).
+                policy:
+                  type: string
+                  description: Named SynapseGuardrailPolicy applied to requests on this route.
+                aiTaskType:
+                  type: string
+                  minLength: 1
+                  description: Cost-accounting AI task type mapped to this chat route alias.
+                ai_task_type:
+                  type: string
+                  minLength: 1
+                  description: Snake-case alias for aiTaskType.
+                strategy:
+                  type: string
+                  enum:
+                    - static
+                    - jev
+                  description: Routing strategy ("static" fallback chain or "jev" difficulty tiers).
+                legs:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - provider
+                      - model
+                    properties:
+                      provider:
+                        type: string
+                        minLength: 1
+                      model:
+                        type: string
+                        minLength: 1
+                      region:
+                        type: string
+                jevRouter:
+                  type: object
+                  properties:
+                    model:
+                      type: string
+                    defaultTier:
+                      type: string
+                      minLength: 1
+                    default_tier:
+                      type: string
+                      minLength: 1
+                    timeoutMs:
+                      type: integer
+                      minimum: 1
+                    timeout_ms:
+                      type: integer
+                      minimum: 1
+                    minConfidence:
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                    min_confidence:
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                    reasoningThreshold:
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                    reasoning_threshold:
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                jev_router:
+                  type: object
+                  properties:
+                    model:
+                      type: string
+                    defaultTier:
+                      type: string
+                      minLength: 1
+                    default_tier:
+                      type: string
+                      minLength: 1
+                    timeoutMs:
+                      type: integer
+                      minimum: 1
+                    timeout_ms:
+                      type: integer
+                      minimum: 1
+                    minConfidence:
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                    min_confidence:
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                    reasoningThreshold:
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                    reasoning_threshold:
+                      type: number
+                      minimum: 0
+                      maximum: 1
+                tiers:
+                  type: array
+                  maxItems: 10
+                  items:
+                    type: object
+                    required:
+                      - name
+                      - description
+                      - effort
+                      - legs
+                    properties:
+                      name:
+                        type: string
+                        minLength: 1
+                      description:
+                        type: string
+                        minLength: 1
+                      effort:
+                        type: string
+                        enum:
+                          - none
+                          - minimal
+                          - low
+                          - medium
+                          - high
+                          - xhigh
+                          - max
+                      legs:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: object
+                          required:
+                            - provider
+                            - model
+                          properties:
+                            provider:
+                              type: string
+                              minLength: 1
+                            model:
+                              type: string
+                              minLength: 1
+                            region:
+                              type: string
+                embedding:
+                  type: object
+                  description: Mutually exclusive with chat route fields; declares an embedding alias.
+                  required:
+                    - dimensions
+                    - legs
+                  properties:
+                    dimensions:
+                      type: integer
+                      minimum: 1
+                    policy:
+                      type: string
+                    legs:
+                      type: array
+                      minItems: 1
+                      items:
+                        type: object
+                        required:
+                          - provider
+                          - model
+                        properties:
+                          provider:
+                            type: string
+                            minLength: 1
+                          model:
+                            type: string
+                            minLength: 1
+                          region:
+                            type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: synapseguardrailpolicies.synapse.sustentabilitas.io
+spec:
+  group: synapse.sustentabilitas.io
+  scope: Namespaced
+  names:
+    plural: synapseguardrailpolicies
+    singular: synapseguardrailpolicy
+    kind: SynapseGuardrailPolicy
+    listKind: SynapseGuardrailPolicyList
+    shortNames:
+      - sguard
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            spec:
+              type: object
+              required:
+                - scanners
+              properties:
+                policy:
+                  type: string
+                  minLength: 1
+                  description: Policy identifier (defaults to metadata.name when omitted).
+                mode:
+                  type: string
+                  enum:
+                    - block
+                    - observe
+                scanners:
+                  type: array
+                  description: Ordered input scanners (string scanner name or detailed scanner object).
+                  items:
+                    x-kubernetes-preserve-unknown-fields: true
+                outputScanners:
+                  type: array
+                  description: Ordered output scanners (string scanner name or detailed scanner object).
+                  items:
+                    x-kubernetes-preserve-unknown-fields: true
+                output_scanners:
+                  type: array
+                  items:
+                    x-kubernetes-preserve-unknown-fields: true
+                outputHoldbackChars:
+                  type: integer
+                  minimum: 1
+                output_holdback_chars:
+                  type: integer
+                  minimum: 1
+                classifier:
+                  type: object
+                  required:
+                    - route
+                    - questions
+                  properties:
+                    route:
+                      type: string
+                      minLength: 1
+                    onError:
+                      type: string
+                      enum:
+                        - allow
+                        - block
+                    on_error:
+                      type: string
+                      enum:
+                        - allow
+                        - block
+                    questions:
+                      type: object
+                      additionalProperties:
+                        type: object
+                        required:
+                          - instructions
+                          - threshold
+                        properties:
+                          instructions:
+                            type: string
+                            minLength: 1
+                          threshold:
+                            type: number
+                          action:
+                            type: string
+                            enum:
+                              - block
+                              - mask
+                              - log
+                modelArmor:
+                  type: object
+                  required:
+                    - template
+                  properties:
+                    template:
+                      type: string
+                      minLength: 1
+                    project:
+                      type: string
+                    location:
+                      type: string
+                    endpoint:
+                      type: string
+                    direction:
+                      type: string
+                      enum:
+                        - input
+                        - output
+                        - both
+                    sdpAction:
+                      type: string
+                      enum:
+                        - block
+                        - mask
+                    sdp_action:
+                      type: string
+                      enum:
+                        - block
+                        - mask
+                    onError:
+                      type: string
+                      enum:
+                        - allow
+                        - block
+                    on_error:
+                      type: string
+                      enum:
+                        - allow
+                        - block
+                    timeoutMs:
+                      type: integer
+                      minimum: 1
+                    timeout_ms:
+                      type: integer
+                      minimum: 1
+                    streamChunkChars:
+                      type: integer
+                      minimum: 1
+                    stream_chunk_chars:
+                      type: integer
+                      minimum: 1
+                model_armor:
+                  type: object
+                  required:
+                    - template
+                  properties:
+                    template:
+                      type: string
+                      minLength: 1
+                    project:
+                      type: string
+                    location:
+                      type: string
+                    endpoint:
+                      type: string
+                    direction:
+                      type: string
+                      enum:
+                        - input
+                        - output
+                        - both
+                    sdpAction:
+                      type: string
+                      enum:
+                        - block
+                        - mask
+                    sdp_action:
+                      type: string
+                      enum:
+                        - block
+                        - mask
+                    onError:
+                      type: string
+                      enum:
+                        - allow
+                        - block
+                    on_error:
+                      type: string
+                      enum:
+                        - allow
+                        - block
+                    timeoutMs:
+                      type: integer
+                      minimum: 1
+                    timeout_ms:
+                      type: integer
+                      minimum: 1
+                    streamChunkChars:
+                      type: integer
+                      minimum: 1
+                    stream_chunk_chars:
+                      type: integer
+                      minimum: 1
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: synapseaccesspolicies.synapse.sustentabilitas.io
+spec:
+  group: synapse.sustentabilitas.io
+  scope: Namespaced
+  names:
+    plural: synapseaccesspolicies
+    singular: synapseaccesspolicy
+    kind: SynapseAccessPolicy
+    listKind: SynapseAccessPolicyList
+    shortNames:
+      - srbac
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            spec:
+              type: object
+              required:
+                - rules
+              properties:
+                rules:
+                  type: array
+                  description: Ordered RBAC rules appended in deterministic (namespace, metadata.name) order.
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        type: string
+                      effect:
+                        type: string
+                        enum:
+                          - allow
+                          - deny
+                      agents:
+                        type: array
+                        items:
+                          type: string
+                      tenants:
+                        type: array
+                        items:
+                          type: string
+                      users:
+                        type: array
+                        items:
+                          type: string
+                      scopes:
+                        type: array
+                        items:
+                          type: string
+                      mcp:
+                        type: array
+                        items:
+                          type: object
+                          required:
+                            - server
+                            - tools
+                          properties:
+                            server:
+                              type: string
+                              minLength: 1
+                            tools:
+                              type: array
+                              minItems: 1
+                              items:
+                                type: string
+                      a2aAgents:
+                        type: array
+                        items:
+                          type: string
+                      a2a_agents:
+                        type: array
+                        items:
+                          type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: synapsemcpservers.synapse.sustentabilitas.io
+spec:
+  group: synapse.sustentabilitas.io
+  scope: Namespaced
+  names:
+    plural: synapsemcpservers
+    singular: synapsemcpserver
+    kind: SynapseMcpServer
+    listKind: SynapseMcpServerList
+    shortNames:
+      - smcp
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            spec:
+              type: object
+              required:
+                - url
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                  description: MCP upstream identifier (defaults to metadata.name when omitted).
+                url:
+                  type: string
+                  minLength: 1
+                  description: Upstream Streamable HTTP MCP server URL (http:// or https://).
+                policy:
+                  type: string
+                  description: Optional SynapseGuardrailPolicy applied to MCP tool inputs and outputs.
+                headers:
+                  type: object
+                  description: Outbound HTTP headers supporting ${ENV_VAR} placeholder expansion.
+                  additionalProperties:
+                    type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: synapsea2aagents.synapse.sustentabilitas.io
+spec:
+  group: synapse.sustentabilitas.io
+  scope: Namespaced
+  names:
+    plural: synapsea2aagents
+    singular: synapsea2aagent
+    kind: SynapseA2aAgent
+    listKind: SynapseA2aAgentList
+    shortNames:
+      - sa2a
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            spec:
+              type: object
+              required:
+                - name
+              anyOf:
+                - required:
+                    - endpointUrl
+                - required:
+                    - endpoint_url
+              properties:
+                id:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                  description: A2A peer agent identifier (defaults to metadata.name when omitted).
+                name:
+                  type: string
+                  minLength: 1
+                description:
+                  type: string
+                endpointUrl:
+                  type: string
+                  minLength: 1
+                endpoint_url:
+                  type: string
+                  minLength: 1
+                cardUrl:
+                  type: string
+                card_url:
+                  type: string
+                tags:
+                  type: array
+                  items:
+                    type: string
+                policy:
+                  type: string
+                card:
+                  type: object
+                  description: Optional inline A2A Agent Card JSON object; when omitted, fetched from cardUrl or {endpointUrl}/.well-known/agent.json.
+                  x-kubernetes-preserve-unknown-fields: true

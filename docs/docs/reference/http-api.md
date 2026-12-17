@@ -9,9 +9,9 @@ The gateway binary serves three listeners:
 - the **API**, on `SYNAPSE_ADDR` (default `0.0.0.0:8080`), with every endpoint on this page
   except metrics and the A2A/MCP admin endpoints;
 - the **metrics** endpoint, on `SYNAPSE_METRICS_ADDR` (default `0.0.0.0:9090`);
-- the **A2A and MCP admin** endpoints, `/internal/a2a/*` and `/internal/mcp/*`, on
-  `SYNAPSE_ADMIN_ADDR` (default `127.0.0.1:8081`), or on the API behind `GatewayAuth` with
-  `shared`.
+- the **internal admin** endpoints, `/internal/reload`, `/internal/reload/status`,
+  `/internal/a2a/*`, and `/internal/mcp/*`, on `SYNAPSE_ADMIN_ADDR` (default `127.0.0.1:8081`), or
+  on the API behind `GatewayAuth` with `shared`.
 
 Inbound authentication (`SPIFFE mTLS`, `RFC 8693 STS` + `RFC 9449 DPoP`, and `OIDC` JWTs) is
 controlled by `SYNAPSE_AUTH_MODE=disabled|permissive|strict`, static MCP/A2A authorization is
@@ -42,6 +42,8 @@ callouts across Model, MCP, and A2A routes are controlled by
 | `DELETE` | `/internal/mcp/servers/{name}` | Remove an upstream MCP server (admin listener, `SYNAPSE_ADMIN_ADDR`). |
 | `GET` | `/mcp/servers` | List authorized MCP servers (with gateway-rewritten `endpoint_url`s). |
 | `POST` / `GET` / `DELETE` | `/mcp/{server}` | Governed MCP Streamable HTTP proxy (`tools/list`, `tools/call`, SSE notifications, session close). |
+| `POST` | `/internal/reload` | Atomically hot-reload configuration files and Kubernetes CRDs (admin listener, `SYNAPSE_ADMIN_ADDR`). |
+| `GET` | `/internal/reload/status` | Inspect active configuration revision, counts, and last reload error (admin listener, `SYNAPSE_ADMIN_ADDR`). |
 | `GET` | `/metrics` and `/` (metrics port) | Prometheus metrics. |
 
 Any other path returns `404` with an empty body, and a known path with the wrong method returns
@@ -459,6 +461,56 @@ above `16 MiB`, `400 Bad Request` on malformed `{server}` path segments or inval
   - `-32603`: upstream MCP server unavailable or timed out (`"upstream MCP server unavailable"`).
 - Records `synapse_mcp_*` and `synapse_rbac_decisions_total` metrics and writes `mcp_call` rows to
   the [cost ledger](../guides/cost-ledger.md). See [synapse-mcp](../synapse-family/mcp/overview.md).
+
+## Configuration hot-reload {#configuration-hot-reload}
+
+Served on `SYNAPSE_ADMIN_ADDR` (default `127.0.0.1:8081`, or on `SYNAPSE_ADDR` behind `GatewayAuth`
+when `SYNAPSE_ADMIN_ADDR=shared`). See
+[Kubernetes and hot-reload](../deployment/kubernetes-and-hot-reload.md).
+
+### `POST /internal/reload` {#post-internalreload}
+
+Builds, cross-validates, and atomically swaps a candidate `GatewaySnapshot` (plus declarative A2A
+and MCP registry reconciliations) from the configured TOML files and, when `SYNAPSE_K8S_WATCH=true`,
+the cached Kubernetes CRDs.
+
+Returns `200 OK` with a `ReloadSummary` JSON payload when the swap succeeds:
+
+```json
+{
+  "status": "reloaded",
+  "revision": 2,
+  "loaded_at": "2026-12-17T10:30:00Z",
+  "routes": 14,
+  "embedding_routes": 2,
+  "harnesses": 1,
+  "guardrail_policies": 3,
+  "access_rules": 2,
+  "extensions": 1,
+  "mcp_servers": 2,
+  "a2a_agents": 1
+}
+```
+
+If any file or CRD fails parsing, `${ENV_VAR}` expansion, provider validation, A2A card fetching, or
+guardrail policy reference checks, the active snapshot and registries remain untouched and the
+endpoint returns `422 Unprocessable Entity`:
+
+```json
+{
+  "error": {
+    "message": "parsing config/routes.toml: ...",
+    "type": "invalid_config",
+    "revision": 1
+  }
+}
+```
+
+### `GET /internal/reload/status` {#get-internalreloadstatus}
+
+Returns `200 OK` with the active `ReloadSummary` (`status: "ok"`), including `"last_error"` when the
+most recent reload attempt (from HTTP, `SIGHUP`, file watch, or Kubernetes CRD watch) failed and
+was rolled back. `"last_error"` is omitted once a subsequent reload succeeds.
 
 ## Metrics
 

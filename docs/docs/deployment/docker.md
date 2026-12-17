@@ -144,22 +144,26 @@ set the listen addresses inside the container. The metrics port serves only Prom
 metrics, at `/metrics` and `/`; every other endpoint, including `/health`, is on the API
 port. Publish the metrics port only to your monitoring network.
 
-`SYNAPSE_ADMIN_ADDR` (default `127.0.0.1:8081`) serves the A2A admin endpoints. Inside a
+`SYNAPSE_ADMIN_ADDR` (default `127.0.0.1:8081`) serves the internal admin endpoints
+(`/internal/reload`, `/internal/reload/status`, `/internal/a2a/*`, and `/internal/mcp/*`). Inside a
 container, `127.0.0.1` is the container's own loopback, so nothing outside it can reach
-them. To let agent hosts register, set `SYNAPSE_ADMIN_ADDR=0.0.0.0:8081` and publish that
-port only to them, or set `SYNAPSE_ADMIN_ADDR=shared` to serve the endpoints on the API port.
+them. To let trusted hosts reach them, set `SYNAPSE_ADMIN_ADDR=0.0.0.0:8081` and publish that
+port only on an internal network, or set `SYNAPSE_ADMIN_ADDR=shared` to serve the endpoints on the
+API port behind `GatewayAuth`.
 See [Security](../operating/security.md#the-a2a-admin-endpoints-are-open).
 
-### Stopping
+### Stopping {#stopping}
 
-The gateway installs no signal handlers, and the image has no init process. Linux does not
-deliver `SIGTERM` to a container's process 1 unless it handles the signal, so `docker stop`
-can wait out its grace period (10 seconds by default) before killing the gateway. Add
-`--init` to `docker run`, or `init: true` in Compose, so the gateway exits as soon as it is
-signalled.
+`synapse-gateway` installs `SIGTERM` and `SIGINT` handlers directly on PID 1. When `docker stop`
+sends `SIGTERM`, the gateway stops accepting new HTTP, TLS/mTLS, admin, and metrics connections,
+waits for active streams to finish, and flushes queued cost-ledger rows via
+`LedgerHandle::shutdown` within `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` (default `30` seconds).
 
-Either way the gateway does not drain: in-flight requests are cut off, and ledger rows still
-queued in memory are lost. Stop sending traffic to an instance before you stop it.
+Docker's default stop timeout (`10` seconds) is shorter than `SYNAPSE_SHUTDOWN_TIMEOUT_SECS=30`, so
+align your container grace period above `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` — for example
+`docker stop --time 35 synapse` or `stop_grace_period: 35s` in Docker Compose — to avoid `SIGKILL`
+cutting off a long stream or ledger flush. See
+[Kubernetes and hot-reload](kubernetes-and-hot-reload.md#graceful-shutdown).
 
 ## Build the image
 
@@ -191,7 +195,6 @@ docker run -d --name synapse-proxy \
 The proxy listens on the addresses in its configuration file: `addr` (`0.0.0.0:8787` in the
 example) for traffic, `admin_addr` (`127.0.0.1:8788`) for its admin API and `metrics_addr`
 (`0.0.0.0:9090`) for metrics. `SYNAPSE_PROXY_ADDR` overrides `addr`. With the admin API on
-`127.0.0.1`, only processes inside the container, or in the same pod, can reach it. Unlike
-the gateway, the proxy drains on `SIGTERM`: its readiness probe, `GET /healthz/readiness`,
-starts returning `503`, and about a second later it stops accepting connections and waits
-for in-flight requests to finish.
+`127.0.0.1`, only processes inside the container, or in the same pod, can reach it. On `SIGTERM`,
+the proxy drains cleanly: its readiness probe, `GET /healthz/readiness`, starts returning `503`,
+and about a second later it stops accepting connections and waits for in-flight requests to finish.

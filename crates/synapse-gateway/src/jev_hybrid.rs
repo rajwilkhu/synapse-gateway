@@ -5,7 +5,7 @@
 use serde_json::Value;
 
 use crate::error::GatewayError;
-use crate::gateway::{collect_committed, Gateway, HybridOutcome, RequestCtx};
+use crate::gateway::{collect_committed, Gateway, GatewaySnapshot, HybridOutcome, RequestCtx};
 use crate::routing::classify::vertex_triggers;
 use crate::routing::executor::{execute_buffered_with_timeouts, Completion};
 use crate::routing::jev_extract;
@@ -20,6 +20,7 @@ impl Gateway {
     /// the Jev leg and each extraction under one request id.
     pub(crate) async fn chat_hybrid(
         &self,
+        snap: &GatewaySnapshot,
         req: ChatRequest,
         ctx: &RequestCtx,
         legs: &[ChainLeg],
@@ -30,7 +31,7 @@ impl Gateway {
             .jev
             .as_ref()
             .and_then(|j| j.extract.as_ref())
-            .expect("chat() validates before dispatch");
+            .ok_or_else(|| GatewayError::BadRequest("missing jev.extract specification".into()))?;
         let rest: Vec<ChainLeg> = legs
             .iter()
             .filter(|l| l.provider != "typesafe")
@@ -44,6 +45,7 @@ impl Gateway {
             } => {
                 let jev_legs = legs.iter().filter(|l| l.provider == "typesafe").count() as u32;
                 self.record(
+                    snap,
                     ctx,
                     &req.model,
                     "jev",
@@ -73,17 +75,16 @@ impl Gateway {
             .unwrap_or(0);
 
         for key in &survivor_keys {
-            let candidate = spec
-                .candidates
-                .iter()
-                .find(|c| &c.key == key)
-                .expect("survivor keys come from spec.candidates");
+            let Some(candidate) = spec.candidates.iter().find(|c| &c.key == key) else {
+                continue;
+            };
             match self
-                .extract_one(&req, &rest, &req.model, spec, candidate)
+                .extract_one(snap, &req, &rest, &req.model, spec, candidate)
                 .await
             {
                 Ok((value, completion)) => {
                     self.record(
+                        snap,
                         ctx,
                         &req.model,
                         if vertex_triggers(&req) {
@@ -127,6 +128,7 @@ impl Gateway {
     /// carries vertex triggers, standard otherwise.
     async fn extract_one(
         &self,
+        snap: &GatewaySnapshot,
         original: &ChatRequest,
         rest: &[ChainLeg],
         alias: &str,
@@ -173,7 +175,7 @@ impl Gateway {
                 }),
                 ..base
             };
-            execute_buffered_with_timeouts(&self.catalog, alias, rest, &req, self.timeouts).await?
+            execute_buffered_with_timeouts(&snap.catalog, alias, rest, &req, self.timeouts).await?
         };
 
         let value: Value = serde_json::from_str(&completion.content)

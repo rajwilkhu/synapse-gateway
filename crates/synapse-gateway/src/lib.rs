@@ -13,6 +13,8 @@ pub mod guard;
 pub mod harness_planner;
 pub mod jev_hybrid;
 pub mod jev_native;
+#[cfg(feature = "server")]
+pub mod k8s;
 pub mod ledger;
 #[cfg(feature = "server")]
 pub mod mcp_gateway;
@@ -20,6 +22,8 @@ pub mod observability;
 pub mod pricing;
 pub mod providers;
 pub mod rbac;
+#[cfg(feature = "server")]
+pub mod reload;
 pub mod resilience;
 mod route_planner;
 pub mod routing;

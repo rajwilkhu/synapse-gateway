@@ -1,5 +1,5 @@
 ---
-sidebar_position: 3
+sidebar_position: 4
 title: Lista de comprobación para producción
 description: Qué decidir y configurar antes de que el gateway Synapse sirva tráfico real, desde las etiquetas de imagen y las credenciales hasta el registro de costes, las métricas y la autenticación de entrada.
 ---
@@ -13,11 +13,14 @@ que explica el ajuste en detalle.
   `sustentabilitas/synapse-gateway:2.0.0`, no `latest` ni `edge`, para que un reinicio nunca
   cambie la versión que ejecutas. Lee el registro de cambios antes de cambiar de etiqueta.
   Consulta [Docker](docker.md#images).
-- [ ] **Monta tu propio `/app/config`.** La configuración integrada en la imagen es un
-  ejemplo. Guarda tus `routes.toml`, `pricing.toml` y archivos opcionales en control de
-  versiones y móntalos en solo lectura. El gateway los lee una sola vez al arrancar y no tiene
-  endpoint de recarga, así que un cambio requiere reiniciar. Consulta
-  [Docker](docker.md#configuration).
+- [ ] **Monta tu propio `/app/config` (o habilita CRDs de Kubernetes).** La configuración integrada
+  en la imagen es un ejemplo. Guarda tus `routes.toml`, `pricing.toml` y archivos opcionales en
+  control de versiones y móntalos en solo lectura, o gestiona rutas, guardrails, RBAC, servidores
+  MCP y agentes A2A mediante CRDs `synapse.sustentabilitas.io/v1alpha1` (`SYNAPSE_K8S_WATCH=true`).
+  Activa `SYNAPSE_CONFIG_WATCH=true` (o invoca `POST /internal/reload` / envía `SIGHUP`) para
+  aplicar cambios de archivos y ConfigMaps de forma atómica sin reiniciar. Consulta
+  [Docker](docker.md#configuration) y
+  [Kubernetes y recarga en caliente](kubernetes-and-hot-reload.md).
 - [ ] **Mantén la validación estricta de proveedores.** Deja `SYNAPSE_PROVIDER_VALIDATION` sin
   definir o en `strict`, para que una credencial ausente detenga el gateway al arrancar en
   lugar de eliminar tramos de tus rutas sin avisar. Consulta
@@ -87,10 +90,10 @@ que explica el ajuste en detalle.
   `x-synapse-tenant`. Si la atribución importa, haz que tu proxy defina el encabezado a partir
   de la identidad autenticada, sobrescribiendo el valor del cliente. Consulta
   [Atribución por tenant](../guides/tenant-attribution.md).
-- [ ] **Bloquea los endpoints internos.** Los endpoints de administración del registro A2A,
-  `POST /internal/a2a/agents` y `DELETE /internal/a2a/agents/{id}`, se sirven en
-  `SYNAPSE_ADMIN_ADDR`. Déjalo sin definir (loopback) o accesible solo desde los hosts de
-  agentes; evita `shared`.
+- [ ] **Bloquea los endpoints internos.** Los endpoints de administración (`/internal/reload`,
+  `/internal/reload/status`, `/internal/a2a/*` y `/internal/mcp/*`) se sirven en
+  `SYNAPSE_ADMIN_ADDR`. Déjalo sin definir (loopback) o accesible solo desde hosts internos de
+  confianza; evita `shared` salvo que `GatewayAuth` esté activa.
 - [ ] **Protege todos los carriles.** Define una política `default` o una política por ruta y
   por alias de embeddings. Mantén `SYNAPSE_GUARDRAILS=required` y
   `SYNAPSE_PASSTHROUGH_MODELS=routed`.
@@ -106,12 +109,17 @@ que explica el ajuste en detalle.
 
 - [ ] **Comparte el registro de costes.** Cada réplica escribe sus propias filas; apúntalas
   todas a la misma base de datos Postgres o al mismo topic de mensajería.
-- [ ] **Siembra el registro A2A desde un archivo.** El registro está en memoria, por
-  instancia: un agente registrado mediante `POST /internal/a2a/agents` solo existe en la
-  réplica que recibió la llamada, y todos los registros se pierden al reiniciar. En su lugar,
-  siembra los agentes desde `a2a.toml` en todas las réplicas.
-- [ ] **Drena antes de parar.** El gateway no termina las peticiones en curso al apagarse.
-  Retira una instancia de tu balanceador de carga antes de pararla, y usa un proceso init para
-  que termine enseguida. Consulta [Parada](docker.md#stopping).
+- [ ] **Declara registros A2A y MCP compartidos.** Los registros en ejecución mediante
+  `POST /internal/a2a/agents` y `POST /internal/mcp/servers` viven en memoria solo en la réplica que
+  recibió la llamada. Siembra las entradas comunes a toda la flota desde `a2a.toml` y `mcp.toml` o
+  reconcílialas en todas las réplicas con los CRDs `SynapseA2aAgent` y `SynapseMcpServer`
+  (`SYNAPSE_K8S_WATCH=true`).
+- [ ] **Alinea los periodos de gracia de parada con `SYNAPSE_SHUTDOWN_TIMEOUT_SECS`.** Al recibir
+  `SIGTERM`, el gateway drena los streams HTTP/TLS activos y vacía las filas en cola del registro de
+  costes dentro de `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` (por defecto `30`s). Configura
+  `stop_grace_period: 35s` en Compose o `terminationGracePeriodSeconds: 45` (más cualquier retardo
+  `preStop`) en Kubernetes para que el runtime nunca envíe `SIGKILL` a mitad del drenaje. Consulta
+  [Parada](docker.md#stopping) y
+  [Kubernetes y recarga en caliente](kubernetes-and-hot-reload.md#graceful-shutdown).
 - [ ] **Sondea `/health`.** Devuelve `200` con el cuerpo `ok` en cuanto el listener de la API
   está activo.

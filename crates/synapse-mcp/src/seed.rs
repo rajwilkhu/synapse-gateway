@@ -54,7 +54,9 @@ pub fn parse_seed_toml_with_env(
     raw: &str,
     env: &HashMap<String, String>,
 ) -> anyhow::Result<McpSeedFile> {
-    let mut file: McpSeedFile = toml::from_str(raw).context("parsing mcp seed TOML")?;
+    let mut file: McpSeedFile = toml::from_str(raw).map_err(|err| {
+        anyhow::anyhow!("parsing mcp seed TOML: {}", sanitize_toml_error(raw, &err))
+    })?;
     let mut seen_names = HashSet::with_capacity(file.mcp_servers.len());
 
     for server in &mut file.mcp_servers {
@@ -67,21 +69,31 @@ pub fn parse_seed_toml_with_env(
         server.url = validate_upstream_url(&server.url)
             .with_context(|| format!("invalid url for mcp seed server '{}'", server.name))?;
         server.policy = normalize_policy(server.policy.take());
-
-        let mut keys: Vec<String> = server.headers.keys().cloned().collect();
-        keys.sort_unstable();
-        for key in keys {
-            if let Some(raw_val) = server.headers.get(&key).cloned() {
-                let expanded = expand_header_value(&server.name, &key, &raw_val, env)?;
-                server.headers.insert(key, expanded);
-            }
-        }
-
-        validate_outbound_headers(&server.headers)
-            .with_context(|| format!("invalid headers for mcp seed server '{}'", server.name))?;
+        server.headers = expand_headers_with_env(&server.headers, env, &server.name)?;
     }
 
     Ok(file)
+}
+
+/// Expand `${ENV_VAR}` placeholders (`$${LITERAL}` escape) across outbound headers
+/// for `server_name` and validate all resulting header names and values.
+pub fn expand_headers_with_env(
+    raw: &HashMap<String, String>,
+    env: &HashMap<String, String>,
+    server_name: &str,
+) -> anyhow::Result<HashMap<String, String>> {
+    let mut keys: Vec<&String> = raw.keys().collect();
+    keys.sort_unstable();
+    let mut expanded = HashMap::with_capacity(raw.len());
+    for key in keys {
+        if let Some(raw_val) = raw.get(key) {
+            let val = expand_header_value(server_name, key, raw_val, env)?;
+            expanded.insert(key.clone(), val);
+        }
+    }
+    validate_outbound_headers(&expanded)
+        .with_context(|| format!("invalid headers for mcp seed server '{server_name}'"))?;
+    Ok(expanded)
 }
 
 /// Parse `mcp.toml` content using [`std::env::vars`] for `${VAR_NAME}` header
@@ -91,10 +103,10 @@ pub fn parse_seed_toml(raw: &str) -> anyhow::Result<McpSeedFile> {
     parse_seed_toml_with_env(raw, &env)
 }
 
-/// Register each [`McpSeedServer`] in `registry`, skipping invalid or
-/// duplicate entries with a warning. Never logs header values.
-pub fn seed_servers(registry: &McpRegistry, servers: &[McpSeedServer]) {
-    let mut seeded_count = 0usize;
+/// Build validated [`McpRegistration`] entries from seed servers, skipping
+/// invalid or duplicate entries with a warning without mutating [`McpRegistry`].
+pub fn build_seed_registrations(servers: &[McpSeedServer]) -> Vec<McpRegistration> {
+    let mut out = Vec::with_capacity(servers.len());
     let mut seen_names = HashSet::with_capacity(servers.len());
 
     for server in servers {
@@ -131,16 +143,23 @@ pub fn seed_servers(registry: &McpRegistry, servers: &[McpSeedServer]) {
             );
             continue;
         }
-        if registry.register_with_options(McpRegistration {
+        out.push(McpRegistration {
             name: server.name.clone(),
             url: normalized_url,
             ttl: server.ttl_seconds.map(Duration::from_secs),
             policy: normalize_policy(server.policy.clone()),
             headers: server.headers.clone(),
-        }) {
-            seeded_count += 1;
-        }
+        });
     }
+    out
+}
+
+/// Register each [`McpSeedServer`] in `registry`, skipping invalid or
+/// duplicate entries with a warning. Never logs header values.
+pub fn seed_servers(registry: &McpRegistry, servers: &[McpSeedServer]) {
+    let registrations = build_seed_registrations(servers);
+    let seeded_count = registrations.len();
+    registry.reconcile_declarative(registrations);
     info!(count = seeded_count, "seeded mcp servers");
 }
 
@@ -164,6 +183,49 @@ pub fn seed_from_path_with_env(
 pub fn seed_from_path(registry: &McpRegistry, path: impl AsRef<Path>) -> anyhow::Result<()> {
     let env: HashMap<String, String> = std::env::vars().collect();
     seed_from_path_with_env(registry, path, &env)
+}
+
+fn sanitize_toml_error(raw: &str, err: &toml::de::Error) -> String {
+    let msg = redact_serde_string_values(err.message());
+    match err.span() {
+        Some(span) => {
+            let byte_idx = span.start.min(raw.len());
+            let prefix = raw.get(..byte_idx).unwrap_or_default();
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let col = match prefix.rfind('\n') {
+                Some(pos) => prefix.get(pos + 1..).unwrap_or_default().chars().count() + 1,
+                None => prefix.chars().count() + 1,
+            };
+            format!("line {line}, column {col}: {msg}")
+        }
+        None => msg,
+    }
+}
+
+fn redact_serde_string_values(msg: &str) -> String {
+    const MARKER: &str = "string \"";
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(idx) = rest.find(MARKER) {
+        out.push_str(&rest[..idx]);
+        out.push_str("string \"[REDACTED]\"");
+        let after = &rest[idx + MARKER.len()..];
+        let mut escaped = false;
+        let mut end_offset = after.len();
+        for (i, ch) in after.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end_offset = i + 1;
+                break;
+            }
+        }
+        rest = &after[end_offset..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_valid_env_var_name(name: &str) -> bool {
@@ -482,5 +544,52 @@ headers = { Authorization = "Bearer ${ERP_TOKEN}" }
         assert_eq!(listed[0].name, "erp");
         assert_eq!(listed[0].url, "https://erp-first.internal/mcp");
         assert_eq!(listed[0].policy.as_deref(), Some("strict-erp"));
+        assert_eq!(
+            listed[0].source,
+            crate::registry::RegistrationSource::Declarative
+        );
+    }
+
+    #[test]
+    fn expand_headers_with_env_interpolates_escapes_and_rejects_missing_or_crlf() {
+        let raw = HashMap::from([
+            ("Authorization".to_string(), "Bearer ${API_TOK}".to_string()),
+            ("X-Lit".to_string(), "$${KEEP}".to_string()),
+        ]);
+        let env = HashMap::from([("API_TOK".to_string(), "tok_123".to_string())]);
+        let expanded = expand_headers_with_env(&raw, &env, "k8s-mcp").unwrap();
+        assert_eq!(expanded["Authorization"], "Bearer tok_123");
+        assert_eq!(expanded["X-Lit"], "${KEEP}");
+
+        assert!(expand_headers_with_env(&raw, &HashMap::new(), "k8s-mcp").is_err());
+    }
+
+    #[test]
+    fn parse_seed_toml_error_never_echoes_secret_source_lines_or_values() {
+        let secret = "sk-super-secret-xyz";
+        let syntax_err_toml = format!(
+            "[[mcp_servers]]\nname = \"erp\"\nurl = \"https://erp.internal/mcp\"\nheaders = {{ Authorization = \"Bearer {secret}\", broken = }}\n"
+        );
+        let err1 = format!(
+            "{:#}",
+            parse_seed_toml_with_env(&syntax_err_toml, &HashMap::new()).unwrap_err()
+        );
+        assert!(
+            !err1.contains(secret),
+            "syntax error leaked secret header line: {err1}"
+        );
+        assert!(err1.contains("line 4"), "expected line number in: {err1}");
+
+        let wrong_type_toml = format!(
+            "[[mcp_servers]]\nname = \"erp\"\nurl = \"https://erp.internal/mcp\"\nheaders = \"Bearer {secret}\"\n"
+        );
+        let err2 = format!(
+            "{:#}",
+            parse_seed_toml_with_env(&wrong_type_toml, &HashMap::new()).unwrap_err()
+        );
+        assert!(
+            !err2.contains(secret),
+            "type error leaked secret string value: {err2}"
+        );
     }
 }

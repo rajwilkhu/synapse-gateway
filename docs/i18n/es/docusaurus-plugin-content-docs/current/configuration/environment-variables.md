@@ -5,15 +5,17 @@ description: Todas las variables de entorno que lee el gateway Synapse, con su v
 ---
 
 El binario del gateway Synapse se configura con variables de entorno, además de los archivos
-TOML cuyas rutas definen algunas de ellas. El gateway las lee una sola vez al arrancar, así que
-reinícialo después de cualquier cambio.
+TOML cuyas rutas definen algunas de ellas. Las propias variables de entorno se leen una sola vez al
+arrancar el proceso, mientras que los archivos TOML a los que apuntan (y los CRDs de Kubernetes con
+`SYNAPSE_K8S_WATCH=true`) pueden recargarse en caliente de forma atómica sin reiniciar; consulta
+[Kubernetes y recarga en caliente](../deployment/kubernetes-and-hot-reload.md).
 
 ## Servidor {#server}
 
 | Variable | Valor por defecto | Descripción |
 |---|---|---|
 | `SYNAPSE_ADDR` | `0.0.0.0:8080` | Dirección y puerto de la API: todos los endpoints HTTP excepto las métricas. |
-| `SYNAPSE_ADMIN_ADDR` | `127.0.0.1:8081` | Dirección y puerto de los endpoints de administración de A2A y MCP (`/internal/a2a/*`, `/internal/mcp/*`). `shared` los sirve en `SYNAPSE_ADDR` detrás de `GatewayAuth`. Los listeners de administración dedicados no tienen autenticación: mantén esta dirección privada. |
+| `SYNAPSE_ADMIN_ADDR` | `127.0.0.1:8081` | Dirección y puerto de los endpoints internos de administración (`/internal/reload`, `/internal/reload/status`, `/internal/a2a/*`, `/internal/mcp/*`). `shared` los sirve en `SYNAPSE_ADDR` detrás de `GatewayAuth`. Los listeners de administración dedicados no tienen autenticación: mantén esta dirección privada. |
 | `SYNAPSE_METRICS_ADDR` | `0.0.0.0:9090` | Dirección y puerto del endpoint de Prometheus, `GET /metrics`. Debe ser una dirección IP y un puerto; un nombre de host hace fallar el arranque. |
 
 ## Archivos de configuración {#configuration-files}
@@ -23,14 +25,31 @@ Docker es `/app`, así que los valores por defecto apuntan a los archivos de `/a
 
 | Variable | Valor por defecto | Descripción |
 |---|---|---|
-| `SYNAPSE_ROUTES_PATH` | `config/routes.toml` | Alias de ruta, sus tramos y niveles. Obligatorio: el gateway no arranca sin él. Consulta [Rutas](routes.md). |
-| `SYNAPSE_PRICING_PATH` | `config/pricing.toml` | Precios por `provider:model`, usados para calcular el coste de las filas del registro de costes. Obligatorio. Consulta [Precios](pricing.md). |
-| `SYNAPSE_GUARDRAILS_PATH` | `config/guardrails.toml` | Políticas de guardrails. Obligatorio salvo con `SYNAPSE_GUARDRAILS=optional`. Consulta [Política de guardrails](guardrails-policy.md). |
+| `SYNAPSE_ROUTES_PATH` | `config/routes.toml` | Alias de ruta, sus tramos y niveles. Obligatorio salvo con `SYNAPSE_K8S_WATCH=true`. Consulta [Rutas](routes.md). |
+| `SYNAPSE_PRICING_PATH` | `config/pricing.toml` | Precios por `provider:model`, usados para calcular el coste de las filas del registro de costes. Obligatorio salvo con `SYNAPSE_K8S_WATCH=true`. Consulta [Precios](pricing.md). |
+| `SYNAPSE_GUARDRAILS_PATH` | `config/guardrails.toml` | Políticas de guardrails. Obligatorio salvo con `SYNAPSE_GUARDRAILS=optional` o cuando los CRDs `SynapseGuardrailPolicy` aportan las políticas. Consulta [Política de guardrails](guardrails-policy.md). |
+| `SYNAPSE_HARNESSES_PATH` | `config/harnesses.toml` | Catálogo de bases de ejecución UHP (`[bases]`), semillas de arnés (`[harnesses]`) y tablas de enrutamiento 2D `(profile × tier)` (`[harness_routes]`). Opcional. Consulta [Enrutador Jev 2D de arneses](../guides/jev-harness-router.md). |
 | `SYNAPSE_AI_TASK_TYPES_PATH` | `config/ai_task_types.toml` | Asigna los alias de ruta al tipo de tarea de IA que se registra en las filas del registro de costes. Opcional: sin el archivo, todas las peticiones registran `simple`. Consulta [Tipos de tarea de IA](../guides/tenant-attribution.md#ai-task-types). |
 | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | Archivo semilla del registro de agentes A2A en memoria que se sirve en el puerto de la API (rutas públicas) y en `SYNAPSE_ADMIN_ADDR` (rutas de administración). Opcional: sin el archivo, el registro empieza vacío. |
 | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | Archivo semilla del registro de servidores MCP en memoria (`GET /mcp/servers`, `/mcp/{server}` y `/internal/mcp/servers`), con soporte para expansión `${ENV_VAR}` en encabezados de salida (escape `$${LITERAL}`). Opcional: sin el archivo, el registro empieza vacío; si existe y referencia variables `${ENV_VAR}` no definidas o vacías, el arranque falla de inmediato. Consulta [Registro MCP](../synapse-family/mcp/registration.md). |
 | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Política declarativa RBAC de denegación por defecto para servidores/herramientas MCP y agentes A2A. Su comportamiento cuando falta depende de `SYNAPSE_ACCESS_POLICY_MODE`. Consulta [Política de acceso (RBAC)](access-policy.md). |
 | `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | Extensiones de Servicio síncronas externas (llamadas de políticas `webhook` y `envoy_http`) en las superficies de Modelos, MCP y A2A. Su comportamiento cuando falta depende de `SYNAPSE_EXTENSIONS_MODE`. Consulta [Extensiones de servicio](service-extensions.md). |
+
+## Recarga en caliente, CRDs de Kubernetes y apagado {#hot-reload-and-kubernetes-crds}
+
+Consulta [Kubernetes y recarga en caliente](../deployment/kubernetes-and-hot-reload.md) para ver la
+arquitectura, las reglas de precedencia y los manifiestos.
+
+| Variable | Valor por defecto | Descripción |
+|---|---|---|
+| `SYNAPSE_CONFIG_WATCH` | `false` | `true` (o `1`) sondea las nueve rutas de archivos de configuración (siguiendo los enlaces simbólicos `..data` de ConfigMaps de Kubernetes) y lanza una recarga atómica en caliente cuando cambia su huella de contenido. Los valores booleanos desconocidos detienen el arranque. |
+| `SYNAPSE_CONFIG_WATCH_INTERVAL_SECS` | `5` | Intervalo de sondeo en segundos para `SYNAPSE_CONFIG_WATCH` (`>= 1`; `0` o valores no enteros detienen el arranque). |
+| `SYNAPSE_K8S_WATCH` | `false` | `true` (o `1`) ejecuta una sincronización inicial bloqueante e inicia watches NDJSON en vivo para los CRDs `synapse.sustentabilitas.io/v1alpha1` (`SynapseRoute`, `SynapseGuardrailPolicy`, `SynapseAccessPolicy`, `SynapseMcpServer`, `SynapseA2aAgent`). |
+| `SYNAPSE_K8S_API_URL` | `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` | URL base `http://` o `https://` explícita del servidor de API de Kubernetes (sin userinfo, query ni fragmento). Obligatoria con `SYNAPSE_K8S_WATCH=true` fuera de un clúster sin `KUBERNETES_SERVICE_HOST`. |
+| `SYNAPSE_K8S_NAMESPACE` | Namespace del ServiceAccount o `default` | Namespace único a observar, o `*` para observar todos los namespaces del clúster. Si no se define, lee `/var/run/secrets/kubernetes.io/serviceaccount/namespace` y recurre a `default`. |
+| `SYNAPSE_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Archivo de token Bearer proyectado del ServiceAccount releído del disco antes de cada petición a la API de Kubernetes. |
+| `SYNAPSE_K8S_CA_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | Paquete CA PEM usado para verificar el certificado del servidor de API de Kubernetes en conexiones `https://`. |
+| `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` | `30` | Tiempo máximo en segundos (`1..=3600`) al recibir `SIGTERM` o `SIGINT` para drenar streams HTTP/TLS en curso, detener watchers en segundo plano y vaciar las filas pendientes del registro de costes (`LedgerHandle::shutdown`). |
 
 ## Proveedores {#providers}
 

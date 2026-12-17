@@ -15,11 +15,6 @@ Esto no está en la versión actual y está planificado para versiones futuras:
   SPIFFE mTLS, STS/DPoP y OIDC (`SYNAPSE_AUTH_MODE`) además de RBAC declarativo
   (`SYNAPSE_ACCESS_POLICY_MODE`), nada dentro del gateway limita la velocidad a la que un cliente
   autorizado puede consumir tu cuota. Aplica límites de tasa y presupuestos delante del gateway.
-- **Recarga dinámica de rutas y políticas.** Aunque los agentes A2A (`/internal/a2a/agents`) y
-  los servidores MCP (`/internal/mcp/servers`) pueden registrarse en ejecución, `routes.toml`,
-  `pricing.toml`, `guardrails.toml` y `access_policy.toml` se leen una sola vez al arrancar, así
-  que cualquier cambio requiere un reinicio; consulta
-  [Claves de configuración](./configuration-keys.md).
 
 ## Campos de la petición {#request-fields}
 
@@ -89,15 +84,13 @@ explica cada carencia.
 
 ## Operación {#operations}
 
-- **Sin apagado ordenado.** El gateway no espera a que terminen las peticiones al recibir
-  `SIGTERM`: las peticiones en curso se cortan y las filas del registro de costes que siguen en
-  la cola se pierden.
-  Consulta [Detención](../deployment/docker.md#stopping).
 - **Los registros dinámicos A2A y MCP están en memoria, por instancia.** Los agentes y servidores
   MCP registrados en ejecución mediante `/internal/a2a/agents` o `/internal/mcp/servers` solo
-  existen en la instancia que recibió la llamada, y se pierden al reiniciar. Carga las entradas
-  compartidas en toda la flota desde `a2a.toml` y `mcp.toml`; consulta
-  [Ejecutar más de una instancia](../deployment/production-checklist.md#running-more-than-one-instance).
+  existen en la instancia que recibió la llamada, y se pierden al reiniciar. Declara las entradas
+  compartidas en toda la flota en `a2a.toml` y `mcp.toml` o mediante los CRDs de Kubernetes
+  `SynapseA2aAgent` y `SynapseMcpServer` (`SYNAPSE_K8S_WATCH=true`); consulta
+  [Ejecutar más de una instancia](../deployment/production-checklist.md#running-more-than-one-instance)
+  y [Kubernetes y recarga en caliente](../deployment/kubernetes-and-hot-reload.md).
 - **SQLite es de un solo nodo.** Varias instancias necesitan un destino compartido, como
   Postgres; consulta [Destinos](../guides/cost-ledger.md#sinks).
 - **Las imágenes de Docker son solo `linux/amd64`.** En hosts ARM, ejecútalas con emulación

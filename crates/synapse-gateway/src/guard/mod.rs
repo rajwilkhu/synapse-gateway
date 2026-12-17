@@ -13,7 +13,8 @@ pub mod validate;
 pub use engine::{GuardDecision, GuardEngine, GuardLane, OutputScan, Screened};
 pub use model_armor::{ModelArmor, ModelArmorFailure, ModelArmorRawResult};
 pub use policy::{
-    Action, GuardrailsConfig, ModelArmorConfig, ModelArmorDirection, OnError, SdpAction,
+    Action, ClassifierConfig, ClassifierQuestion, DetailedScanner, GuardrailsConfig,
+    ModelArmorConfig, ModelArmorDirection, OnError, Policy, PolicyMode, ScannerSpec, SdpAction,
 };
 #[cfg(feature = "server")]
 pub use validate::{validate_a2a_policies, validate_mcp_policies};

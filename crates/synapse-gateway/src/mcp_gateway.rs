@@ -43,7 +43,7 @@ use tower::Service;
 use crate::auth::{AuthenticatedCtx, TlsConnectionMarker};
 use crate::error::GatewayError;
 use crate::extensions::{ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict};
-use crate::gateway::{Gateway, RequestCtx};
+use crate::gateway::{Gateway, GatewaySnapshot, RequestCtx};
 use crate::guard::leaves::{mcp_argument_leaves, mcp_call_result_leaves};
 use crate::guard::GuardLane;
 use crate::ledger::UsageEntry;
@@ -68,6 +68,12 @@ type UpstreamClient = RunningService<RoleClient, ClientInfo>;
 /// [`GatewayMcpHandler`] via HTTP request extensions.
 #[derive(Clone, Debug)]
 struct ResolvedMcpServer(String);
+
+/// Per-request [`GatewaySnapshot`] pinned at the HTTP boundary and forwarded
+/// into [`GatewayMcpHandler`] via HTTP request extensions so HTTP-boundary RBAC
+/// and inner MCP `list_tools` / `call_tool` evaluate the exact same snapshot.
+#[derive(Clone)]
+struct PinnedSnapshot(Arc<GatewaySnapshot>);
 
 /// Public `GET /mcp/servers` catalog response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,7 +398,8 @@ async fn handle_mcp_http_request(
 
     // Gate server-level RBAC BEFORE touching `StreamableHttpService` / `LocalSessionManager`
     // so unauthorized callers cannot allocate sessions, open SSE streams, or enumerate servers.
-    let access_policy = state.gateway.access_policy();
+    let snap = state.gateway.snapshot();
+    let access_policy = &snap.access_policy;
     if access_policy.is_enforcing() && !access_policy.allows_mcp_server(&ctx, &tenant, &server) {
         state.gateway.metrics.rbac_decision("mcp", "deny");
         if parts.method == Method::POST {
@@ -427,6 +434,7 @@ async fn handle_mcp_http_request(
                                     .mcp_request(&server, tool, "denied", elapsed);
                                 enqueue_mcp_usage(
                                     &state.gateway,
+                                    &snap,
                                     &ctx,
                                     &tenant,
                                     &server,
@@ -469,6 +477,7 @@ async fn handle_mcp_http_request(
     }
 
     let is_delete = parts.method == Method::DELETE;
+    parts.extensions.insert(PinnedSnapshot(Arc::clone(&snap)));
     let rebuilt_req = Request::from_parts(parts, Body::from(body_bytes));
     let mut svc = state.service.clone();
     let response = match Service::call(&mut svc, rebuilt_req).await {
@@ -521,11 +530,8 @@ async fn list_mcp_servers(
         &extensions,
     )?;
 
-    if state
-        .gateway
-        .extensions()
-        .is_active_for(ExtensionSurface::Mcp)
-    {
+    let snap = state.gateway.snapshot();
+    if snap.extensions.is_active_for(ExtensionSurface::Mcp) {
         let ext_req = ExtensionRequest {
             request_id: &request_id,
             surface: ExtensionSurface::Mcp,
@@ -536,9 +542,8 @@ async fn list_mcp_servers(
             target: ExtensionTarget::default(),
             inbound_headers: &headers,
         };
-        match state
-            .gateway
-            .extensions()
+        match snap
+            .extensions
             .evaluate(ctx, &ext_req, &state.gateway.metrics)
             .await
         {
@@ -556,7 +561,7 @@ async fn list_mcp_servers(
         }
     }
 
-    let policy = state.gateway.access_policy();
+    let policy = &snap.access_policy;
     let servers = state
         .registry
         .list()
@@ -895,6 +900,7 @@ impl McpClientPool {
 }
 
 struct McpRequestMeta {
+    snap: Arc<GatewaySnapshot>,
     server: String,
     ctx: RequestCtx,
     tenant: String,
@@ -910,7 +916,13 @@ fn extract_request_meta(
         .extensions
         .get::<axum::http::request::Parts>()
         .ok_or_else(|| McpError::internal_error("missing HTTP request context", None))?;
+    extract_request_meta_from_parts(gateway, parts)
+}
 
+fn extract_request_meta_from_parts(
+    gateway: &Gateway,
+    parts: &axum::http::request::Parts,
+) -> Result<McpRequestMeta, McpError> {
     let server = match parts.extensions.get::<ResolvedMcpServer>() {
         Some(ResolvedMcpServer(s)) => s.as_str(),
         None => parts
@@ -928,6 +940,12 @@ fn extract_request_meta(
         ));
     }
 
+    let snap = parts
+        .extensions
+        .get::<PinnedSnapshot>()
+        .map(|p| Arc::clone(&p.0))
+        .unwrap_or_else(|| gateway.snapshot());
+
     let auth_ctx = parts
         .extensions
         .get::<AuthenticatedCtx>()
@@ -942,6 +960,7 @@ fn extract_request_meta(
         .to_string();
 
     Ok(McpRequestMeta {
+        snap,
         server: server.to_string(),
         ctx,
         tenant,
@@ -950,8 +969,10 @@ fn extract_request_meta(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_mcp_usage(
     gateway: &Gateway,
+    snap: &GatewaySnapshot,
     ctx: &RequestCtx,
     tenant: &str,
     server: &str,
@@ -960,7 +981,7 @@ fn enqueue_mcp_usage(
     status: &'static str,
 ) {
     let route = format!("mcp:{server}");
-    let attr = gateway.attribution_of(ctx, &route);
+    let attr = Gateway::attribution_of_snap(snap, ctx, &route);
     gateway.ledger.enqueue(UsageEntry {
         ts: chrono::Utc::now(),
         tenant: tenant.to_string(),
@@ -1017,7 +1038,8 @@ impl ServerHandler for GatewayMcpHandler {
     ) -> Result<ListToolsResult, McpError> {
         let started = Instant::now();
         let mut meta = extract_request_meta(&self.gateway, &context)?;
-        let access_policy = self.gateway.access_policy();
+        let snap = Arc::clone(&meta.snap);
+        let access_policy = &snap.access_policy;
 
         if access_policy.is_enforcing() {
             if !access_policy.allows_mcp_server(&meta.ctx, &meta.tenant, &meta.server) {
@@ -1037,11 +1059,7 @@ impl ServerHandler for GatewayMcpHandler {
             self.gateway.metrics.rbac_decision("mcp", "allow");
         }
 
-        if self
-            .gateway
-            .extensions()
-            .is_active_for(ExtensionSurface::Mcp)
-        {
+        if snap.extensions.is_active_for(ExtensionSurface::Mcp) {
             let req_path = format!("/mcp/{}", meta.server);
             let ext_req = ExtensionRequest {
                 request_id: &meta.request_id,
@@ -1056,9 +1074,8 @@ impl ServerHandler for GatewayMcpHandler {
                 },
                 inbound_headers: &meta.headers,
             };
-            match self
-                .gateway
-                .extensions()
+            match snap
+                .extensions
                 .evaluate(meta.ctx.clone(), &ext_req, &self.gateway.metrics)
                 .await
             {
@@ -1196,6 +1213,7 @@ impl ServerHandler for GatewayMcpHandler {
     ) -> Result<CallToolResult, McpError> {
         let started = Instant::now();
         let mut meta = extract_request_meta(&self.gateway, &context)?;
+        let snap = Arc::clone(&meta.snap);
         let tool = request.name.to_string();
 
         if tool.trim().is_empty()
@@ -1210,7 +1228,7 @@ impl ServerHandler for GatewayMcpHandler {
 
         // Step 1 — RBAC check (before `registry.get` when enforcing so unauthorized
         // callers cannot enumerate registered vs unregistered MCP servers).
-        let access_policy = self.gateway.access_policy();
+        let access_policy = &snap.access_policy;
         if access_policy.is_enforcing() {
             if !access_policy.allows_mcp_tool(&meta.ctx, &meta.tenant, &meta.server, &tool) {
                 self.gateway.metrics.rbac_decision("mcp", "deny");
@@ -1222,6 +1240,7 @@ impl ServerHandler for GatewayMcpHandler {
                 );
                 enqueue_mcp_usage(
                     &self.gateway,
+                    &snap,
                     &meta.ctx,
                     &meta.tenant,
                     &meta.server,
@@ -1241,11 +1260,7 @@ impl ServerHandler for GatewayMcpHandler {
             self.gateway.metrics.rbac_decision("mcp", "allow");
         }
 
-        if self
-            .gateway
-            .extensions()
-            .is_active_for(ExtensionSurface::Mcp)
-        {
+        if snap.extensions.is_active_for(ExtensionSurface::Mcp) {
             let req_path = format!("/mcp/{}", meta.server);
             let ext_req = ExtensionRequest {
                 request_id: &meta.request_id,
@@ -1261,9 +1276,8 @@ impl ServerHandler for GatewayMcpHandler {
                 },
                 inbound_headers: &meta.headers,
             };
-            match self
-                .gateway
-                .extensions()
+            match snap
+                .extensions
                 .evaluate(meta.ctx.clone(), &ext_req, &self.gateway.metrics)
                 .await
             {
@@ -1285,6 +1299,7 @@ impl ServerHandler for GatewayMcpHandler {
                     );
                     enqueue_mcp_usage(
                         &self.gateway,
+                        &snap,
                         &meta.ctx,
                         &meta.tenant,
                         &meta.server,
@@ -1303,6 +1318,7 @@ impl ServerHandler for GatewayMcpHandler {
                     );
                     enqueue_mcp_usage(
                         &self.gateway,
+                        &snap,
                         &meta.ctx,
                         &meta.tenant,
                         &meta.server,
@@ -1333,6 +1349,7 @@ impl ServerHandler for GatewayMcpHandler {
         if let Err(err) = self
             .gateway
             .guard_lane(
+                &snap,
                 &route,
                 Some(policy),
                 GuardLane::Mcp,
@@ -1356,6 +1373,7 @@ impl ServerHandler for GatewayMcpHandler {
                     );
                     enqueue_mcp_usage(
                         &self.gateway,
+                        &snap,
                         &meta.ctx,
                         &meta.tenant,
                         &meta.server,
@@ -1383,6 +1401,7 @@ impl ServerHandler for GatewayMcpHandler {
                     );
                     enqueue_mcp_usage(
                         &self.gateway,
+                        &snap,
                         &meta.ctx,
                         &meta.tenant,
                         &meta.server,
@@ -1405,6 +1424,7 @@ impl ServerHandler for GatewayMcpHandler {
                     );
                     enqueue_mcp_usage(
                         &self.gateway,
+                        &snap,
                         &meta.ctx,
                         &meta.tenant,
                         &meta.server,
@@ -1428,6 +1448,7 @@ impl ServerHandler for GatewayMcpHandler {
             );
             enqueue_mcp_usage(
                 &self.gateway,
+                &snap,
                 &meta.ctx,
                 &meta.tenant,
                 &meta.server,
@@ -1473,6 +1494,7 @@ impl ServerHandler for GatewayMcpHandler {
                 );
                 enqueue_mcp_usage(
                     &self.gateway,
+                    &snap,
                     &meta.ctx,
                     &meta.tenant,
                     &meta.server,
@@ -1501,6 +1523,7 @@ impl ServerHandler for GatewayMcpHandler {
                 );
                 enqueue_mcp_usage(
                     &self.gateway,
+                    &snap,
                     &meta.ctx,
                     &meta.tenant,
                     &meta.server,
@@ -1513,10 +1536,9 @@ impl ServerHandler for GatewayMcpHandler {
         };
 
         // Step 4 — Output Guardrails (`GuardLane::Mcp`).
-        if self.gateway.guard.has_output(policy) {
+        if snap.guard.has_output(policy) {
             let scan_started = Instant::now();
-            let scan = match self
-                .gateway
+            let scan = match snap
                 .guard
                 .screen_output_segments_async(
                     policy,
@@ -1527,7 +1549,7 @@ impl ServerHandler for GatewayMcpHandler {
             {
                 Ok(scan) => scan,
                 Err(GatewayError::GuardUnavailable { policy }) => {
-                    self.gateway.guard.record_lane_output_scan(
+                    snap.guard.record_lane_output_scan(
                         &policy,
                         GuardLane::Mcp,
                         "model_armor_error",
@@ -1542,6 +1564,7 @@ impl ServerHandler for GatewayMcpHandler {
                     );
                     enqueue_mcp_usage(
                         &self.gateway,
+                        &snap,
                         &meta.ctx,
                         &meta.tenant,
                         &meta.server,
@@ -1564,6 +1587,7 @@ impl ServerHandler for GatewayMcpHandler {
                     );
                     enqueue_mcp_usage(
                         &self.gateway,
+                        &snap,
                         &meta.ctx,
                         &meta.tenant,
                         &meta.server,
@@ -1574,7 +1598,7 @@ impl ServerHandler for GatewayMcpHandler {
                     return Err(McpError::internal_error("Internal guardrail error", None));
                 }
             };
-            self.gateway.guard.record_lane_output_scan(
+            snap.guard.record_lane_output_scan(
                 policy,
                 GuardLane::Mcp,
                 scan.outcome,
@@ -1590,6 +1614,7 @@ impl ServerHandler for GatewayMcpHandler {
                 );
                 enqueue_mcp_usage(
                     &self.gateway,
+                    &snap,
                     &meta.ctx,
                     &meta.tenant,
                     &meta.server,
@@ -1623,6 +1648,7 @@ impl ServerHandler for GatewayMcpHandler {
         );
         enqueue_mcp_usage(
             &self.gateway,
+            &snap,
             &meta.ctx,
             &meta.tenant,
             &meta.server,
@@ -2042,5 +2068,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn extract_request_meta_reuses_http_boundary_pinned_snapshot_across_reload() {
+        let gw = test_gateway_with_timeout(Duration::from_secs(2));
+        let pinned_v1 = gw.snapshot();
+        assert_eq!(pinned_v1.revision, 1);
+
+        // Swap gateway to revision 2 with an enforcing RBAC policy.
+        let enforcing_v2 = Arc::new(
+            crate::rbac::AccessPolicy::from_toml_str(
+                r#"
+                [[rules]]
+                tenants = ["acme"]
+                mcp = [{ server = "erp", tools = ["read_*"] }]
+                "#,
+            )
+            .unwrap(),
+        );
+        let swapped_v2 = gw.swap_snapshot(crate::gateway::GatewaySnapshot::new(
+            crate::gateway::GatewaySnapshotParts {
+                routes: Arc::clone(pinned_v1.routes()),
+                catalog: Arc::clone(pinned_v1.catalog()),
+                pricing: Arc::clone(pinned_v1.pricing()),
+                embed_routes: Arc::clone(pinned_v1.embed_routes()),
+                embedders: pinned_v1.embedders().clone(),
+                guard: Arc::clone(pinned_v1.guard()),
+                ai_task_types: Arc::clone(pinned_v1.ai_task_types()),
+                harnesses: Arc::clone(pinned_v1.harnesses()),
+                access_policy: enforcing_v2,
+                extensions: Arc::clone(pinned_v1.extensions()),
+            },
+        ));
+        assert_eq!(swapped_v2.revision, 2);
+        assert_eq!(gw.revision(), 2);
+
+        // 1. With `PinnedSnapshot` on `http::request::Parts`, `extract_request_meta_from_parts`
+        // reuses the HTTP-boundary v1 snapshot instead of re-reading v2 from `gateway`.
+        let (mut parts_pinned, _) = Request::builder()
+            .method("POST")
+            .uri("/mcp/erp")
+            .body(Body::empty())
+            .unwrap()
+            .into_parts();
+        parts_pinned
+            .extensions
+            .insert(ResolvedMcpServer("erp".into()));
+        parts_pinned
+            .extensions
+            .insert(PinnedSnapshot(Arc::clone(&pinned_v1)));
+
+        let meta_pinned = extract_request_meta_from_parts(&gw, &parts_pinned).unwrap();
+        assert!(Arc::ptr_eq(&meta_pinned.snap, &pinned_v1));
+        assert_eq!(meta_pinned.snap.revision, 1);
+        assert!(!meta_pinned.snap.access_policy().is_enforcing());
+
+        // 2. Without `PinnedSnapshot` extension, falls back to `gateway.snapshot()` (v2).
+        let (parts_unpinned, _) = Request::builder()
+            .method("POST")
+            .uri("/mcp/erp")
+            .body(Body::empty())
+            .unwrap()
+            .into_parts();
+        let meta_unpinned = extract_request_meta_from_parts(&gw, &parts_unpinned).unwrap();
+        assert!(Arc::ptr_eq(&meta_unpinned.snap, &swapped_v2));
+        assert_eq!(meta_unpinned.snap.revision, 2);
+        assert!(meta_unpinned.snap.access_policy().is_enforcing());
     }
 }

@@ -1,14 +1,15 @@
 //! Embedding route table: alias → declared output dimension + ordered fallback legs.
 use crate::routing::table::ChainLeg;
-use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Debug, Clone, Deserialize)]
-struct EmbeddingEntry {
-    dimensions: u32,
-    legs: Vec<ChainLeg>,
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingEntry {
+    pub dimensions: u32,
+    pub legs: Vec<ChainLeg>,
     #[serde(default)]
-    policy: Option<String>,
+    pub policy: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,6 +64,34 @@ impl EmbeddingRouteTable {
         let mut v: Vec<String> = self.routes.keys().cloned().collect();
         v.sort();
         v
+    }
+
+    pub fn len(&self) -> usize {
+        self.routes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    /// Merge `overlays` on top of `self`, validating dimensions and legs.
+    pub fn with_overlays(
+        &self,
+        overlays: BTreeMap<String, EmbeddingEntry>,
+    ) -> anyhow::Result<Self> {
+        let mut routes = self.routes.clone();
+        for (alias, entry) in overlays {
+            anyhow::ensure!(
+                entry.dimensions > 0,
+                "embedding alias '{alias}' has dimensions = 0"
+            );
+            anyhow::ensure!(
+                !entry.legs.is_empty(),
+                "embedding alias '{alias}' has no legs"
+            );
+            routes.insert(alias, entry);
+        }
+        Ok(Self { routes })
     }
 
     /// This table with every leg belonging to `drop` removed, and any alias left
@@ -199,5 +228,42 @@ mod tests {
         assert_eq!(table.route_policies(), vec![("guarded", "secrets_only")]);
         let pruned = table.without_providers(&HashSet::from(["openai".to_string()]));
         assert_eq!(pruned.policy_of("guarded"), Some("secrets_only"));
+    }
+
+    #[test]
+    fn with_overlays_merges_and_validates_entries() {
+        let base = EmbeddingRouteTable::from_toml_str(SAMPLE).unwrap();
+        let merged = base
+            .with_overlays(BTreeMap::from([(
+                "crd-embed".into(),
+                EmbeddingEntry {
+                    dimensions: 1536,
+                    legs: vec![ChainLeg {
+                        provider: "openai".into(),
+                        model: "text-embedding-3-large".into(),
+                        ..Default::default()
+                    }],
+                    policy: Some("strict".into()),
+                },
+            )]))
+            .unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged.dimensions("crd-embed"), Some(1536));
+        assert_eq!(merged.policy_of("crd-embed"), Some("strict"));
+
+        assert!(base
+            .with_overlays(BTreeMap::from([(
+                "bad".into(),
+                EmbeddingEntry {
+                    dimensions: 0,
+                    legs: vec![ChainLeg {
+                        provider: "openai".into(),
+                        model: "m".into(),
+                        ..Default::default()
+                    }],
+                    policy: None,
+                },
+            )]))
+            .is_err());
     }
 }

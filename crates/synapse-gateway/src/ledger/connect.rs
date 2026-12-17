@@ -169,34 +169,14 @@ mod tests {
 
     #[tokio::test]
     async fn build_store_falls_back_to_noop_when_connect_fails() {
-        let config = Config {
-            addr: "0.0.0.0:8080".into(),
-            metrics_addr: "0.0.0.0:9090".into(),
-            routes_path: "config/routes.toml".into(),
-            pricing_path: "config/pricing.toml".into(),
-            guardrails_path: "config/guardrails.toml".into(),
-            a2a_path: "config/a2a.toml".into(),
-            mcp_path: "config/mcp.toml".into(),
-            access_policy_path: "config/access_policy.toml".into(),
-            access_policy_mode: crate::config::AccessPolicyMode::Optional,
-            extensions_path: "config/extensions.toml".into(),
-            extensions_mode: crate::extensions::ExtensionsMode::Optional,
-            ai_task_types_path: "config/ai_task_types.toml".into(),
-            ledger_backends: vec![LedgerBackend::Postgres],
-            default_tenant: "unattributed".into(),
-            request_timeout: std::time::Duration::from_secs(120),
-            stream_idle_timeout: std::time::Duration::from_secs(60),
-            embed_default_input_per_mtok: 0.10,
-            env: HashMap::from([(
+        let config = Config::from_env_map(&HashMap::from([
+            ("SYNAPSE_LEDGER_BACKEND".into(), "postgres".into()),
+            (
                 "SYNAPSE_LEDGER_POSTGRES_DSN".into(),
                 "postgres://invalid.invalid:5432/nope".into(),
-            )]),
-            provider_validation: crate::config::ProviderValidation::Strict,
-            guardrails_mode: crate::config::GuardrailsMode::Required,
-            passthrough_models: crate::config::PassthroughModels::Routed,
-            admin_addr: crate::config::AdminAddr::Listen(crate::config::DEFAULT_ADMIN_ADDR.into()),
-            identity: Default::default(),
-        };
+            ),
+        ]))
+        .unwrap();
         let store = build_store(&config, GatewayMetrics::noop()).await;
         // NoopLedger: record always succeeds without persisting.
         store
@@ -231,31 +211,11 @@ mod tests {
     #[cfg(feature = "ledger-sqlite")]
     #[tokio::test]
     async fn build_store_uses_sqlite_when_available() {
-        let config = Config {
-            addr: "0.0.0.0:8080".into(),
-            metrics_addr: "0.0.0.0:9090".into(),
-            routes_path: "config/routes.toml".into(),
-            pricing_path: "config/pricing.toml".into(),
-            guardrails_path: "config/guardrails.toml".into(),
-            a2a_path: "config/a2a.toml".into(),
-            mcp_path: "config/mcp.toml".into(),
-            access_policy_path: "config/access_policy.toml".into(),
-            access_policy_mode: crate::config::AccessPolicyMode::Optional,
-            extensions_path: "config/extensions.toml".into(),
-            extensions_mode: crate::extensions::ExtensionsMode::Optional,
-            ai_task_types_path: "config/ai_task_types.toml".into(),
-            ledger_backends: vec![LedgerBackend::Sqlite],
-            default_tenant: "unattributed".into(),
-            request_timeout: std::time::Duration::from_secs(120),
-            stream_idle_timeout: std::time::Duration::from_secs(60),
-            embed_default_input_per_mtok: 0.10,
-            env: HashMap::from([("SYNAPSE_LEDGER_SQLITE_DSN".into(), "sqlite::memory:".into())]),
-            provider_validation: crate::config::ProviderValidation::Strict,
-            guardrails_mode: crate::config::GuardrailsMode::Required,
-            passthrough_models: crate::config::PassthroughModels::Routed,
-            admin_addr: crate::config::AdminAddr::Listen(crate::config::DEFAULT_ADMIN_ADDR.into()),
-            identity: Default::default(),
-        };
+        let config = Config::from_env_map(&HashMap::from([
+            ("SYNAPSE_LEDGER_BACKEND".into(), "sqlite".into()),
+            ("SYNAPSE_LEDGER_SQLITE_DSN".into(), "sqlite::memory:".into()),
+        ]))
+        .unwrap();
         let store = build_store(&config, GatewayMetrics::noop()).await;
         let entry = crate::ledger::UsageEntry {
             ts: chrono::Utc::now(),

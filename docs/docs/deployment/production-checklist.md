@@ -1,5 +1,5 @@
 ---
-sidebar_position: 3
+sidebar_position: 4
 title: Production checklist
 description: What to decide and configure before the Synapse gateway serves real traffic, from image tags and credentials to the ledger, metrics and inbound authentication.
 ---
@@ -13,10 +13,13 @@ that explains the setting in full.
   `sustentabilitas/synapse-gateway:2.0.0`, not `latest` or `edge`, so a restart never
   changes the version you run. Read the changelog before you move the tag. See
   [Docker](docker.md#images).
-- [ ] **Mount your own `/app/config`.** The image's built-in configuration is an example.
-  Keep your `routes.toml`, `pricing.toml` and optional files in version control and mount
-  them read-only. The gateway reads them once at startup and has no reload endpoint, so a
-  change needs a restart. See [Docker](docker.md#configuration).
+- [ ] **Mount your own `/app/config` (or enable Kubernetes CRDs).** The image's built-in
+  configuration is an example. Keep your `routes.toml`, `pricing.toml` and optional files in
+  version control and mount them read-only, or manage routes, guardrails, RBAC, MCP servers, and
+  A2A agents via `synapse.sustentabilitas.io/v1alpha1` CRDs (`SYNAPSE_K8S_WATCH=true`). Enable
+  `SYNAPSE_CONFIG_WATCH=true` (or call `POST /internal/reload` / send `SIGHUP`) to apply file and
+  ConfigMap updates atomically without restarting. See [Docker](docker.md#configuration) and
+  [Kubernetes and hot-reload](kubernetes-and-hot-reload.md).
 - [ ] **Keep strict provider validation.** Leave `SYNAPSE_PROVIDER_VALIDATION` unset or
   `strict`, so a missing credential stops the gateway at startup instead of silently dropping
   legs from your routes. See
@@ -79,10 +82,10 @@ that explains the setting in full.
 - [ ] **Set the tenant at the proxy.** Clients can send any `x-synapse-tenant`. If
   attribution matters, have your proxy set the header from the authenticated identity,
   overwriting the client's value. See [Tenant attribution](../guides/tenant-attribution.md).
-- [ ] **Block the internal endpoints.** The A2A registry's admin endpoints, `POST
-  /internal/a2a/agents` and `DELETE /internal/a2a/agents/{id}`, are served on
-  `SYNAPSE_ADMIN_ADDR`. Keep it unset (loopback) or reachable only from agent hosts; avoid
-  `shared`.
+- [ ] **Block the internal endpoints.** The admin endpoints (`/internal/reload`,
+  `/internal/reload/status`, `/internal/a2a/*`, and `/internal/mcp/*`) are served on
+  `SYNAPSE_ADMIN_ADDR`. Keep it unset (loopback) or reachable only from trusted internal hosts;
+  avoid `shared` unless `GatewayAuth` is enforced.
 - [ ] **Guard every lane.** Define a `default` policy or a policy per route and embedding
   alias. Keep `SYNAPSE_GUARDRAILS=required` and `SYNAPSE_PASSTHROUGH_MODELS=routed`.
 - [ ] **Configure guardrails.** Add a `guardrails.toml` with a `default` policy, rolled out in
@@ -96,11 +99,15 @@ that explains the setting in full.
 
 - [ ] **Share the ledger.** Every replica writes its own rows; point them all at the same
   Postgres database or message topic.
-- [ ] **Seed the A2A registry from a file.** The registry is in memory, per instance: an agent
-  registered through `POST /internal/a2a/agents` exists only on the replica that received the
-  call, and every registration is lost on restart. Seed agents from `a2a.toml` on every
-  replica instead.
-- [ ] **Drain before stopping.** The gateway does not finish in-flight requests on shutdown.
-  Remove an instance from your load balancer before you stop it, and use an init process so
-  it exits promptly. See [Stopping](docker.md#stopping).
+- [ ] **Declare shared A2A and MCP registries.** Runtime registrations through
+  `POST /internal/a2a/agents` and `POST /internal/mcp/servers` live in memory on the replica that
+  received the call. Seed fleet-wide entries from `a2a.toml` and `mcp.toml` or reconcile them
+  across every replica with `SynapseA2aAgent` and `SynapseMcpServer` CRDs
+  (`SYNAPSE_K8S_WATCH=true`).
+- [ ] **Align stop grace periods with `SYNAPSE_SHUTDOWN_TIMEOUT_SECS`.** On `SIGTERM`, the gateway
+  drains active HTTP/TLS streams and flushes queued ledger rows within
+  `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` (default `30`s). Set `stop_grace_period: 35s` in Compose or
+  `terminationGracePeriodSeconds: 45` (plus any `preStop` delay) in Kubernetes so the runtime never
+  sends `SIGKILL` mid-drain. See [Stopping](docker.md#stopping) and
+  [Kubernetes and hot-reload](kubernetes-and-hot-reload.md#graceful-shutdown).
 - [ ] **Probe `/health`.** It returns `200` with the body `ok` once the API listener is up.

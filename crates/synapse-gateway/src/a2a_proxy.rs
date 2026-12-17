@@ -27,10 +27,10 @@ use synapse_a2a::{is_valid_agent_id, A2aRegistry};
 use crate::auth::AuthenticatedCtx;
 use crate::error::GatewayError;
 use crate::extensions::{ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict};
-use crate::gateway::{Gateway, RequestCtx};
+use crate::gateway::{Gateway, GatewaySnapshot, RequestCtx};
 use crate::guard::leaves::{a2a_request_leaves, a2a_result_leaves};
 use crate::guard::output::worse_outcome;
-use crate::guard::{GuardDecision, GuardLane};
+use crate::guard::{GuardDecision, GuardEngine, GuardLane};
 use crate::ledger::UsageEntry;
 use crate::server::stamped_ctx;
 
@@ -98,8 +98,9 @@ pub async fn a2a_discovery_rbac_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let policy = gateway.access_policy();
-    let extensions = gateway.extensions();
+    let snap = gateway.snapshot();
+    let policy = &snap.access_policy;
+    let extensions = &snap.extensions;
     let ext_active = extensions.is_active_for(ExtensionSurface::A2a);
     if !policy.is_enforcing() && !ext_active {
         return next.run(req).await;
@@ -169,7 +170,6 @@ pub async fn a2a_discovery_rbac_middleware(
         let Ok(mut catalog) = serde_json::from_slice::<synapse_a2a::A2aCatalog>(&bytes) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
-        let policy = gateway.access_policy();
         catalog
             .agents
             .retain(|a| policy.allows_a2a_agent(&ctx, &tenant, &a.id));
@@ -362,8 +362,9 @@ async fn proxy_a2a_agent(
     let wants_stream = accept_sse || STREAMING_METHODS.contains(&method.as_str());
     let initial_mode = if wants_stream { "stream" } else { "unary" };
 
+    let snap = state.gateway.snapshot();
     let route = format!("a2a:{id}");
-    let access_policy = state.gateway.access_policy();
+    let access_policy = &snap.access_policy;
     if access_policy.is_enforcing() {
         if !access_policy.allows_a2a_agent(&ctx, &tenant, &id) {
             state.gateway.metrics.rbac_decision("a2a", "deny");
@@ -376,6 +377,7 @@ async fn proxy_a2a_agent(
             );
             enqueue_a2a_usage(
                 &state.gateway,
+                &snap,
                 &ctx,
                 &tenant,
                 &id,
@@ -396,11 +398,7 @@ async fn proxy_a2a_agent(
         state.gateway.metrics.rbac_decision("a2a", "allow");
     }
 
-    if state
-        .gateway
-        .extensions()
-        .is_active_for(ExtensionSurface::A2a)
-    {
+    if snap.extensions.is_active_for(ExtensionSurface::A2a) {
         let req_path = format!("/a2a/agents/{id}");
         let ext_req = ExtensionRequest {
             request_id: &request_id,
@@ -415,9 +413,8 @@ async fn proxy_a2a_agent(
             },
             inbound_headers: &headers,
         };
-        match state
-            .gateway
-            .extensions()
+        match snap
+            .extensions
             .evaluate(ctx.clone(), &ext_req, &state.gateway.metrics)
             .await
         {
@@ -440,6 +437,7 @@ async fn proxy_a2a_agent(
                 );
                 enqueue_a2a_usage(
                     &state.gateway,
+                    &snap,
                     &ctx,
                     &tenant,
                     &id,
@@ -467,6 +465,7 @@ async fn proxy_a2a_agent(
                 );
                 enqueue_a2a_usage(
                     &state.gateway,
+                    &snap,
                     &ctx,
                     &tenant,
                     &id,
@@ -489,6 +488,7 @@ async fn proxy_a2a_agent(
 
     let telemetry = A2aTelemetryCtx {
         gateway: &state.gateway,
+        snap: &snap,
         ctx: &ctx,
         tenant: &tenant,
         agent_id: &id,
@@ -522,6 +522,7 @@ async fn proxy_a2a_agent(
             state
                 .gateway
                 .guard_lane(
+                    &snap,
                     &route,
                     Some(policy),
                     GuardLane::A2a,
@@ -701,10 +702,11 @@ async fn proxy_a2a_agent(
         .unwrap_or_default();
 
     if status.is_success() && media_type == "text/event-stream" {
-        let has_output = state.gateway.guard.has_output(policy);
-        let has_output_model_armor = state.gateway.guard.has_output_model_armor(policy);
+        let has_output = snap.guard.has_output(policy);
+        let has_output_model_armor = snap.guard.has_output_model_armor(policy);
         let finalizer = A2aStreamFinalizer {
             gateway: state.gateway.clone(),
+            snap: snap.clone(),
             ctx,
             tenant,
             agent_id: id,
@@ -809,11 +811,11 @@ async fn handle_unary_response(
         match serde_json::from_slice::<Value>(&final_bytes) {
             Ok(Value::Object(mut resp_obj)) => {
                 let has_rpc_error = resp_obj.get("error").is_some_and(|e| !e.is_null());
-                if telemetry.gateway.guard.has_output(policy) {
+                if telemetry.snap.guard.has_output(policy) {
                     if let Some(result_mut) = resp_obj.get_mut("result") {
                         let scan_started = Instant::now();
                         let scan = match telemetry
-                            .gateway
+                            .snap
                             .guard
                             .screen_output_segments_async(
                                 policy,
@@ -824,7 +826,7 @@ async fn handle_unary_response(
                         {
                             Ok(scan) => scan,
                             Err(GatewayError::GuardUnavailable { policy }) => {
-                                telemetry.gateway.guard.record_lane_output_scan(
+                                telemetry.snap.guard.record_lane_output_scan(
                                     &policy,
                                     GuardLane::A2a,
                                     "model_armor_error",
@@ -855,7 +857,7 @@ async fn handle_unary_response(
                                 );
                             }
                         };
-                        telemetry.gateway.guard.record_lane_output_scan(
+                        telemetry.snap.guard.record_lane_output_scan(
                             policy,
                             GuardLane::A2a,
                             scan.outcome,
@@ -1047,6 +1049,7 @@ fn insert_verified_header(
 
 struct A2aTelemetryCtx<'a> {
     gateway: &'a Gateway,
+    snap: &'a GatewaySnapshot,
     ctx: &'a RequestCtx,
     tenant: &'a str,
     agent_id: &'a str,
@@ -1067,6 +1070,7 @@ impl A2aTelemetryCtx<'_> {
         );
         enqueue_a2a_usage(
             self.gateway,
+            self.snap,
             self.ctx,
             self.tenant,
             self.agent_id,
@@ -1077,8 +1081,10 @@ impl A2aTelemetryCtx<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_a2a_usage(
     gateway: &Gateway,
+    snap: &GatewaySnapshot,
     ctx: &RequestCtx,
     tenant: &str,
     agent_id: &str,
@@ -1086,7 +1092,7 @@ fn enqueue_a2a_usage(
     request_id: &str,
     status: &'static str,
 ) {
-    let attr = gateway.attribution_of(ctx, route);
+    let attr = Gateway::attribution_of_snap(snap, ctx, route);
     gateway.ledger.enqueue(UsageEntry {
         ts: chrono::Utc::now(),
         tenant: tenant.to_string(),
@@ -1135,6 +1141,7 @@ fn find_sse_frame_boundary(window: &[u8], search_from: usize) -> Option<(usize, 
 
 struct A2aStreamFinalizer {
     gateway: Arc<Gateway>,
+    snap: Arc<GatewaySnapshot>,
     ctx: RequestCtx,
     tenant: String,
     agent_id: String,
@@ -1161,7 +1168,7 @@ impl A2aStreamFinalizer {
         if self.has_output {
             self.matched_scanners.sort();
             self.matched_scanners.dedup();
-            self.gateway.guard.record_lane_output_scan(
+            self.snap.guard.record_lane_output_scan(
                 &self.policy,
                 GuardLane::A2a,
                 self.agg_outcome,
@@ -1178,6 +1185,7 @@ impl A2aStreamFinalizer {
         );
         enqueue_a2a_usage(
             &self.gateway,
+            &self.snap,
             &self.ctx,
             &self.tenant,
             &self.agent_id,
@@ -1231,7 +1239,7 @@ impl A2aStreamFinalizer {
         if self.has_output {
             if let Some(result_mut) = obj.get_mut("result") {
                 let scan_started = Instant::now();
-                let scan = self.gateway.guard.screen_output_segments(
+                let scan = self.snap.guard.screen_output_segments(
                     &self.policy,
                     GuardLane::A2a,
                     a2a_result_leaves(result_mut),
@@ -1325,7 +1333,7 @@ struct AsyncFrameInspection {
 }
 
 async fn inspect_frame_async(
-    gateway: Arc<Gateway>,
+    guard: Arc<GuardEngine>,
     policy: String,
     rpc_id: Value,
     frame_bytes: Vec<u8>,
@@ -1368,8 +1376,7 @@ async fn inspect_frame_async(
 
     if let Some(result_mut) = obj.get_mut("result") {
         let scan_started = Instant::now();
-        let res = gateway
-            .guard
+        let res = guard
             .screen_output_segments_async(&policy, GuardLane::A2a, a2a_result_leaves(result_mut))
             .await;
         let scan_secs = scan_started.elapsed().as_secs_f64();
@@ -1718,11 +1725,11 @@ where
                         frame_bytes,
                         delimiter,
                     } => {
-                        let gw = this.finalizer.gateway.clone();
+                        let guard = this.finalizer.snap.guard.clone();
                         let pol = this.finalizer.policy.clone();
                         let rpc_id = this.rpc_id.clone();
                         this.in_flight = Some(Box::pin(inspect_frame_async(
-                            gw,
+                            guard,
                             pol,
                             rpc_id,
                             frame_bytes,
@@ -1857,6 +1864,7 @@ mod tests {
 
         // 1. Multi-frame single chunk with trailing partial frame:
         let multi_finalizer = A2aStreamFinalizer {
+            snap: gw.snapshot(),
             gateway: gw.clone(),
             ctx: RequestCtx::default(),
             tenant: "acme".into(),
@@ -1890,6 +1898,7 @@ mod tests {
 
         // 2. Trickled 64-byte chunks up to MAX_SSE_FRAME_BYTES + 1 complete in linear time (<50ms):
         let trickle_finalizer = A2aStreamFinalizer {
+            snap: gw.snapshot(),
             gateway: gw,
             ctx: RequestCtx::default(),
             tenant: "acme".into(),
@@ -1933,6 +1942,7 @@ mod tests {
     async fn sse_frame_overflow_emits_terminal_32003_and_records_upstream_error() {
         let (gw, store, exporter) = build_test_gateway(None);
         let finalizer = A2aStreamFinalizer {
+            snap: gw.snapshot(),
             gateway: gw,
             ctx: RequestCtx::default(),
             tenant: "acme".into(),
@@ -1993,6 +2003,7 @@ mod tests {
 
         // 1. Trailing EOF frame without \n\n is masked and emitted.
         let finalizer = A2aStreamFinalizer {
+            snap: gw.snapshot(),
             gateway: gw.clone(),
             ctx: RequestCtx::default(),
             tenant: "acme".into(),
@@ -2032,6 +2043,7 @@ mod tests {
         // 2. Client disconnect mid-stream (Drop before EOF) records metrics & ledger once.
         {
             let disconnect_finalizer = A2aStreamFinalizer {
+                snap: gw.snapshot(),
                 gateway: gw,
                 ctx: RequestCtx::default(),
                 tenant: "acme".into(),

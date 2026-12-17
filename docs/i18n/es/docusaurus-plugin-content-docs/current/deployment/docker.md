@@ -149,24 +149,28 @@ solo sirve métricas de Prometheus, en `/metrics` y `/`; todos los demás endpoi
 `/health`, están en el puerto de la API. Publica el puerto de métricas solo en tu red de
 monitorización.
 
-`SYNAPSE_ADMIN_ADDR` (por defecto `127.0.0.1:8081`) sirve los endpoints de administración de
-A2A. Dentro de un contenedor, `127.0.0.1` es el loopback del propio contenedor, así que nada
-fuera de él puede alcanzarlos. Para que los hosts de agentes puedan registrarse, define
-`SYNAPSE_ADMIN_ADDR=0.0.0.0:8081` y publica ese puerto solo a ellos, o define
-`SYNAPSE_ADMIN_ADDR=shared` para servir los endpoints en el puerto de la API. Consulta
-[Seguridad](../operating/security.md#the-a2a-admin-endpoints-are-open).
+`SYNAPSE_ADMIN_ADDR` (por defecto `127.0.0.1:8081`) sirve los endpoints internos de administración
+(`/internal/reload`, `/internal/reload/status`, `/internal/a2a/*` y `/internal/mcp/*`). Dentro de un
+contenedor, `127.0.0.1` es el loopback del propio contenedor, así que nada fuera de él puede
+alcanzarlos. Para que hosts internos de confianza puedan acceder, define
+`SYNAPSE_ADMIN_ADDR=0.0.0.0:8081` y publica ese puerto solo en una red privada, o define
+`SYNAPSE_ADMIN_ADDR=shared` para servir los endpoints en el puerto de la API detrás de
+`GatewayAuth`. Consulta [Seguridad](../operating/security.md#the-a2a-admin-endpoints-are-open).
 
 ### Parada {#stopping}
 
-El gateway no instala manejadores de señales y la imagen no tiene proceso init. Linux no
-entrega `SIGTERM` al proceso 1 de un contenedor a menos que este gestione la señal, así que
-`docker stop` puede agotar su periodo de gracia (10 segundos por defecto) antes de matar el
-gateway. Añade `--init` a `docker run`, o `init: true` en Compose, para que el gateway termine
-en cuanto reciba la señal.
+`synapse-gateway` instala manejadores de `SIGTERM` y `SIGINT` directamente en el proceso 1. Cuando
+`docker stop` envía `SIGTERM`, el gateway deja de aceptar nuevas conexiones HTTP, TLS/mTLS, de
+administración y de métricas, espera a que terminen los streams activos y vacía las filas en cola
+del registro de costes mediante `LedgerHandle::shutdown` dentro de `SYNAPSE_SHUTDOWN_TIMEOUT_SECS`
+(por defecto `30` segundos).
 
-En cualquier caso, el gateway no hace un cierre ordenado: las peticiones en curso se cortan, y
-las filas del registro de costes que aún están en cola en memoria se pierden. Deja de enviar tráfico a una
-instancia antes de pararla.
+El tiempo de gracia por defecto de Docker (`10` segundos) es menor que
+`SYNAPSE_SHUTDOWN_TIMEOUT_SECS=30`, así que configura el periodo de gracia del contenedor por encima
+de `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` —por ejemplo `docker stop --time 35 synapse` o
+`stop_grace_period: 35s` en Docker Compose— para evitar que `SIGKILL` corte un stream largo o el
+vaciado del registro de costes. Consulta
+[Kubernetes y recarga en caliente](kubernetes-and-hot-reload.md#graceful-shutdown).
 
 ## Construir la imagen {#build-the-image}
 
@@ -200,7 +204,6 @@ El proxy escucha en las direcciones de su archivo de configuración: `addr` (`0.
 el ejemplo) para el tráfico, `admin_addr` (`127.0.0.1:8788`) para su API de administración y
 `metrics_addr` (`0.0.0.0:9090`) para las métricas. `SYNAPSE_PROXY_ADDR` sobrescribe `addr`.
 Con la API de administración en `127.0.0.1`, solo pueden alcanzarla los procesos dentro del
-contenedor, o del mismo pod. A diferencia del gateway, el proxy hace un cierre ordenado al
-recibir `SIGTERM`: su sonda de disponibilidad, `GET /healthz/readiness`, empieza a devolver
-`503`, y alrededor de un segundo después deja de aceptar conexiones y espera a que terminen las
-peticiones en curso.
+contenedor, o del mismo pod. Al recibir `SIGTERM`, el proxy hace un cierre ordenado: su sonda de
+disponibilidad, `GET /healthz/readiness`, empieza a devolver `503`, y alrededor de un segundo
+después deja de aceptar conexiones y espera a que terminen las peticiones en curso.

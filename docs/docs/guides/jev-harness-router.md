@@ -23,7 +23,7 @@ a 2D harness route in `config/harnesses.toml` evaluates two orthogonal axes at o
 2. `[harnesses.<id>]`: UHP harness seeds returned by `GET /v1/harnesses`. Setting `base = "auto"` delegates base selection to `route`.
 3. `[harness_routes.<alias>]`: static or `strategy = "jev"` 2D routing tables.
 
-```toml
+```toml title="config/harnesses.toml"
 [bases.pi]
 label = "Pi Coding Agent"
 wire = ["openai_chat", "gemini_native"]

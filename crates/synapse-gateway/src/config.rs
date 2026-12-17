@@ -17,6 +17,15 @@ pub struct Config {
     pub extensions_path: String,
     pub extensions_mode: crate::extensions::ExtensionsMode,
     pub ai_task_types_path: String,
+    pub harnesses_path: String,
+    pub config_watch: bool,
+    pub config_watch_interval: Duration,
+    pub k8s_watch: bool,
+    pub k8s_api_url: Option<String>,
+    pub k8s_namespace: Option<String>,
+    pub k8s_token_path: String,
+    pub k8s_ca_path: String,
+    pub shutdown_timeout: Duration,
     pub ledger_backends: Vec<LedgerBackend>,
     pub default_tenant: String,
     pub request_timeout: Duration,
@@ -391,9 +400,9 @@ impl IdentitySettings {
     }
 }
 
-/// Validate and normalize `SYNAPSE_PUBLIC_URL` (`http` or `https`, non-empty host, no userinfo,
-/// query, or fragment).
-pub fn validate_public_url(raw: &str) -> anyhow::Result<String> {
+/// Validate and normalize an HTTP(S) base URL (`http` or `https`, non-empty host,
+/// no userinfo, query, fragment, or control characters), trimming trailing `/`.
+fn validate_base_http_url(raw: &str, var_name: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed
@@ -401,32 +410,82 @@ pub fn validate_public_url(raw: &str) -> anyhow::Result<String> {
             .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'?' | b'#' | b'@' | b'\\'))
     {
         anyhow::bail!(
-            "invalid SYNAPSE_PUBLIC_URL '{raw}': must not contain userinfo, query, fragment, or control characters"
+            "invalid {var_name} '{raw}': must not contain userinfo, query, fragment, or control characters"
         );
     }
 
     let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| anyhow::anyhow!("invalid SYNAPSE_PUBLIC_URL '{raw}': {e}"))?;
+        .map_err(|e| anyhow::anyhow!("invalid {var_name} '{raw}': {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         anyhow::bail!(
-            "invalid SYNAPSE_PUBLIC_URL '{raw}': scheme must be 'http' or 'https', got '{}'",
+            "invalid {var_name} '{raw}': scheme must be 'http' or 'https', got '{}'",
             parsed.scheme()
         );
     }
     if parsed.host_str().is_none_or(str::is_empty) {
-        anyhow::bail!("invalid SYNAPSE_PUBLIC_URL '{raw}': missing host");
+        anyhow::bail!("invalid {var_name} '{raw}': missing host");
     }
     if !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
-        anyhow::bail!(
-            "invalid SYNAPSE_PUBLIC_URL '{raw}': must not contain userinfo, query, or fragment"
-        );
+        anyhow::bail!("invalid {var_name} '{raw}': must not contain userinfo, query, or fragment");
     }
 
     Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Validate and normalize `SYNAPSE_PUBLIC_URL` (`http` or `https`, non-empty host, no userinfo,
+/// query, or fragment).
+pub fn validate_public_url(raw: &str) -> anyhow::Result<String> {
+    validate_base_http_url(raw, "SYNAPSE_PUBLIC_URL")
+}
+
+fn parse_bool_env(env: &HashMap<String, String>, key: &str, default: bool) -> anyhow::Result<bool> {
+    let Some(raw) = env.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(default);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => anyhow::bail!("unknown {key} '{raw}' (true|false)"),
+    }
+}
+
+fn resolve_k8s_api_url(
+    env: &HashMap<String, String>,
+    k8s_watch: bool,
+) -> anyhow::Result<Option<String>> {
+    if let Some(explicit) = env
+        .get("SYNAPSE_K8S_API_URL")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return validate_base_http_url(explicit, "SYNAPSE_K8S_API_URL").map(Some);
+    }
+    if !k8s_watch {
+        return Ok(None);
+    }
+    if let Some(host_raw) = env
+        .get("KUBERNETES_SERVICE_HOST")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let host = if host_raw.contains(':') && !host_raw.starts_with('[') {
+            format!("[{host_raw}]")
+        } else {
+            host_raw.to_string()
+        };
+        let port = env
+            .get("KUBERNETES_SERVICE_PORT")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("443");
+        let candidate = format!("https://{host}:{port}");
+        return validate_base_http_url(&candidate, "KUBERNETES_SERVICE_HOST").map(Some);
+    }
+    anyhow::bail!("SYNAPSE_K8S_WATCH=true requires SYNAPSE_K8S_API_URL or KUBERNETES_SERVICE_HOST")
 }
 
 /// Resolve the GCP project id for Vertex from an env map.
@@ -450,6 +509,30 @@ impl Config {
             .or_else(|| get("SYNAPSE_LEDGER_BACKEND"))
             .unwrap_or_else(|| "sqlite".to_string());
         let ledger_backends = parse_ledger_backends(&backends_raw)?;
+        let config_watch = parse_bool_env(env, "SYNAPSE_CONFIG_WATCH", false)?;
+        let config_watch_secs: u64 = get_or("SYNAPSE_CONFIG_WATCH_INTERVAL_SECS", "5")
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("SYNAPSE_CONFIG_WATCH_INTERVAL_SECS: {e}"))?;
+        anyhow::ensure!(
+            config_watch_secs > 0,
+            "SYNAPSE_CONFIG_WATCH_INTERVAL_SECS must be >= 1, got 0"
+        );
+        let k8s_watch = parse_bool_env(env, "SYNAPSE_K8S_WATCH", false)?;
+        let k8s_api_url = resolve_k8s_api_url(env, k8s_watch)?;
+        let k8s_namespace = env
+            .get("SYNAPSE_K8S_NAMESPACE")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let shutdown_secs: u64 = get_or("SYNAPSE_SHUTDOWN_TIMEOUT_SECS", "30")
+            .trim()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("SYNAPSE_SHUTDOWN_TIMEOUT_SECS: {e}"))?;
+        anyhow::ensure!(
+            (1..=3600).contains(&shutdown_secs),
+            "SYNAPSE_SHUTDOWN_TIMEOUT_SECS must be in 1..=3600, got {shutdown_secs}"
+        );
         Ok(Self {
             addr: get_or("SYNAPSE_ADDR", "0.0.0.0:8080"),
             metrics_addr: get_or("SYNAPSE_METRICS_ADDR", "0.0.0.0:9090"),
@@ -463,6 +546,25 @@ impl Config {
             extensions_path: get_or("SYNAPSE_EXTENSIONS_PATH", "config/extensions.toml"),
             extensions_mode: crate::extensions::ExtensionsMode::from_env(env)?,
             ai_task_types_path: get_or("SYNAPSE_AI_TASK_TYPES_PATH", "config/ai_task_types.toml"),
+            harnesses_path: get_or("SYNAPSE_HARNESSES_PATH", "config/harnesses.toml"),
+            config_watch,
+            config_watch_interval: Duration::from_secs(config_watch_secs),
+            k8s_watch,
+            k8s_api_url,
+            k8s_namespace,
+            k8s_token_path: env
+                .get("SYNAPSE_K8S_TOKEN_PATH")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/var/run/secrets/kubernetes.io/serviceaccount/token")
+                .to_string(),
+            k8s_ca_path: env
+                .get("SYNAPSE_K8S_CA_PATH")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+                .to_string(),
+            shutdown_timeout: Duration::from_secs(shutdown_secs),
             ledger_backends,
             default_tenant: get_or("SYNAPSE_DEFAULT_TENANT", "unattributed"),
             request_timeout: Duration::from_secs(
@@ -995,5 +1097,119 @@ mod tests {
             valid_pub.public_url.as_deref(),
             Some("https://gateway.example.com:8443")
         );
+    }
+
+    #[test]
+    fn reload_k8s_and_shutdown_settings_parse_and_validate() {
+        let def = Config::from_env_map(&env(&[])).unwrap();
+        assert_eq!(def.harnesses_path, "config/harnesses.toml");
+        assert!(!def.config_watch);
+        assert_eq!(def.config_watch_interval, Duration::from_secs(5));
+        assert!(!def.k8s_watch);
+        assert_eq!(def.k8s_api_url, None);
+        assert_eq!(def.k8s_namespace, None);
+        assert_eq!(
+            def.k8s_token_path,
+            "/var/run/secrets/kubernetes.io/serviceaccount/token"
+        );
+        assert_eq!(
+            def.k8s_ca_path,
+            "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+        );
+        assert_eq!(def.shutdown_timeout, Duration::from_secs(30));
+
+        // Boolean variants and error on unknown values.
+        for val in ["true", "TRUE", "1"] {
+            assert!(
+                Config::from_env_map(&env(&[("SYNAPSE_CONFIG_WATCH", val)]))
+                    .unwrap()
+                    .config_watch
+            );
+        }
+        for val in ["false", "FALSE", "0", "  "] {
+            assert!(
+                !Config::from_env_map(&env(&[("SYNAPSE_CONFIG_WATCH", val)]))
+                    .unwrap()
+                    .config_watch
+            );
+        }
+        let watch_err = Config::from_env_map(&env(&[("SYNAPSE_CONFIG_WATCH", "yes")])).unwrap_err();
+        assert!(watch_err
+            .to_string()
+            .contains("unknown SYNAPSE_CONFIG_WATCH 'yes' (true|false)"));
+
+        assert!(
+            Config::from_env_map(&env(&[("SYNAPSE_CONFIG_WATCH_INTERVAL_SECS", "0")])).is_err()
+        );
+        assert!(
+            Config::from_env_map(&env(&[("SYNAPSE_CONFIG_WATCH_INTERVAL_SECS", "abc")])).is_err()
+        );
+
+        // K8s watch URL resolution: explicit URL, in-cluster IPv4, IPv6, and missing host error.
+        let k8s_missing = Config::from_env_map(&env(&[("SYNAPSE_K8S_WATCH", "true")])).unwrap_err();
+        assert!(k8s_missing.to_string().contains(
+            "SYNAPSE_K8S_WATCH=true requires SYNAPSE_K8S_API_URL or KUBERNETES_SERVICE_HOST"
+        ));
+
+        let k8s_ipv4 = Config::from_env_map(&env(&[
+            ("SYNAPSE_K8S_WATCH", "1"),
+            ("KUBERNETES_SERVICE_HOST", "10.96.0.1"),
+        ]))
+        .unwrap();
+        assert!(k8s_ipv4.k8s_watch);
+        assert_eq!(
+            k8s_ipv4.k8s_api_url.as_deref(),
+            Some("https://10.96.0.1:443")
+        );
+
+        let k8s_ipv6 = Config::from_env_map(&env(&[
+            ("SYNAPSE_K8S_WATCH", "true"),
+            ("KUBERNETES_SERVICE_HOST", "fd00::1"),
+            ("KUBERNETES_SERVICE_PORT", "6443"),
+            ("SYNAPSE_K8S_NAMESPACE", " * "),
+            ("SYNAPSE_K8S_TOKEN_PATH", "/tmp/token"),
+            ("SYNAPSE_K8S_CA_PATH", "/tmp/ca.crt"),
+            ("SYNAPSE_HARNESSES_PATH", "/etc/synapse/harnesses.toml"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            k8s_ipv6.k8s_api_url.as_deref(),
+            Some("https://[fd00::1]:6443")
+        );
+        assert_eq!(k8s_ipv6.k8s_namespace.as_deref(), Some("*"));
+        assert_eq!(k8s_ipv6.k8s_token_path, "/tmp/token");
+        assert_eq!(k8s_ipv6.k8s_ca_path, "/tmp/ca.crt");
+        assert_eq!(k8s_ipv6.harnesses_path, "/etc/synapse/harnesses.toml");
+
+        let k8s_explicit = Config::from_env_map(&env(&[(
+            "SYNAPSE_K8S_API_URL",
+            "https://k8s.internal:6443/",
+        )]))
+        .unwrap();
+        assert_eq!(
+            k8s_explicit.k8s_api_url.as_deref(),
+            Some("https://k8s.internal:6443")
+        );
+        for bad_k8s in [
+            "ftp://k8s.internal",
+            "https://user:pass@k8s.internal",
+            "https://k8s.internal?watch=true",
+            "https://k8s.internal#frag",
+        ] {
+            assert!(
+                Config::from_env_map(&env(&[("SYNAPSE_K8S_API_URL", bad_k8s)])).is_err(),
+                "expected invalid SYNAPSE_K8S_API_URL '{bad_k8s}'"
+            );
+        }
+
+        // Shutdown timeout bounds 1..=3600.
+        assert_eq!(
+            Config::from_env_map(&env(&[("SYNAPSE_SHUTDOWN_TIMEOUT_SECS", "3600")]))
+                .unwrap()
+                .shutdown_timeout,
+            Duration::from_secs(3600)
+        );
+        assert!(Config::from_env_map(&env(&[("SYNAPSE_SHUTDOWN_TIMEOUT_SECS", "0")])).is_err());
+        assert!(Config::from_env_map(&env(&[("SYNAPSE_SHUTDOWN_TIMEOUT_SECS", "3601")])).is_err());
     }
 }

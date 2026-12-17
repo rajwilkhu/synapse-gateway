@@ -32,6 +32,7 @@ use crate::telemetry::GatewayMetrics;
 
 const SPIFFE_WATCHER_INTERVAL: Duration = Duration::from_secs(30);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_TLS_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 const WWW_AUTH_MISSING: &str = r#"DPoP algs="ES256", Bearer"#;
 const WWW_AUTH_DPOP_INVALID_TOKEN: &str = r#"DPoP error="invalid_token", algs="ES256""#;
@@ -1176,6 +1177,28 @@ impl Drop for WatcherAbortGuard {
     }
 }
 
+async fn wait_for_watch_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() || *rx.borrow_and_update() {
+            return;
+        }
+    }
+}
+
+async fn sleep_or_watch_shutdown(
+    delay: Duration,
+    rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_for_watch_shutdown(rx) => true,
+        () = tokio::time::sleep(delay) => false,
+    }
+}
+
 /// Serve an [`axum::Router`] over TLS / SPIFFE mTLS (HTTP/1.1 + HTTP/2), injecting
 /// [`PeerSpiffeId`] and [`TlsConnectionMarker`] into request extensions for each connection.
 pub async fn serve_tls(
@@ -1183,10 +1206,12 @@ pub async fn serve_tls(
     tls: impl Into<TlsServerMaterial>,
     app: Router,
 ) -> anyhow::Result<()> {
-    serve_tls_with_shutdown(listener, tls, app, std::future::pending()).await
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    serve_tls_with_drain(listener, tls, app, rx, DEFAULT_TLS_DRAIN_TIMEOUT).await
 }
 
-/// Serve an [`axum::Router`] over TLS / SPIFFE mTLS until `shutdown` resolves.
+/// Serve an [`axum::Router`] over TLS / SPIFFE mTLS until `shutdown` resolves, then
+/// gracefully drain in-flight HTTP/1.1 and HTTP/2 connections.
 pub async fn serve_tls_with_shutdown<F>(
     listener: tokio::net::TcpListener,
     tls: impl Into<TlsServerMaterial>,
@@ -1196,6 +1221,28 @@ pub async fn serve_tls_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let _trigger_guard = WatcherAbortGuard(Some(tokio::spawn(async move {
+        shutdown.await;
+        let _ = tx.send(true);
+    })));
+    serve_tls_with_drain(listener, tls, app, rx, DEFAULT_TLS_DRAIN_TIMEOUT).await
+}
+
+/// Serve an [`axum::Router`] over TLS / SPIFFE mTLS until `shutdown_rx` signals `true`
+/// (or its sender drops), draining in-flight HTTP/1.1 keep-alive and HTTP/2 connections
+/// via `graceful_shutdown()` bounded by `drain_timeout`.
+pub async fn serve_tls_with_drain(
+    listener: tokio::net::TcpListener,
+    tls: impl Into<TlsServerMaterial>,
+    app: Router,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    drain_timeout: Duration,
+) -> anyhow::Result<()> {
+    if *shutdown_rx.borrow_and_update() {
+        return Ok(());
+    }
+
     let material: TlsServerMaterial = tls.into();
     let _watcher_guard = WatcherAbortGuard(
         material
@@ -1204,11 +1251,20 @@ where
             .map(|creds| creds.spawn_watcher(SPIFFE_WATCHER_INTERVAL)),
     );
     let acceptor = tokio_rustls::TlsAcceptor::from(material.tls_config);
-    tokio::pin!(shutdown);
+    let mut connections = tokio::task::JoinSet::new();
 
     loop {
         let accepted = tokio::select! {
-            _ = &mut shutdown => break,
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow_and_update() {
+                    break;
+                }
+                continue;
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {
+                continue;
+            }
             res = listener.accept() => res,
         };
 
@@ -1216,7 +1272,9 @@ where
             Ok(pair) => pair,
             Err(err) => {
                 tracing::warn!(error = %err, "TCP accept failed on TLS listener");
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                if sleep_or_watch_shutdown(Duration::from_millis(20), &mut shutdown_rx).await {
+                    break;
+                }
                 continue;
             }
         };
@@ -1224,9 +1282,13 @@ where
 
         let acceptor = acceptor.clone();
         let app = app.clone();
-        tokio::spawn(async move {
-            let handshake =
-                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)).await;
+        let mut conn_shutdown = shutdown_rx.clone();
+        connections.spawn(async move {
+            let handshake = tokio::select! {
+                biased;
+                () = wait_for_watch_shutdown(&mut conn_shutdown) => return,
+                res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)) => res,
+            };
 
             let tls_stream = match handshake {
                 Ok(Ok(stream)) => stream,
@@ -1252,10 +1314,20 @@ where
                 peer_spiffe,
             };
             let io = TokioIo::new(tls_stream);
-            if let Err(err) = AutoConnBuilder::new(TokioExecutor::new())
-                .serve_connection(io, TowerToHyperService::new(svc))
-                .await
-            {
+            let builder = AutoConnBuilder::new(TokioExecutor::new());
+            let conn = builder.serve_connection_with_upgrades(io, TowerToHyperService::new(svc));
+            tokio::pin!(conn);
+
+            let result = tokio::select! {
+                biased;
+                res = conn.as_mut() => res,
+                () = wait_for_watch_shutdown(&mut conn_shutdown) => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
+
+            if let Err(err) = result {
                 tracing::debug!(
                     peer = %peer_addr,
                     error = %err,
@@ -1263,6 +1335,22 @@ where
                 );
             }
         });
+    }
+
+    drop(listener);
+
+    if !connections.is_empty()
+        && tokio::time::timeout(drain_timeout, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            remaining = connections.len(),
+            "TLS drain timeout elapsed; aborting remaining connections"
+        );
+        connections.abort_all();
     }
 
     Ok(())

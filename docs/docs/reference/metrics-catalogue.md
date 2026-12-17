@@ -151,6 +151,24 @@ or `output` for chat, A2A, and MCP `tools/call` responses screened by `output_sc
 `question` is a classifier question name. On `synapse_model_armor_calls_total`, `outcome` is `pass`, `match`, `masked` or `error`. See
 [Guardrails policy](../configuration/guardrails-policy.md#metrics).
 
+### Configuration hot-reload {#configuration-hot-reload}
+
+| Metric | Type | Unit | Labels |
+|---|---|---|---|
+| `synapse_config_reloads_total` | Counter | reloads | `trigger`, `outcome` |
+| `synapse_config_revision` | Gauge | revision | none |
+| `synapse_config_last_reload_timestamp_seconds` | Gauge | seconds | none |
+
+- `synapse_config_reloads_total` counts configuration loads and hot-reload attempts. `trigger` is
+  `startup`, `http` (`POST /internal/reload`), `watch` (`SYNAPSE_CONFIG_WATCH`), `sighup`
+  (`SIGHUP`), or `k8s` (`SYNAPSE_K8S_WATCH`); `outcome` is `ok` or `error`.
+- `synapse_config_revision` reports the active `GatewaySnapshot` revision (`1` after startup,
+  incremented on every `outcome="ok"` reload; unchanged on failed reloads).
+- `synapse_config_last_reload_timestamp_seconds` reports the Unix timestamp (seconds) of the last
+  successful startup load or hot-reload.
+
+See [Kubernetes and hot-reload](../deployment/kubernetes-and-hot-reload.md).
+
 ### Cost ledger
 
 | Metric | Type | Unit | Labels |

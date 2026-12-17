@@ -15,7 +15,7 @@ use crate::auth::{
     auth_middleware, jwks_handler, oauth_token_handler, AuthenticatedCtx, GatewayAuth,
 };
 use crate::error::GatewayError;
-use crate::gateway::{Gateway, GuardedStream, RequestCtx};
+use crate::gateway::{Gateway, GatewaySnapshot, GuardedStream, RequestCtx};
 use crate::harness_planner::UhpCreateRequest;
 use crate::routing::harness_jev::HarnessRoutingReport;
 use crate::routing::jev_router::RoutingReport;
@@ -134,6 +134,26 @@ pub fn apps_with_registries(
     shared_admin: bool,
     auth: GatewayAuth,
 ) -> (Router, Option<Router>) {
+    apps_with_reload(
+        gateway,
+        a2a_registry,
+        mcp_registry,
+        None,
+        shared_admin,
+        auth,
+    )
+}
+
+/// Like [`apps_with_registries`], additionally mounting `/internal/reload` and
+/// `/internal/reload/status` on the admin surface when `reload` is `Some`.
+pub fn apps_with_reload(
+    gateway: Arc<Gateway>,
+    a2a_registry: Arc<synapse_a2a::A2aRegistry>,
+    mcp_registry: Arc<synapse_mcp::McpRegistry>,
+    reload: Option<Arc<crate::reload::ReloadCoordinator>>,
+    shared_admin: bool,
+    auth: GatewayAuth,
+) -> (Router, Option<Router>) {
     let a2a_discovery = synapse_a2a::a2a_public_router_with_options(
         a2a_registry.clone(),
         synapse_a2a::A2aPublicOptions {
@@ -163,8 +183,11 @@ pub fn apps_with_registries(
         ));
 
     let api = router_with_auth(gateway, auth.clone()).merge(agent_and_mcp_surface);
-    let admin = synapse_a2a::a2a_admin_router(a2a_registry)
+    let mut admin = synapse_a2a::a2a_admin_router(a2a_registry)
         .merge(synapse_mcp::mcp_admin_router(mcp_registry));
+    if let Some(coordinator) = reload {
+        admin = admin.merge(crate::reload::reload_admin_router(coordinator));
+    }
     if shared_admin {
         let protected_admin =
             admin.layer(axum::middleware::from_fn_with_state(auth, auth_middleware));
@@ -214,8 +237,8 @@ async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
 }
 
 async fn list_harnesses(State(st): State<AppState>) -> impl IntoResponse {
-    let data = st
-        .gateway
+    let snap = st.gateway.snapshot();
+    let data = snap
         .harnesses
         .harnesses()
         .iter()
@@ -232,8 +255,10 @@ async fn list_harnesses(State(st): State<AppState>) -> impl IntoResponse {
     Json(json!({ "object": "list", "data": data }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_model_extension(
     gateway: &Gateway,
+    snap: &GatewaySnapshot,
     ctx: RequestCtx,
     request_id: &str,
     operation: &str,
@@ -244,7 +269,7 @@ async fn evaluate_model_extension(
     use crate::extensions::{
         ExtensionRequest, ExtensionSurface, ExtensionTarget, ExtensionVerdict,
     };
-    if !gateway.extensions().is_active_for(ExtensionSurface::Model) {
+    if !snap.extensions.is_active_for(ExtensionSurface::Model) {
         return Ok(ctx);
     }
     let ext_req = ExtensionRequest {
@@ -260,8 +285,8 @@ async fn evaluate_model_extension(
         },
         inbound_headers: headers,
     };
-    match gateway
-        .extensions()
+    match snap
+        .extensions
         .evaluate(ctx, &ext_req, &gateway.metrics)
         .await
     {
@@ -282,6 +307,7 @@ async fn create_uhp_response(
     headers: HeaderMap,
     Json(req): Json<UhpCreateRequest>,
 ) -> Result<Response, GatewayError> {
+    let snap = st.gateway.snapshot();
     let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
     let target_route = req
         .harness_id()
@@ -289,6 +315,7 @@ async fn create_uhp_response(
         .or_else(|| req.model.clone());
     let ctx = evaluate_model_extension(
         &st.gateway,
+        &snap,
         ctx,
         &request_id,
         "uhp_responses",
@@ -297,7 +324,10 @@ async fn create_uhp_response(
         &headers,
     )
     .await?;
-    let (body, routing) = st.gateway.uhp_response(req, &ctx).await?;
+    let (body, routing) = st
+        .gateway
+        .uhp_response_with_snapshot(&snap, req, &ctx)
+        .await?;
     Ok(with_harness_routing_headers(
         Json(body).into_response(),
         &routing,
@@ -334,9 +364,11 @@ async fn chat_completions(
 ) -> Result<Response, GatewayError> {
     // Prefer an explicit message id for correlation when the client stamps
     // x-synapse-message; otherwise mint a UUID shared by ledger + response body.
+    let snap = st.gateway.snapshot();
     let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
     let ctx = evaluate_model_extension(
         &st.gateway,
+        &snap,
         ctx,
         &request_id,
         "chat_completions",
@@ -347,7 +379,10 @@ async fn chat_completions(
     .await?;
 
     if req.stream == Some(true) {
-        let stream = st.gateway.chat_stream(req, &ctx).await?;
+        let stream = st
+            .gateway
+            .chat_stream_with_snapshot(&snap, req, &ctx)
+            .await?;
         let routing = stream.routing().clone();
         return Ok(with_routing_headers(
             Sse::new(sse_body(stream, request_id)).into_response(),
@@ -355,7 +390,10 @@ async fn chat_completions(
         ));
     }
 
-    let (outcome, routing) = st.gateway.chat_routed(req, &ctx).await?;
+    let (outcome, routing) = st
+        .gateway
+        .chat_routed_with_snapshot(&snap, req, &ctx)
+        .await?;
     let response = match outcome {
         crate::gateway::ChatOutcome::Plain(completion) => {
             Json(openai_json(&completion, &request_id)).into_response()
@@ -387,9 +425,11 @@ async fn embeddings(
     headers: HeaderMap,
     Json(req): Json<crate::embeddings::EmbeddingRequest>,
 ) -> Result<Response, GatewayError> {
+    let snap = st.gateway.snapshot();
     let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
     let ctx = evaluate_model_extension(
         &st.gateway,
+        &snap,
         ctx,
         &request_id,
         "embeddings",
@@ -398,7 +438,10 @@ async fn embeddings(
         &headers,
     )
     .await?;
-    let (resp, decision) = st.gateway.embed_routed(req, ctx).await?;
+    let (resp, decision) = st
+        .gateway
+        .embed_routed_with_snapshot(&snap, req, ctx)
+        .await?;
     Ok(with_guard_header(Json(resp).into_response(), &decision))
 }
 
@@ -563,11 +606,13 @@ async fn forward_gemini(
     let streaming = action == "streamGenerateContent";
     let metered = action == "generateContent" || streaming;
 
-    let chain = st.gateway.routes.vertex_fallback_chain(model);
+    let snap = st.gateway.snapshot();
+    let chain = snap.routes.vertex_fallback_chain(model);
     let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
     let route_name = chain.route.as_deref().unwrap_or(model);
     let ctx = evaluate_model_extension(
         &st.gateway,
+        &snap,
         ctx,
         &request_id,
         action,
@@ -600,7 +645,17 @@ async fn forward_gemini(
     let decision = if NON_CONTENT_ACTIONS.contains(&action) {
         crate::guard::GuardDecision::default()
     } else {
-        screen_gemini(&st, model, route_name, action, &mut body, &ctx, &request_id).await?
+        screen_gemini(
+            &st,
+            &snap,
+            model,
+            route_name,
+            action,
+            &mut body,
+            &ctx,
+            &request_id,
+        )
+        .await?
     };
 
     // Non-generation actions: pure single forward, no chain / metering.
@@ -626,16 +681,20 @@ async fn forward_gemini(
             .map(|r| with_guard_header(r, &decision));
     }
 
-    forward_gemini_legs(&st, &ctx, provider, chain, action, streaming, alt_sse, body)
-        .await
-        .map(|r| with_guard_header(r, &decision))
+    forward_gemini_legs(
+        &st, &snap, &ctx, provider, chain, action, streaming, alt_sse, body,
+    )
+    .await
+    .map(|r| with_guard_header(r, &decision))
 }
 
 /// Screens a Gemini passthrough body under every policy of the routes that
 /// list `model` (see `RouteTable::passthrough_policies`), in place. The
 /// request is masked when any policy masked it.
+#[allow(clippy::too_many_arguments)]
 async fn screen_gemini(
     st: &AppState,
+    snap: &GatewaySnapshot,
     model: &str,
     route: &str,
     action: &str,
@@ -644,7 +703,7 @@ async fn screen_gemini(
     request_id: &str,
 ) -> Result<crate::guard::GuardDecision, GatewayError> {
     let mut decision = crate::guard::GuardDecision::default();
-    for policy in st.gateway.routes.passthrough_policies(model) {
+    for policy in snap.routes.passthrough_policies(model) {
         let leaves = if GEMINI_BODY_ACTIONS.contains(&action) {
             crate::guard::leaves::gemini_leaves(body)
         } else {
@@ -653,6 +712,7 @@ async fn screen_gemini(
         let d = st
             .gateway
             .guard_lane(
+                snap,
                 route,
                 Some(policy),
                 crate::guard::GuardLane::Passthrough,
@@ -669,6 +729,7 @@ async fn screen_gemini(
 #[allow(clippy::too_many_arguments)]
 async fn forward_gemini_legs(
     st: &AppState,
+    snap: &GatewaySnapshot,
     ctx: &RequestCtx,
     provider: Arc<crate::vertex_native::VertexNativeProvider>,
     chain: crate::routing::table::VertexPassthroughChain,
@@ -702,7 +763,7 @@ async fn forward_gemini_legs(
         let resp = match attempt {
             Ok(r) => r,
             Err(e) => {
-                meter_passthrough_error(&st.gateway, ctx, &leg.model, route_alias);
+                meter_passthrough_error(&st.gateway, snap, ctx, &leg.model, route_alias);
                 st.gateway
                     .metrics
                     .passthrough("vertex", &leg.model, action, false);
@@ -734,6 +795,7 @@ async fn forward_gemini_legs(
         if status.is_success() {
             let mut guard = PassthroughUsageGuard::new(
                 &st.gateway,
+                snap,
                 ctx,
                 &leg.model,
                 route_alias,
@@ -776,7 +838,7 @@ async fn forward_gemini_legs(
         }
 
         let bytes = resp.bytes().await.unwrap_or_default();
-        meter_passthrough_error(&st.gateway, ctx, &leg.model, route_alias);
+        meter_passthrough_error(&st.gateway, snap, ctx, &leg.model, route_alias);
 
         if passthrough_status_retryable(status) && i + 1 < chain.legs.len() {
             let next = &chain.legs[i + 1];
@@ -858,9 +920,11 @@ async fn jev_passthrough(
         .as_str()
         .unwrap_or(crate::jev_native::DEFAULT_MODEL)
         .to_string();
+    let snap = st.gateway.snapshot();
     let (ctx, request_id) = stamped_ctx(auth_ctx, &headers);
     let ctx = evaluate_model_extension(
         &st.gateway,
+        &snap,
         ctx,
         &request_id,
         "jev_passthrough",
@@ -882,6 +946,7 @@ async fn jev_passthrough(
     let decision = st
         .gateway
         .guard_lane(
+            &snap,
             &model,
             None,
             crate::guard::GuardLane::Jev,
@@ -890,20 +955,21 @@ async fn jev_passthrough(
             &request_id,
         )
         .await?;
-    forward_jev(&st, &ctx, provider, &model, body)
+    forward_jev(&st, &snap, &ctx, provider, &model, body)
         .await
         .map(|r| with_guard_header(r, &decision))
 }
 
 async fn forward_jev(
     st: &AppState,
+    snap: &GatewaySnapshot,
     ctx: &RequestCtx,
     provider: Arc<crate::jev_native::JevNativeProvider>,
     model: &str,
     body: serde_json::Value,
 ) -> Result<Response, GatewayError> {
     let mut guard =
-        PassthroughUsageGuard::new(&st.gateway, ctx, model, None, "typesafe", "systemone");
+        PassthroughUsageGuard::new(&st.gateway, snap, ctx, model, None, "typesafe", "systemone");
 
     let resp = match provider.evaluate(body).await {
         Ok(r) => r,
@@ -943,8 +1009,14 @@ fn passthrough_status_retryable(status: reqwest::StatusCode) -> bool {
         || status == reqwest::StatusCode::REQUEST_TIMEOUT
 }
 
-fn meter_passthrough_error(gateway: &Gateway, ctx: &RequestCtx, model: &str, route: Option<&str>) {
-    let mut guard = PassthroughUsageGuard::new(gateway, ctx, model, route, "vertex", "chat");
+fn meter_passthrough_error(
+    gateway: &Gateway,
+    snap: &GatewaySnapshot,
+    ctx: &RequestCtx,
+    model: &str,
+    route: Option<&str>,
+) {
+    let mut guard = PassthroughUsageGuard::new(gateway, snap, ctx, model, route, "vertex", "chat");
     guard.status = "error";
     drop(guard);
 }
@@ -984,6 +1056,7 @@ struct PassthroughUsageGuard {
 impl PassthroughUsageGuard {
     fn new(
         gateway: &Gateway,
+        snap: &GatewaySnapshot,
         ctx: &RequestCtx,
         model: &str,
         route: Option<&str>,
@@ -992,13 +1065,13 @@ impl PassthroughUsageGuard {
     ) -> Self {
         Self {
             ledger: gateway.ledger.clone(),
-            pricing: gateway.pricing.clone(),
+            pricing: snap.pricing.clone(),
             provider,
             tenant: ctx
                 .tenant
                 .clone()
                 .unwrap_or_else(|| gateway.default_tenant.clone()),
-            attribution: gateway.attribution_of(ctx, route.unwrap_or(model)),
+            attribution: Gateway::attribution_of_snap(snap, ctx, route.unwrap_or(model)),
             route: route.unwrap_or(model).to_string(),
             model: model.to_string(),
             request_id: ctx

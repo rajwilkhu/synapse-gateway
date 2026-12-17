@@ -65,6 +65,9 @@ pub struct GatewayMetrics {
     extension_call_duration: Histogram<f64>,
     model_armor_calls: Counter<u64>,
     model_armor_call_duration: Histogram<f64>,
+    config_reloads: Counter<u64>,
+    config_revision: Gauge<u64>,
+    config_last_reload_timestamp: Gauge<u64>,
 }
 
 impl Default for GatewayMetrics {
@@ -137,6 +140,11 @@ impl GatewayMetrics {
                 meter,
                 "synapse_model_armor_call_duration_seconds",
             ),
+            config_reloads: meter.u64_counter("synapse_config_reloads_total").build(),
+            config_revision: meter.u64_gauge("synapse_config_revision").build(),
+            config_last_reload_timestamp: meter
+                .u64_gauge("synapse_config_last_reload_timestamp_seconds")
+                .build(),
         }
     }
 
@@ -482,6 +490,32 @@ impl GatewayMetrics {
             ],
         );
     }
+
+    /// Record one configuration reload attempt (`trigger`, `outcome`) and, when
+    /// `outcome == "ok"`, update the active revision and last-reload timestamp gauges.
+    pub fn config_reload(
+        &self,
+        trigger: &str,
+        outcome: &str,
+        revision: Option<u64>,
+        loaded_at_unix_secs: Option<u64>,
+    ) {
+        self.config_reloads.add(
+            1,
+            &[
+                KeyValue::new("trigger", trigger.to_string()),
+                KeyValue::new("outcome", outcome.to_string()),
+            ],
+        );
+        if outcome == "ok" {
+            if let Some(rev) = revision {
+                self.config_revision.record(rev, &[]);
+            }
+            if let Some(ts) = loaded_at_unix_secs {
+                self.config_last_reload_timestamp.record(ts, &[]);
+            }
+        }
+    }
 }
 
 fn lane_label(lane: &Lane) -> &'static str {
@@ -647,6 +681,7 @@ mod tests {
         m.rbac_decision("mcp", "allow");
         m.extension_call("opa-policy", "mcp", "webhook", "allow", 0.015);
         m.model_armor_call("enterprise", "input", "pass", 0.042);
+        m.config_reload("boot", "ok", Some(1), Some(1_700_000_000));
     }
 
     #[cfg(feature = "server")]
@@ -892,6 +927,42 @@ mod tests {
             assert_eq!(resp.headers()["content-type"], "text/plain; version=0.0.4");
             let body = resp.into_body().collect().await.unwrap().to_bytes();
             assert!(String::from_utf8_lossy(&body).contains("synapse_ledger_dropped_total 1"));
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn config_reload_instruments_export_exact_prometheus_names_via_metrics_router() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (m, exporter) = test_metrics();
+        m.config_reload("boot", "ok", Some(1), Some(1_700_000_000));
+        m.config_reload("admin", "ok", Some(2), Some(1_700_000_042));
+        // Failed reload increments counter but leaves revision and timestamp gauges untouched.
+        m.config_reload("fs_watch", "error", Some(99), Some(1_999_999_999));
+
+        let resp = metrics_router(exporter)
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+
+        for expected in [
+            r#"synapse_config_reloads_total{outcome="ok",trigger="boot"} 1"#,
+            r#"synapse_config_reloads_total{outcome="ok",trigger="admin"} 1"#,
+            r#"synapse_config_reloads_total{outcome="error",trigger="fs_watch"} 1"#,
+            "synapse_config_revision 2",
+            "synapse_config_last_reload_timestamp_seconds 1700000042",
+        ] {
+            assert!(
+                text.lines().any(|l| l == expected),
+                "missing `{expected}` in:\n{text}"
+            );
         }
     }
 }

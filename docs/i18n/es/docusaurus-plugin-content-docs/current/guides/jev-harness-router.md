@@ -23,7 +23,7 @@ Mientras que el [enrutador Jev](jev-router.md) 1D puntúa una solicitud de chat 
 2. `[harnesses.<id>]`: semillas de arnés UHP devueltas por `GET /v1/harnesses`. Definir `base = "auto"` delega la selección de base a `route`.
 3. `[harness_routes.<alias>]`: tablas de enrutamiento estáticas o 2D con `strategy = "jev"`.
 
-```toml
+```toml title="config/harnesses.toml"
 [bases.pi]
 label = "Pi Coding Agent"
 wire = ["openai_chat", "gemini_native"]
