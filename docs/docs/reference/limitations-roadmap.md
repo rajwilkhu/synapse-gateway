@@ -15,10 +15,6 @@ These are not in the current release and are planned for future releases:
   and OIDC authentication (`SYNAPSE_AUTH_MODE`) plus declarative RBAC (`SYNAPSE_ACCESS_POLICY_MODE`),
   nothing in the gateway rate-limits how fast an authorized caller can spend your quota. Apply
   rate limits and token budgets in front of the gateway.
-- **Dynamic route and policy reloading.** While A2A agents (`/internal/a2a/agents`) and MCP
-  servers (`/internal/mcp/servers`) can be registered at runtime, `routes.toml`, `pricing.toml`,
-  `guardrails.toml`, and `access_policy.toml` are read once at startup, so changing them needs a
-  restart; see [Configuration keys](./configuration-keys.md).
 
 ## Request fields {#request-fields}
 
@@ -81,14 +77,13 @@ explains each gap.
 
 ## Operations {#operations}
 
-- **No graceful shutdown.** The gateway doesn't drain on `SIGTERM`: in-flight requests are cut
-  off and ledger rows still in the queue are lost. See
-  [Stopping](../deployment/docker.md#stopping).
 - **Dynamic A2A and MCP registries are in memory, per instance.** Agents and MCP servers
   registered at runtime through `/internal/a2a/agents` or `/internal/mcp/servers` exist only on
-  the instance that received the call, and are lost on restart. Seed shared fleet-wide entries
-  from `a2a.toml` and `mcp.toml`; see
-  [Running more than one instance](../deployment/production-checklist.md#running-more-than-one-instance).
+  the instance that received the call, and are lost on restart. Declare shared fleet-wide entries
+  in `a2a.toml` and `mcp.toml` or via `SynapseA2aAgent` and `SynapseMcpServer` Kubernetes CRDs
+  (`SYNAPSE_K8S_WATCH=true`); see
+  [Running more than one instance](../deployment/production-checklist.md#running-more-than-one-instance)
+  and [Kubernetes and hot-reload](../deployment/kubernetes-and-hot-reload.md).
 - **SQLite is single-node.** Several instances need a shared sink such as Postgres; see
   [Sinks](../guides/cost-ledger.md#sinks).
 - **The Docker images are `linux/amd64` only.** On ARM hosts, run them under emulation with

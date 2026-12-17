@@ -1,7 +1,8 @@
 //! Loads every titled `routes.toml`, `pricing.toml`, `guardrails.toml`,
-//! `ai_task_types.toml`, `access_policy.toml`, and `extensions.toml` example in
-//! the docs site through the gateway's own parsers and startup validation, so a
-//! published config sample that would fail to parse or validate breaks the build.
+//! `ai_task_types.toml`, `access_policy.toml`, `extensions.toml`, and
+//! `harnesses.toml` example in the docs site through the gateway's own parsers
+//! and startup validation, so a published config sample that would fail to parse
+//! or validate breaks the build.
 //! Unknown keys are not caught on tables without `deny_unknown_fields`
 //! (`access_policy.toml`, `extensions.toml`, and `[guardrails.<name>.model_armor]`
 //! use `deny_unknown_fields`).
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use synapse::ai_task_type::AiTaskTypeTable;
 use synapse::guard::{GuardEngine, GuardrailsConfig};
 use synapse::pricing::PricingTable;
+use synapse::routing::harness_table::HarnessRouteTable;
 use synapse::routing::table::RouteTable;
 use tap::Tap;
 
@@ -111,7 +113,11 @@ fn synthetic_doc_env(body: &str) -> HashMap<String, String> {
     env
 }
 
-fn parse(snippet: &Snippet) -> Option<anyhow::Result<()>> {
+fn parse(
+    snippet: &Snippet,
+    all: &[Snippet],
+    shipped_routes: &RouteTable,
+) -> Option<anyhow::Result<()>> {
     match snippet.title.rsplit('/').next()? {
         "routes.toml" => Some(RouteTable::from_toml_str(&snippet.body).map(drop)),
         "pricing.toml" => Some(PricingTable::from_toml_str(&snippet.body).map(drop)),
@@ -134,6 +140,17 @@ fn parse(snippet: &Snippet) -> Option<anyhow::Result<()>> {
                 .map(drop),
             )
         }
+        "harnesses.toml" => {
+            let file_routes = all
+                .iter()
+                .find(|other| {
+                    other.file == snippet.file
+                        && other.title.rsplit('/').next() == Some("routes.toml")
+                })
+                .and_then(|other| RouteTable::from_toml_str(&other.body).ok());
+            let routes = file_routes.as_ref().unwrap_or(shipped_routes);
+            Some(HarnessRouteTable::from_toml_str(&snippet.body, routes).map(drop))
+        }
         _ => None,
     }
 }
@@ -141,6 +158,10 @@ fn parse(snippet: &Snippet) -> Option<anyhow::Result<()>> {
 #[test]
 fn every_titled_config_example_in_the_docs_parses() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let shipped_routes_raw = fs::read_to_string(manifest.join("config/routes.toml"))
+        .expect("shipped config/routes.toml must exist");
+    let shipped_routes = RouteTable::from_toml_str(&shipped_routes_raw)
+        .expect("shipped config/routes.toml must parse");
     let roots: Vec<PathBuf> = DOCS_ROOTS.iter().map(|root| manifest.join(root)).collect();
     let missing: Vec<String> = roots
         .iter()
@@ -155,7 +176,7 @@ fn every_titled_config_example_in_the_docs_parses() {
         .collect();
     let checked: Vec<(&Snippet, anyhow::Result<()>)> = all
         .iter()
-        .filter_map(|s| parse(s).map(|result| (s, result)))
+        .filter_map(|s| parse(s, &all, &shipped_routes).map(|result| (s, result)))
         .collect();
     assert!(
         !checked.is_empty(),

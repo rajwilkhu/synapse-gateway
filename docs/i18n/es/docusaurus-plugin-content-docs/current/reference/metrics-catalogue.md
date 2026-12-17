@@ -155,6 +155,25 @@ u `output` para las respuestas de chat, A2A y `tools/call` de MCP revisadas por 
 `question` es el nombre de una pregunta del clasificador. En `synapse_model_armor_calls_total`, `outcome` es `pass`, `match`, `masked` o `error`.
 Consulta [Política de guardrails](../configuration/guardrails-policy.md#metrics).
 
+### Recarga de configuración en caliente {#configuration-hot-reload}
+
+| Métrica | Tipo | Unidad | Etiquetas |
+|---|---|---|---|
+| `synapse_config_reloads_total` | Counter | recargas | `trigger`, `outcome` |
+| `synapse_config_revision` | Gauge | revisión | ninguna |
+| `synapse_config_last_reload_timestamp_seconds` | Gauge | segundos | ninguna |
+
+- `synapse_config_reloads_total` cuenta las cargas de configuración y los intentos de recarga en
+  caliente. `trigger` es `startup`, `http` (`POST /internal/reload`), `watch`
+  (`SYNAPSE_CONFIG_WATCH`), `sighup` (`SIGHUP`) o `k8s` (`SYNAPSE_K8S_WATCH`); `outcome` es `ok` o
+  `error`.
+- `synapse_config_revision` informa de la revisión `GatewaySnapshot` activa (`1` tras el arranque,
+  incrementada en cada recarga con `outcome="ok"`; no cambia si la recarga falla).
+- `synapse_config_last_reload_timestamp_seconds` informa de la marca de tiempo Unix (en segundos) de
+  la última carga inicial o recarga en caliente con éxito.
+
+Consulta [Kubernetes y recarga en caliente](../deployment/kubernetes-and-hot-reload.md).
+
 ### Registro de costes {#cost-ledger}
 
 | Métrica | Tipo | Unidad | Etiquetas |

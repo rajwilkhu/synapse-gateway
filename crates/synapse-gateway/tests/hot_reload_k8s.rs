@@ -1774,7 +1774,7 @@ async fn serve_tls_with_shutdown_drains_inflight_request_and_flushes_ledger() {
             let entered = Arc::clone(&entered_bg);
             let finish = Arc::clone(&finish_bg);
             async move {
-                entered.notify_waiters();
+                entered.notify_one();
                 finish.notified().await;
                 (
                     StatusCode::OK,
@@ -1924,7 +1924,7 @@ output = 2.0
         get(move || {
             let n = Arc::clone(&hung_entered_bg);
             async move {
-                n.notify_waiters();
+                n.notify_one();
                 std::future::pending::<&'static str>().await
             }
         }),

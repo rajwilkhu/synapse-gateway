@@ -9,9 +9,9 @@ El binario del gateway sirve tres listeners:
 - la **API**, en `SYNAPSE_ADDR` (por defecto `0.0.0.0:8080`), con todos los endpoints de esta
   página salvo las métricas y los endpoints de administración de A2A/MCP;
 - el endpoint de **métricas**, en `SYNAPSE_METRICS_ADDR` (por defecto `0.0.0.0:9090`);
-- los endpoints de **administración de A2A y MCP**, `/internal/a2a/*` y `/internal/mcp/*`, en
-  `SYNAPSE_ADMIN_ADDR` (por defecto `127.0.0.1:8081`), o en la API detrás de `GatewayAuth` con
-  `shared`.
+- los endpoints **internos de administración**, `/internal/reload`, `/internal/reload/status`,
+  `/internal/a2a/*` y `/internal/mcp/*`, en `SYNAPSE_ADMIN_ADDR` (por defecto `127.0.0.1:8081`), o
+  en la API detrás de `GatewayAuth` con `shared`.
 
 La autenticación de entrada (`SPIFFE mTLS`, `STS RFC 8693` + `DPoP RFC 9449` y JWTs `OIDC`) se
 controla con `SYNAPSE_AUTH_MODE=disabled|permissive|strict`, la autorización estática MCP/A2A se
@@ -42,6 +42,8 @@ políticas en rutas de Modelos, MCP y A2A se controlan con
 | `DELETE` | `/internal/mcp/servers/{name}` | Elimina un servidor MCP upstream (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
 | `GET` | `/mcp/servers` | Lista los servidores MCP autorizados (con `endpoint_url` reescritos al gateway). |
 | `POST` / `GET` / `DELETE` | `/mcp/{server}` | Proxy MCP gobernado sobre Streamable HTTP (`tools/list`, `tools/call`, notificaciones SSE, cierre de sesión). |
+| `POST` | `/internal/reload` | Recarga atómicamente en caliente los archivos de configuración y los CRDs de Kubernetes (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
+| `GET` | `/internal/reload/status` | Consulta la revisión de configuración activa, los recuentos y el último error de recarga (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
 | `GET` | `/metrics` y `/` (puerto de métricas) | Métricas de Prometheus. |
 
 Cualquier otro path devuelve `404` con el cuerpo vacío, y un path conocido con el método
@@ -473,6 +475,58 @@ encima de `16 MiB`, `400 Bad Request` ante segmentos `{server}` mal formados o e
 - Registra métricas `synapse_mcp_*` y `synapse_rbac_decisions_total` y escribe filas `mcp_call` en
   el [registro de costes](../guides/cost-ledger.md). Consulta
   [synapse-mcp](../synapse-family/mcp/overview.md).
+
+## Recarga de configuración en caliente {#configuration-hot-reload}
+
+Se sirve en `SYNAPSE_ADMIN_ADDR` (por defecto `127.0.0.1:8081`, o en `SYNAPSE_ADDR` detrás de
+`GatewayAuth` con `SYNAPSE_ADMIN_ADDR=shared`). Consulta
+[Kubernetes y recarga en caliente](../deployment/kubernetes-and-hot-reload.md).
+
+### `POST /internal/reload` {#post-internalreload}
+
+Construye, valida de forma cruzada e intercambia atómicamente una `GatewaySnapshot` candidata
+(además de reconciliar las entradas declarativas de los registros A2A y MCP) a partir de los
+archivos TOML configurados y, cuando `SYNAPSE_K8S_WATCH=true`, de los CRDs de Kubernetes en caché.
+
+Devuelve `200 OK` con un resumen JSON `ReloadSummary` cuando el intercambio tiene éxito:
+
+```json
+{
+  "status": "reloaded",
+  "revision": 2,
+  "loaded_at": "2026-12-17T10:30:00Z",
+  "routes": 14,
+  "embedding_routes": 2,
+  "harnesses": 1,
+  "guardrail_policies": 3,
+  "access_rules": 2,
+  "extensions": 1,
+  "mcp_servers": 2,
+  "a2a_agents": 1
+}
+```
+
+Si cualquier archivo o CRD falla al analizarse, al expandir `${ENV_VAR}`, al validar proveedores, al
+obtener agent cards de A2A o en las comprobaciones de referencias de políticas de guardrails, la
+instantánea y los registros activos permanecen intactos y el endpoint devuelve
+`422 Unprocessable Entity`:
+
+```json
+{
+  "error": {
+    "message": "parsing config/routes.toml: ...",
+    "type": "invalid_config",
+    "revision": 1
+  }
+}
+```
+
+### `GET /internal/reload/status` {#get-internalreloadstatus}
+
+Devuelve `200 OK` con el `ReloadSummary` activo (`status: "ok"`), incluyendo `"last_error"` cuando el
+intento de recarga más reciente (desde HTTP, `SIGHUP`, vigilancia de archivos o watch de CRDs de
+Kubernetes) falló y se revirtió. `"last_error"` se omite en cuanto una recarga posterior tiene
+éxito.
 
 ## Métricas {#metrics}
 

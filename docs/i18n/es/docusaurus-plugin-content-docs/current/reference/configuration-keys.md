@@ -8,9 +8,15 @@ Esta página lista todas las claves que el gateway lee de sus archivos TOML, en 
 para consultarlas. Las [páginas de configuración](../configuration/environment-variables.md)
 explican qué hacen las claves y cómo se combinan; cada sección de abajo enlaza a su página.
 
-El gateway lee cada archivo una sola vez al arrancar; reinícialo para aplicar un cambio. Salvo en
+El gateway carga todos los archivos al arrancar y puede recargarlos en caliente de forma atómica en
+ejecución sin interrumpir los streams en curso mediante `POST /internal/reload`, `SIGHUP`,
+`SYNAPSE_CONFIG_WATCH=true` (sondeando cada `SYNAPSE_CONFIG_WATCH_INTERVAL_SECS`) o el controlador
+Watch de CRDs de Kubernetes (`SYNAPSE_K8S_WATCH=true`, configurado con `SYNAPSE_K8S_API_URL`,
+`SYNAPSE_K8S_NAMESPACE`, `SYNAPSE_K8S_TOKEN_PATH` y `SYNAPSE_K8S_CA_PATH`), y drena limpiamente al
+recibir `SIGTERM` dentro de `SYNAPSE_SHUTDOWN_TIMEOUT_SECS`; consulta
+[Kubernetes y recarga en caliente](../deployment/kubernetes-and-hot-reload.md). Salvo en
 `access_policy.toml`, `extensions.toml` y `[guardrails.<name>.model_armor]` (que usan
-`deny_unknown_fields` y rechazan claves desconocidas al arrancar), las claves que el gateway no
+`deny_unknown_fields` y rechazan claves desconocidas), las claves que el gateway no
 conoce se ignoran sin error, así que una clave opcional mal escrita no tiene ningún efecto sin que
 nada te avise.
 
@@ -18,18 +24,20 @@ nada te avise.
 
 | Archivo | Variable de ruta | Ruta por defecto | Si falta el archivo |
 |---|---|---|---|
-| `routes.toml` | `SYNAPSE_ROUTES_PATH` | `config/routes.toml` | El gateway no arranca. |
-| `pricing.toml` | `SYNAPSE_PRICING_PATH` | `config/pricing.toml` | El gateway no arranca. |
-| `guardrails.toml` | `SYNAPSE_GUARDRAILS_PATH` | `config/guardrails.toml` | El gateway no arranca, salvo con `SYNAPSE_GUARDRAILS=optional`, que arranca con los guardrails desactivados. |
-| `ai_task_types.toml` | `SYNAPSE_AI_TASK_TYPES_PATH` | `config/ai_task_types.toml` | Todas las peticiones registran el tipo de tarea de IA `simple`. |
-| `a2a.toml` | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | El registro A2A arranca vacío. |
-| `mcp.toml` | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | El registro MCP arranca vacío. |
-| `access_policy.toml` | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Permisivo con `SYNAPSE_ACCESS_POLICY_MODE=optional` (por defecto) o `disabled`; se niega a arrancar con `required`. |
+| `routes.toml` | `SYNAPSE_ROUTES_PATH` | `config/routes.toml` | El gateway no arranca (salvo con `SYNAPSE_K8S_WATCH=true`, que arranca con una tabla base vacía superpuesta por CRDs `SynapseRoute`). |
+| `pricing.toml` | `SYNAPSE_PRICING_PATH` | `config/pricing.toml` | El gateway no arranca (salvo con `SYNAPSE_K8S_WATCH=true`). |
+| `guardrails.toml` | `SYNAPSE_GUARDRAILS_PATH` | `config/guardrails.toml` | El gateway no arranca, salvo con `SYNAPSE_GUARDRAILS=optional` (guardrails desactivados) o si los CRDs `SynapseGuardrailPolicy` aportan las políticas requeridas. |
+| `harnesses.toml` | `SYNAPSE_HARNESSES_PATH` | `config/harnesses.toml` | No se cargan semillas de arnés UHP ni rutas 2D de arnés. Consulta [Enrutador Jev 2D de arneses](../guides/jev-harness-router.md). |
+| `ai_task_types.toml` | `SYNAPSE_AI_TASK_TYPES_PATH` | `config/ai_task_types.toml` | Todas las peticiones registran el tipo de tarea de IA `simple` (salvo que lo sustituya `x-synapse-ai-task-type` o `SynapseRoute.spec.aiTaskType`). |
+| `a2a.toml` | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | El registro A2A arranca vacío (salvo que lo pueblen CRDs `SynapseA2aAgent`). |
+| `mcp.toml` | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | El registro MCP arranca vacío (salvo que lo pueblen CRDs `SynapseMcpServer`). |
+| `access_policy.toml` | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Permisivo con `SYNAPSE_ACCESS_POLICY_MODE=optional` (por defecto) o `disabled` salvo que exista un CRD `SynapseAccessPolicy`; se niega a arrancar con `required` si no existe ni archivo ni CRD. |
 | `extensions.toml` | `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | Arranca sin extensiones con `SYNAPSE_EXTENSIONS_MODE=optional` (por defecto) o `disabled`; se niega a arrancar con `required` (y falla en cerrado ante enlaces simbólicos rotos, directorios o errores de permisos). |
 
 Un archivo que existe pero no se puede analizar, o que no supera la validación, detiene el
-gateway al arrancar con un mensaje que indica el problema. Las variables de entorno se listan en
-[Variables de entorno](../configuration/environment-variables.md).
+gateway al arrancar (o rechaza una recarga en caliente candidata con `422 Unprocessable Entity`
+manteniendo activa la instantánea en curso) con un mensaje que indica el problema. Las variables de
+entorno se listan en [Variables de entorno](../configuration/environment-variables.md).
 
 ## `routes.toml` {#routestoml}
 

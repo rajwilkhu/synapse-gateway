@@ -5,15 +5,17 @@ description: Every environment variable the Synapse gateway reads, with its defa
 ---
 
 You configure the Synapse gateway binary with environment variables, plus the TOML files
-whose paths some of them set. The gateway reads them once at startup, so restart it after a
-change.
+whose paths some of them set. Environment variables themselves are read once at process startup,
+whereas the TOML files they point to (and Kubernetes CRDs when `SYNAPSE_K8S_WATCH=true`) can be
+hot-reloaded atomically at runtime without restarting; see
+[Kubernetes and hot-reload](../deployment/kubernetes-and-hot-reload.md).
 
 ## Server
 
 | Variable | Default | Description |
 |---|---|---|
 | `SYNAPSE_ADDR` | `0.0.0.0:8080` | Address and port of the API: every HTTP endpoint except metrics. |
-| `SYNAPSE_ADMIN_ADDR` | `127.0.0.1:8081` | Address and port of the A2A and MCP admin endpoints (`/internal/a2a/*`, `/internal/mcp/*`). `shared` serves them on `SYNAPSE_ADDR` behind `GatewayAuth` instead. Dedicated admin listeners have no authentication: keep this address private. |
+| `SYNAPSE_ADMIN_ADDR` | `127.0.0.1:8081` | Address and port of the internal admin endpoints (`/internal/reload`, `/internal/reload/status`, `/internal/a2a/*`, `/internal/mcp/*`). `shared` serves them on `SYNAPSE_ADDR` behind `GatewayAuth` instead. Dedicated admin listeners have no authentication: keep this address private. |
 | `SYNAPSE_METRICS_ADDR` | `0.0.0.0:9090` | Address and port of the Prometheus endpoint, `GET /metrics`. Must be an IP address and port; a host name fails at startup. |
 
 ## Configuration files
@@ -23,14 +25,31 @@ Relative paths resolve against the gateway's working directory. In the Docker im
 
 | Variable | Default | Description |
 |---|---|---|
-| `SYNAPSE_ROUTES_PATH` | `config/routes.toml` | Route aliases, their legs and tiers. Required: the gateway does not start without it. See [Routes](routes.md). |
-| `SYNAPSE_PRICING_PATH` | `config/pricing.toml` | Prices per `provider:model`, used to cost ledger rows. Required. See [Pricing](pricing.md). |
-| `SYNAPSE_GUARDRAILS_PATH` | `config/guardrails.toml` | Guardrail policies. Required unless `SYNAPSE_GUARDRAILS=optional`. See [Guardrails policy](guardrails-policy.md). |
+| `SYNAPSE_ROUTES_PATH` | `config/routes.toml` | Route aliases, their legs and tiers. Required unless `SYNAPSE_K8S_WATCH=true`. See [Routes](routes.md). |
+| `SYNAPSE_PRICING_PATH` | `config/pricing.toml` | Prices per `provider:model`, used to cost ledger rows. Required unless `SYNAPSE_K8S_WATCH=true`. See [Pricing](pricing.md). |
+| `SYNAPSE_GUARDRAILS_PATH` | `config/guardrails.toml` | Guardrail policies. Required unless `SYNAPSE_GUARDRAILS=optional` or `SynapseGuardrailPolicy` CRDs supply the policies. See [Guardrails policy](guardrails-policy.md). |
+| `SYNAPSE_HARNESSES_PATH` | `config/harnesses.toml` | UHP runtime base catalog (`[bases]`), harness seeds (`[harnesses]`), and 2D `(profile × tier)` routing tables (`[harness_routes]`). Optional. See [Jev 2D harness router](../guides/jev-harness-router.md). |
 | `SYNAPSE_AI_TASK_TYPES_PATH` | `config/ai_task_types.toml` | Maps route aliases to the AI task type recorded on ledger rows. Optional: without the file, every request records `simple`. See [AI task types](../guides/tenant-attribution.md#ai-task-types). |
 | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | Seed file for the in-memory A2A agent registry served on the API port (public routes) and `SYNAPSE_ADMIN_ADDR` (admin routes). Optional: without the file, the registry starts empty. |
 | `SYNAPSE_MCP_PATH` | `config/mcp.toml` | Seed file for the in-memory MCP server registry (`GET /mcp/servers`, `/mcp/{server}`, and `/internal/mcp/servers`), supporting `${ENV_VAR}` outbound header credential expansion (`$${LITERAL}` escaping). Optional: without the file, the registry starts empty; if present with unset/empty `${ENV_VAR}` references, startup fails fast. See [MCP registration](../synapse-family/mcp/registration.md). |
 | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Declarative default-deny RBAC policy governing MCP servers/tools and A2A peer agents. Behavior when absent depends on `SYNAPSE_ACCESS_POLICY_MODE`. See [Access policy (RBAC)](access-policy.md). |
 | `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | External synchronous Service Extensions (`webhook` and `envoy_http` policy callouts) across Model, MCP, and A2A surfaces. Behavior when absent depends on `SYNAPSE_EXTENSIONS_MODE`. See [Service extensions](service-extensions.md). |
+
+## Hot-reload, Kubernetes CRDs, and shutdown {#hot-reload-and-kubernetes-crds}
+
+See [Kubernetes and hot-reload](../deployment/kubernetes-and-hot-reload.md) for architecture,
+precedence rules, and manifests.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SYNAPSE_CONFIG_WATCH` | `false` | `true` (or `1`) polls all nine configuration file paths (following Kubernetes ConfigMap `..data` symlinks) and triggers an atomic hot-reload whenever their content fingerprint changes. Unknown boolean strings fail startup. |
+| `SYNAPSE_CONFIG_WATCH_INTERVAL_SECS` | `5` | Polling interval in seconds for `SYNAPSE_CONFIG_WATCH` (`>= 1`; `0` or non-integers fail startup). |
+| `SYNAPSE_K8S_WATCH` | `false` | `true` (or `1`) performs an initial blocking list sync and starts live NDJSON watches for `synapse.sustentabilitas.io/v1alpha1` CRDs (`SynapseRoute`, `SynapseGuardrailPolicy`, `SynapseAccessPolicy`, `SynapseMcpServer`, `SynapseA2aAgent`). |
+| `SYNAPSE_K8S_API_URL` | `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` | Explicit `http://` or `https://` Kubernetes API server base URL (no userinfo, query, or fragment). Required when `SYNAPSE_K8S_WATCH=true` outside a cluster without `KUBERNETES_SERVICE_HOST`. |
+| `SYNAPSE_K8S_NAMESPACE` | ServiceAccount namespace or `default` | Single namespace to watch, or `*` for cluster-wide watches across all namespaces. When unset, reads `/var/run/secrets/kubernetes.io/serviceaccount/namespace`, falling back to `default`. |
+| `SYNAPSE_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Projected ServiceAccount bearer token file re-read from disk before every Kubernetes API request. |
+| `SYNAPSE_K8S_CA_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | PEM CA certificate bundle used to verify the Kubernetes API server on `https://` connections. |
+| `SYNAPSE_SHUTDOWN_TIMEOUT_SECS` | `30` | Maximum seconds (`1..=3600`) on `SIGTERM` or `SIGINT` to drain in-flight HTTP/TLS streams, stop background watchers, and flush queued cost-ledger rows (`LedgerHandle::shutdown`). |
 
 ## Providers
 
