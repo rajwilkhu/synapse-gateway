@@ -1201,12 +1201,15 @@ struct ScopePartitions {
 
 /// `Clone`-free RAII guard representing active quota admission for an in-flight
 /// request or stream. Dropping the lease decrements `in_flight` across all
-/// matched buckets (and refunds reserved TPM tokens if `record_usage` was never called).
+/// matched buckets (reconciling any accrued intermediate usage, or refunding
+/// reserved TPM tokens if no usage was recorded or accrued).
 #[derive(Debug)]
 pub struct QuotaLease {
     state: Option<Arc<Mutex<QuotaTrackerState>>>,
     leased: Vec<LeasedBucket>,
     partitions: Option<ScopePartitions>,
+    accrued_tokens: u64,
+    accrued_cost_usd: f64,
     recorded: bool,
 }
 
@@ -1217,7 +1220,22 @@ impl QuotaLease {
             state: None,
             leased: Vec::new(),
             partitions: None,
+            accrued_tokens: 0,
+            accrued_cost_usd: 0.0,
             recorded: true,
+        }
+    }
+
+    /// Accumulate intermediate billable usage (e.g. paid guard classifier, Jev
+    /// router decision, or upstream completion prior to output guardrails) onto
+    /// this lease so it is debited even if the request later aborts or blocks.
+    pub fn accrue_usage(&mut self, tokens: u64, cost_usd: f64) {
+        if self.recorded || self.state.is_none() {
+            return;
+        }
+        self.accrued_tokens = self.accrued_tokens.saturating_add(tokens);
+        if cost_usd.is_finite() && cost_usd > 0.0 {
+            self.accrued_cost_usd += cost_usd;
         }
     }
 
@@ -1244,11 +1262,13 @@ impl QuotaLease {
         let Some(ref state_arc) = self.state else {
             return;
         };
-        let valid_cost = if cost_usd.is_finite() && cost_usd > 0.0 {
+        let added_cost = if cost_usd.is_finite() && cost_usd > 0.0 {
             cost_usd
         } else {
             0.0
         };
+        let total_tokens = self.accrued_tokens.saturating_add(actual_tokens);
+        let valid_cost = self.accrued_cost_usd + added_cost;
         if self.leased.is_empty() && valid_cost == 0.0 {
             return;
         }
@@ -1264,7 +1284,7 @@ impl QuotaLease {
                         .tpm_bucket
                         .get_or_insert_with(|| TokenBucket::new(burst_tokens, now_instant));
                     tb.sync(now_instant, tpm, burst_tokens);
-                    let delta = (actual_tokens as f64) - (item.reserved_tokens as f64);
+                    let delta = (total_tokens as f64) - (item.reserved_tokens as f64);
                     tb.available = (tb.available - delta).min(burst_tokens as f64);
                 }
                 if valid_cost > 0.0 {
@@ -1292,6 +1312,12 @@ impl QuotaLease {
 
 impl Drop for QuotaLease {
     fn drop(&mut self) {
+        if self.state.is_none() {
+            return;
+        }
+        if !self.recorded && (self.accrued_tokens > 0 || self.accrued_cost_usd > 0.0) {
+            self.record_usage(0, 0.0);
+        }
         let Some(ref state_arc) = self.state else {
             return;
         };
@@ -1501,6 +1527,8 @@ impl QuotaTracker {
                 state: Some(Arc::clone(&self.inner)),
                 leased: Vec::new(),
                 partitions: Some(partitions),
+                accrued_tokens: 0,
+                accrued_cost_usd: 0.0,
                 recorded: false,
             });
         }
@@ -1702,9 +1730,31 @@ impl QuotaTracker {
             state: Some(Arc::clone(&self.inner)),
             leased,
             partitions: Some(partitions),
+            accrued_tokens: 0,
+            accrued_cost_usd: 0.0,
             recorded: false,
         })
     }
+}
+
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Count the UTF-8 byte length of `value`'s JSON serialization without heap allocation.
+pub(crate) fn json_byte_len<T: Serialize + ?Sized>(value: &T) -> usize {
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
 }
 
 /// Spawn a background fleet-spend synchronization loop polling `source` every
@@ -2917,5 +2967,60 @@ mod tests {
             .unwrap_err();
         assert_eq!(rej.dimension, QuotaDimension::HourlyUsd);
         assert_eq!(rej.retry_after_secs, 3620);
+    }
+
+    #[test]
+    fn accrue_usage_reconciles_on_drop_and_combines_with_record_usage() {
+        let policy = QuotaPolicy::from_toml_str(
+            r#"
+            [[quotas]]
+            name = "accrual-cap"
+            scope_by = "tenant"
+            max_concurrent = 1
+            tokens_per_minute = 60
+            burst_tokens = 1000
+            daily_usd = 1.50
+            "#,
+        )
+        .unwrap();
+        let tracker = QuotaTracker::new();
+        let t0 = Instant::now();
+        let u0 = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+        let acme = ctx(Some("acme"), None, None);
+
+        // 1. Reserve 600 TPM tokens, accrue 200 classifier tokens + $1.00, then drop WITHOUT
+        // calling `record_usage` (simulating `ContentBlocked` / `AllLegsFailed`):
+        // - `in_flight` drops back to 0
+        // - 400 unused reserved TPM tokens are refunded (leaving 800 TPM available)
+        // - $1.00 accrued spend is charged to `daily_usd` and `cumulative_spend`!
+        {
+            let mut lease = tracker
+                .acquire_at(t0, u0, &policy, &model_check(&acme, Some("fast"), 600))
+                .unwrap();
+            lease.accrue_usage(200, 1.00);
+        }
+        assert!(
+            (tracker
+                .snapshot_cumulative_spend()
+                .get(QuotaScope::Tenant, "acme")
+                - 1.00)
+                .abs()
+                < 1e-9
+        );
+
+        // 700 estimated tokens <= 800 remaining TPM succeeds (would have failed if 600 wasn't refunded to 200!).
+        // Accrue $0.30 router spend + record $0.30 completion spend -> $1.60 >= $1.50 `daily_usd`!
+        {
+            let mut lease2 = tracker
+                .acquire_at(t0, u0, &policy, &model_check(&acme, Some("fast"), 700))
+                .unwrap();
+            lease2.accrue_usage(100, 0.30);
+            lease2.record_usage_at(t0, u0, 200, 0.30);
+        }
+
+        let rej = tracker
+            .acquire_at(t0, u0, &policy, &model_check(&acme, Some("fast"), 1))
+            .unwrap_err();
+        assert_eq!(rej.dimension, QuotaDimension::DailyUsd);
     }
 }

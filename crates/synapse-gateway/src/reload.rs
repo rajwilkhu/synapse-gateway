@@ -506,6 +506,7 @@ impl ReloadCoordinator {
                     harnesses: Arc::new(parsed.harnesses),
                     access_policy: Arc::new(parsed.access_policy),
                     extensions: Arc::new(parsed.extensions),
+                    quota_policy: Arc::clone(prev.quota_policy()),
                 });
 
                 let a2a_vec: Vec<DeclarativeA2aEntry> = parsed.a2a_entries.into_values().collect();
