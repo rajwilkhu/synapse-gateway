@@ -202,8 +202,12 @@ enum PrincipalPattern {
 
 impl PrincipalPattern {
     fn parse(raw: &str, field: &str, rule_label: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !raw.chars().any(char::is_control),
+            "quota rule {rule_label}: '{field}' pattern must be non-empty without control characters"
+        );
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        if trimmed.is_empty() {
             anyhow::bail!(
                 "quota rule {rule_label}: '{field}' pattern must be non-empty without control characters"
             );
@@ -243,8 +247,12 @@ enum TargetPattern {
 
 impl TargetPattern {
     fn parse(raw: &str, field: &str, rule_label: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !raw.chars().any(char::is_control),
+            "quota rule {rule_label}: '{field}' pattern must be non-empty without control characters"
+        );
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        if trimmed.is_empty() {
             anyhow::bail!(
                 "quota rule {rule_label}: '{field}' pattern must be non-empty without control characters"
             );
@@ -3022,5 +3030,80 @@ mod tests {
             .acquire_at(t0, u0, &policy, &model_check(&acme, Some("fast"), 1))
             .unwrap_err();
         assert_eq!(rej.dimension, QuotaDimension::DailyUsd);
+    }
+
+    #[test]
+    fn control_characters_rejected_across_all_rule_string_fields_without_echoing_raw_bytes() {
+        let base_rule = || QuotaRuleConfig {
+            name: "clean-rule".to_string(),
+            scope_by: QuotaScope::Tenant,
+            surfaces: default_surfaces(),
+            tenants: None,
+            agents: None,
+            users: None,
+            routes: None,
+            mcp_servers: None,
+            a2a_agents: None,
+            requests_per_minute: Some(60),
+            burst_requests: None,
+            max_concurrent: None,
+            tokens_per_minute: None,
+            burst_tokens: None,
+            hourly_usd: None,
+            daily_usd: None,
+            monthly_usd: None,
+        };
+
+        let mut cases: Vec<(&str, QuotaRuleConfig)> = Vec::new();
+        for bad in ["bad-rule\n", "\tbad-rule", "bad\x1b[31mrule", "bad\0rule"] {
+            let mut r = base_rule();
+            r.name = bad.to_string();
+            cases.push(("name", r));
+        }
+        for bad in ["acme\n", "\racme", "ac\x1bme", "\tacme"] {
+            let mut r = base_rule();
+            r.tenants = Some(vec![bad.to_string()]);
+            cases.push(("tenants", r));
+        }
+        for bad in ["alice\n", "\ralice", "al\x1bice", "\talice"] {
+            let mut r = base_rule();
+            r.users = Some(vec![bad.to_string()]);
+            cases.push(("users", r));
+        }
+        for bad in [
+            "spiffe://prod.acme/ns/fin/sa/bot\n",
+            "\tspiffe://prod.acme/*",
+            "spiffe://prod.acme/ns/\x1b[2J/sa/bot",
+            "not-spiffe\x1b[31m",
+        ] {
+            let mut r = base_rule();
+            r.agents = Some(vec![bad.to_string()]);
+            cases.push(("agents", r));
+        }
+        for bad in ["fast\n", "\rfast*", "fa\x1bst*", "\tfast"] {
+            let mut r = base_rule();
+            r.routes = Some(vec![bad.to_string()]);
+            cases.push(("routes", r));
+        }
+        for bad in ["erp\n", "\rerp*", "er\x1bp*", "\terp"] {
+            let mut r = base_rule();
+            r.mcp_servers = Some(vec![bad.to_string()]);
+            cases.push(("mcp_servers", r));
+        }
+        for bad in ["auditor\n", "\rauditor*", "aud\x1bitor*", "\tauditor"] {
+            let mut r = base_rule();
+            r.a2a_agents = Some(vec![bad.to_string()]);
+            cases.push(("a2a_agents", r));
+        }
+
+        for (field, cfg) in cases {
+            let err = QuotaPolicy::from_configs(vec![cfg])
+                .expect_err(&format!("expected control-char rejection on '{field}'"));
+            let rendered = format!("{err:#}");
+            assert!(
+                !rendered.chars().any(char::is_control),
+                "error for '{field}' leaked raw control characters: {rendered:?}"
+            );
+        }
     }
 }

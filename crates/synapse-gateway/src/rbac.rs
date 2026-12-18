@@ -134,6 +134,10 @@ impl AgentPattern {
         raw: &str,
         rule_label: &str,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !raw.chars().any(char::is_control),
+            "{policy_kind} {rule_label}: 'agents' pattern must not contain control characters"
+        );
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             anyhow::bail!("{policy_kind} {rule_label}: 'agents' pattern must not be empty");
