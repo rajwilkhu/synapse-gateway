@@ -483,6 +483,14 @@ fn gemini_error(e: GatewayError) -> Response {
         } if !www_authenticate.is_empty() => Some(*www_authenticate),
         _ => None,
     };
+    let rate_limit_headers = match &e {
+        GatewayError::RateLimited {
+            policy,
+            retry_after_secs,
+            ..
+        } => Some((policy.clone(), (*retry_after_secs).max(1))),
+        _ => None,
+    };
     let (reason, metadata, message) = match &e {
         GatewayError::ContentBlocked {
             policy,
@@ -513,6 +521,20 @@ fn gemini_error(e: GatewayError) -> Response {
             }),
             e.to_string(),
         ),
+        GatewayError::RateLimited {
+            policy,
+            dimension,
+            retry_after_secs,
+            ..
+        } => (
+            e.code().to_ascii_uppercase(),
+            json!({
+                "policy": policy,
+                "dimension": dimension,
+                "retry_after_secs": (*retry_after_secs).max(1).to_string(),
+            }),
+            e.to_string(),
+        ),
         other => (
             other.code().to_ascii_uppercase(),
             json!({}),
@@ -536,6 +558,15 @@ fn gemini_error(e: GatewayError) -> Response {
             axum::http::header::WWW_AUTHENTICATE,
             HeaderValue::from_static(www),
         );
+    }
+    if let Some((policy, retry_after)) = rate_limit_headers {
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&policy) {
+            resp.headers_mut().insert("x-synapse-quota-policy", val);
+        }
     }
     resp
 }
@@ -1124,6 +1155,7 @@ impl Drop for PassthroughUsageGuard {
             tenant: self.tenant.clone(),
             workspace: self.attribution.workspace.clone(),
             user: self.attribution.user.clone(),
+            agent_id: self.attribution.agent_id.clone(),
             thread: self.attribution.thread.clone(),
             message: self.attribution.message.clone(),
             route: self.route.clone(),
@@ -1393,6 +1425,48 @@ mod tests {
         assert_eq!(
             body["error"]["details"][0]["metadata"]["patterns"],
             "aws_access_key,github_token"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_rate_limited_returns_429_resource_exhausted_and_headers() {
+        let resp = gemini_error(GatewayError::RateLimited {
+            policy: "vertex-cap".into(),
+            dimension: "tpm",
+            retry_after_secs: 12,
+            is_budget: false,
+            message: "rate limit exceeded on quota policy 'vertex-cap'".into(),
+        });
+        assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "12");
+        assert_eq!(resp.headers()["x-synapse-quota-policy"], "vertex-cap");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], 429);
+        assert_eq!(body["error"]["status"], "RESOURCE_EXHAUSTED");
+        assert_eq!(body["error"]["details"][0]["reason"], "RATE_LIMIT_EXCEEDED");
+        assert_eq!(
+            body["error"]["details"][0]["metadata"]["policy"],
+            "vertex-cap"
+        );
+        assert_eq!(
+            body["error"]["details"][0]["metadata"]["retry_after_secs"],
+            "12"
+        );
+
+        let zero_retry = gemini_error(GatewayError::RateLimited {
+            policy: "vertex-cap".into(),
+            dimension: "rpm",
+            retry_after_secs: 0,
+            is_budget: false,
+            message: "rate limit exceeded".into(),
+        });
+        assert_eq!(zero_retry.headers()[axum::http::header::RETRY_AFTER], "1");
+        let z_bytes = zero_retry.into_body().collect().await.unwrap().to_bytes();
+        let z_body: serde_json::Value = serde_json::from_slice(&z_bytes).unwrap();
+        assert_eq!(
+            z_body["error"]["details"][0]["metadata"]["retry_after_secs"],
+            "1"
         );
     }
 }

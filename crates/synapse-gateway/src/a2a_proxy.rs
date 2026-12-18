@@ -1098,6 +1098,7 @@ fn enqueue_a2a_usage(
         tenant: tenant.to_string(),
         workspace: attr.workspace,
         user: attr.user,
+        agent_id: attr.agent_id,
         thread: attr.thread,
         message: attr.message,
         route: route.to_string(),

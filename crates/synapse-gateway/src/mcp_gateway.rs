@@ -987,6 +987,7 @@ fn enqueue_mcp_usage(
         tenant: tenant.to_string(),
         workspace: attr.workspace,
         user: attr.user,
+        agent_id: attr.agent_id,
         thread: attr.thread,
         message: attr.message,
         route,
