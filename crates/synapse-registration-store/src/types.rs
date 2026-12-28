@@ -48,15 +48,14 @@ impl McpScope {
     }
 
     /// Return specificity: 0 for fleet, 1 for tenant, 2 for workspace.
+    /// Returns 255 for invalid scope (workspace without tenant), which may occur
+    /// if the struct is constructed directly with public fields (e.g., from persisted data).
     pub fn specificity(&self) -> u8 {
         match (&self.tenant, &self.workspace) {
             (None, None) => 0,
             (Some(_), None) => 1,
             (Some(_), Some(_)) => 2,
-            (None, Some(_)) => unreachable!(
-                "workspace scope without tenant is invalid; \
-                 workspace() constructor sets tenant, fleet() sets neither"
-            ),
+            (None, Some(_)) => 255, // Invalid state: workspace without tenant
         }
     }
 }
@@ -193,9 +192,19 @@ mod tests {
         let rs2 = rs1; // Copy
         assert_eq!(rs1, rs2);
 
-        let rs3 = rs1.clone();
-        assert_eq!(rs1, rs3);
-
         assert_ne!(RegistrationSource::Runtime, RegistrationSource::Declarative);
+    }
+
+    #[test]
+    fn specificity_returns_gracefully_on_invalid_scope() {
+        // Even though the constructor methods prevent this state, public fields allow
+        // struct-literal construction (needed for DB row mapping in later tasks).
+        // specificity() should degrade gracefully, not panic.
+        let invalid = McpScope {
+            tenant: None,
+            workspace: Some("finance".to_string()),
+        };
+        // Should not panic; returns 255 for invalid state
+        assert_eq!(invalid.specificity(), 255);
     }
 }
