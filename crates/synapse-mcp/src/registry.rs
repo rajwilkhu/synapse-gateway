@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer};
 
+pub use synapse_registration_store::RegistrationSource;
+
 /// Returns `true` when `name` is a safe, non-empty MCP server identifier
 /// (`1..=128` ASCII `[A-Za-z0-9._-]` bytes, excluding `.` and `..`).
 pub fn is_valid_server_name(name: &str) -> bool {
@@ -140,13 +142,6 @@ impl std::fmt::Debug for RedactedHeaders<'_> {
         }
         map.finish()
     }
-}
-
-/// Origin of an upstream MCP server registration in [`McpRegistry`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegistrationSource {
-    Runtime,
-    Declarative,
 }
 
 /// A single registered upstream MCP server.

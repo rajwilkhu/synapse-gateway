@@ -1,0 +1,15 @@
+[package]
+name = "synapse-registration-store"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tenant-scoped MCP server registration types and store contract"
+
+[lib]
+name = "synapse_registration_store"
+path = "src/lib.rs"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+serde = { workspace = true }

@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 synapse-context = { workspace = true }
+synapse-registration-store = { workspace = true }
 rmcp = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
