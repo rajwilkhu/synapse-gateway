@@ -142,7 +142,13 @@ struct McpProxyState {
 /// already filter empty `x-synapse-tenant` upstream) but load-bearing for write paths,
 /// which must not construct a registration scope from an empty component.
 /// Pinned by the unit test `scope_from_ctx_handles_all_cases`.
-fn scope_from_ctx(ctx: &RequestCtx) -> McpScope {
+///
+/// `pub(crate)` rather than private so the write path
+/// (`crate::mcp_self_service`) calls this exact function instead of
+/// constructing a second, inline scope of its own — the single-construction-site
+/// invariant the paragraphs above exist to protect. It is deliberately not
+/// `pub`: nothing outside this crate derives a registration scope.
+pub(crate) fn scope_from_ctx(ctx: &RequestCtx) -> McpScope {
     ctx.tenant
         .as_deref()
         .filter(|s| !s.is_empty())
