@@ -302,9 +302,18 @@ impl McpRegistry {
 
     /// Register (or hot-swap replace) a scoped upstream. Returns `false`
     /// without inserting when `reg.scope` is invalid (see
-    /// [`McpScope::specificity`]) or when `reg.name` fails validation. An
-    /// invalid scope is rejected here — at the single point of entry into
-    /// the map — so it can never be present for a resolver to rank.
+    /// [`McpScope::validate`] — a workspace without a tenant, or an
+    /// empty-string tenant/workspace component) or when `reg.name` fails
+    /// validation. An invalid scope is rejected here — at the single point
+    /// of entry into the map — so it can never be present for a resolver to
+    /// rank.
+    ///
+    /// This guard matters even where a durable `RegistrationStore` sits in
+    /// front of this registry with write-through semantics (store write
+    /// first, memory mutated only on success): `McpRegistry` also runs
+    /// storeless, as the standalone loopback router's in-process registry,
+    /// with nothing else to reject an empty-string tenant/workspace before
+    /// it reaches the map.
     ///
     /// A `Visibility::Shadowed` registration (a tombstone, including one
     /// used to pre-emptively block inheritance of a name this scope never
@@ -315,8 +324,11 @@ impl McpRegistry {
     /// `Visibility::Visible` registration still validates `reg.url` and
     /// `reg.headers`, returning `false` without inserting on failure.
     pub fn register_scoped(&self, reg: ScopedRegistration) -> bool {
-        match (reg.scope.specificity(), is_valid_server_name(&reg.name)) {
-            (Some(_), true) => match reg.visibility {
+        match (
+            reg.scope.validate().is_ok(),
+            is_valid_server_name(&reg.name),
+        ) {
+            (true, true) => match reg.visibility {
                 Visibility::Shadowed => {
                     let key = scope_key(&reg.scope, &reg.name);
                     let entry = ScopedEntry {
@@ -1296,6 +1308,64 @@ mod tests {
 
         assert!(r.resolve_scoped_at(&invalid_scope, "github", now).is_none());
         assert!(r.list_scoped_at(&invalid_scope, now).is_empty());
+    }
+
+    #[test]
+    fn an_empty_string_tenant_or_workspace_is_rejected_at_registration_and_never_resolves_or_lists()
+    {
+        // `register_scoped` guards on `McpScope::validate()`, not the bare
+        // `specificity()` check: specificity() alone would report Some(1)
+        // for an empty-string tenant (and Some(2) for an empty-string
+        // workspace with a present tenant), which looks like a valid
+        // scope. Without this guard, an empty `x-synapse-tenant` or
+        // `x-synapse-workspace` header — legal HTTP, not filtered on every
+        // extraction path — would land here and alias a different, real
+        // scope: the fleet scope every tenant resolves through, or a
+        // tenant's own scope inherited by every workspace under it. This
+        // matters even with a durable `RegistrationStore` wired in
+        // write-through (the store's own `validate()` call would catch it
+        // first there), because `McpRegistry` also runs storeless, as the
+        // standalone loopback router's in-process registry, with nothing
+        // else in front of it to reject this.
+        let r = McpRegistry::new();
+        let now = Utc::now();
+
+        let empty_tenant = McpScope {
+            tenant: Some(String::new()),
+            workspace: None,
+        };
+        assert!(!r.register_scoped(scoped(
+            empty_tenant.clone(),
+            "github",
+            "https://empty-tenant.internal/mcp",
+            Visibility::Visible,
+        )));
+        assert!(r.resolve_scoped_at(&empty_tenant, "github", now).is_none());
+        assert!(r.list_scoped_at(&empty_tenant, now).is_empty());
+        // Must not have landed at the fleet scope every tenant resolves through.
+        assert!(r
+            .resolve_scoped_at(&McpScope::fleet(), "github", now)
+            .is_none());
+
+        let empty_workspace = McpScope {
+            tenant: Some("acme".to_string()),
+            workspace: Some(String::new()),
+        };
+        assert!(!r.register_scoped(scoped(
+            empty_workspace.clone(),
+            "github",
+            "https://empty-workspace.internal/mcp",
+            Visibility::Visible,
+        )));
+        assert!(r
+            .resolve_scoped_at(&empty_workspace, "github", now)
+            .is_none());
+        assert!(r.list_scoped_at(&empty_workspace, now).is_empty());
+        // Must not have landed at the parent tenant's own scope, inherited
+        // by every workspace under it.
+        assert!(r
+            .resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+            .is_none());
     }
 
     #[test]
