@@ -4349,8 +4349,12 @@ dependencies = [
 name = "synapse-registration-store"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
+ "parking_lot",
  "serde",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
