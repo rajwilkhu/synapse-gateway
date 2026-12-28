@@ -90,6 +90,23 @@ fn build_app(mcp_registry: Arc<McpRegistry>) -> Router {
 }
 
 fn build_app_with_policy(mcp_registry: Arc<McpRegistry>, access_policy: AccessPolicy) -> Router {
+    build_apps_with_policy(mcp_registry, access_policy).0
+}
+
+/// The operator's dedicated admin listener, the second router
+/// `apps_with_registries` returns when `shared_admin` is `false`. Only the
+/// admin-route test at the bottom of this file needs it; every other test
+/// here drives the API listener alone.
+fn build_admin_app(mcp_registry: Arc<McpRegistry>) -> Router {
+    build_apps_with_policy(mcp_registry, AccessPolicy::permissive())
+        .1
+        .expect("a dedicated admin router is mounted when shared_admin is false")
+}
+
+fn build_apps_with_policy(
+    mcp_registry: Arc<McpRegistry>,
+    access_policy: AccessPolicy,
+) -> (Router, Option<Router>) {
     let routes = RouteTable::from_toml_str("[routes.\"d\"]\nlegs = []").unwrap();
     let catalog = Catalog::build(
         &HashMap::new(),
@@ -110,14 +127,13 @@ fn build_app_with_policy(mcp_registry: Arc<McpRegistry>, access_policy: AccessPo
             .build()
             .unwrap(),
     );
-    let (app, _) = apps_with_registries(
+    apps_with_registries(
         gw,
         Arc::new(A2aRegistry::new()),
         mcp_registry,
         false,
         GatewayAuth::disabled(),
-    );
-    app
+    )
 }
 
 /// Issue one request against the self-service surface and return the status
@@ -1413,6 +1429,16 @@ async fn a_failed_durable_tombstone_is_not_reported_as_a_deletion_or_as_not_foun
 /// `NotRegistered` is exercised twice — an unregistered name and a name
 /// inherited from an ancestor scope — because those two must answer with
 /// byte-identical bodies, not merely the same status.
+///
+/// The repeat of `owned` is the one case the three names above cannot cover:
+/// they are three *different* names, so none of them exercises deleting the
+/// **same** name twice. A second `DELETE` of the caller's own row must stay
+/// `204` — the tombstone is itself a row at that scope, so
+/// `deregister_scoped` finds it, re-upserts it, and reports `Tombstoned`
+/// again — which is what makes this route idempotent for its own caller.
+/// Without this assertion that behaviour rested on reading the handler, and
+/// a change collapsing it to the `404` an *inherited* name gets would pass
+/// every other assertion in this file.
 #[tokio::test]
 async fn a_tombstoned_row_and_an_unowned_name_map_to_distinct_delete_statuses() {
     let store = Arc::new(FailingStore::new(false));
@@ -1428,11 +1454,27 @@ async fn a_tombstoned_row_and_an_unowned_name_map_to_distinct_delete_statuses() 
         "https://fleet.internal/mcp",
     )
     .await;
-    let app = build_app(registry);
+    let app = build_app(registry.clone());
     let headers = [("x-synapse-tenant", "tenant-a")];
 
     let (owned, _) = delete_server(&app, &headers, "owned").await;
     assert_eq!(owned, StatusCode::NO_CONTENT, "Tombstoned");
+
+    // The same name a second time: still the caller's own row — now a
+    // tombstone, which is a row at that scope — so still `Tombstoned`, still
+    // `204`, and still resolving to nothing.
+    let (repeated, repeated_bytes) = delete_server(&app, &headers, "owned").await;
+    assert_eq!(
+        repeated,
+        StatusCode::NO_CONTENT,
+        "a repeated DELETE of the caller's own row is idempotent, not a 404; got {}",
+        String::from_utf8_lossy(&repeated_bytes)
+    );
+    assert_eq!(
+        resolves(&registry, &scope, "owned"),
+        None,
+        "the second DELETE must not have unmasked anything"
+    );
 
     let (unknown, unknown_bytes) = delete_server(&app, &headers, "never-registered").await;
     assert_eq!(unknown, StatusCode::NOT_FOUND, "NotRegistered");
@@ -1446,4 +1488,83 @@ async fn a_tombstoned_row_and_an_unowned_name_map_to_distinct_delete_statuses() 
         inherited_bytes, unknown_bytes,
         "an inherited name must be indistinguishable from an unregistered one"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The operator admin route must not disagree with the tenant route about a
+// store outage
+// ---------------------------------------------------------------------------
+
+/// `DELETE /internal/mcp/servers/{name}` under a store outage.
+///
+/// This is an *admin*-route test in a file about the tenant surface,
+/// deliberately: the bug it pins is the admin route disagreeing with the
+/// tenant route about one failure, and `FailingStore` — the fixture that can
+/// produce that failure on demand, after a live row is already seeded — lives
+/// here. Splitting the two halves of one disagreement across two files is how
+/// a regression in either half stops being obvious.
+///
+/// `McpRegistry::deregister` discards the `DeregisterOutcome`, so the handler
+/// used to answer `204` unconditionally: during a store outage an operator was
+/// told the server was gone while the row stayed live and kept routing
+/// traffic — the exact case the tenant-facing `DELETE /mcp/servers/{name}`
+/// reports as `503`. The handler now calls `deregister_scoped` at fleet scope
+/// itself and maps the outcome. `deregister`'s own signature is untouched: it
+/// is public API that predates the store.
+#[tokio::test]
+async fn the_admin_delete_reports_a_store_outage_instead_of_a_false_204() {
+    let store = Arc::new(FailingStore::new(false));
+    let registry = Arc::new(McpRegistry::with_store(
+        Arc::clone(&store) as Arc<dyn RegistrationStore>
+    ));
+    let fleet = McpScope::fleet();
+    seed(&registry, fleet.clone(), "erp", "https://erp.internal/mcp").await;
+    let admin = build_admin_app(registry.clone());
+
+    // A name nobody registered keeps answering `204`, with the store healthy.
+    // That is this route's pre-existing contract and the fix must not change
+    // it — otherwise the test below could not tell "outage" from "status
+    // change for an unknown name".
+    let (unknown, _) = request(&admin, "DELETE", "/internal/mcp/servers/nope", &[], None).await;
+    assert_eq!(
+        unknown,
+        StatusCode::NO_CONTENT,
+        "NotRegistered must stay 204 on this route"
+    );
+
+    // The store goes away only now, with a live fleet row already registered.
+    store.fail.store(true, Ordering::SeqCst);
+    store.forget_last_upsert();
+
+    let (status, bytes) = request(&admin, "DELETE", "/internal/mcp/servers/erp", &[], None).await;
+    let attempted = store
+        .last_upsert()
+        .expect("the handler must actually have attempted the durable tombstone write");
+    assert_eq!(attempted.visibility, Visibility::Shadowed);
+    assert_eq!(attempted.scope, fleet);
+    assert_eq!(attempted.name, "erp");
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an operator must not be told a deregistration succeeded while the row is still live; \
+         got {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        resolves(&registry, &fleet, "erp"),
+        Some("https://erp.internal/mcp".to_string()),
+        "write-through, not write-behind: the fleet registration must still resolve"
+    );
+
+    // Once the store recovers, the very same request succeeds — proving the
+    // 503 was about the store and not about the request.
+    store.fail.store(false, Ordering::SeqCst);
+    let (status, bytes) = request(&admin, "DELETE", "/internal/mcp/servers/erp", &[], None).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(resolves(&registry, &fleet, "erp"), None);
 }

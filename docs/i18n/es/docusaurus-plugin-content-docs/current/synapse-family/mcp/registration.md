@@ -309,9 +309,13 @@ siguientes consultas.
 
 ### `DELETE /internal/mcp/servers/{name}` {#delete-internalmcpserversname}
 
-Elimina el registro con alcance de flota. Devuelve `204 No Content` tanto si el nombre estaba
-registrado como si no y —a diferencia del `DELETE /mcp/servers/{name}` orientado al tenant— también
-cuando falló una escritura en el almacén duradero, ya que esta ruta no informa del resultado.
+Elimina el registro con alcance de flota.
+
+| Código | Cuándo |
+|---|---|
+| `204 No Content` | Se colocó una lápida sobre la fila, **o** no había ningún nombre así registrado. Esta ruta no distingue ambos casos. |
+| `503 Service Unavailable` | Hay un [almacén de registros](#durable-registration-store) duradero conectado y falló la escritura de la lápida. No se eliminó nada y el servidor sigue vivo y sigue enrutando tráfico, así que un `204` aquí le diría a un operador que ya no existe cuando demostrablemente sí existe: es la misma respuesta que da el `DELETE /mcp/servers/{name}` orientado al tenant ante el mismo fallo. |
+
 Internamente la fila recibe una lápida en lugar de borrarse, exactamente igual que en el alcance del
 tenant; como el alcance de flota no tiene padre al que caer, una fila de flota con lápida es
 indistinguible de una ausente en todas las lecturas. El registro propio de un tenant con el mismo

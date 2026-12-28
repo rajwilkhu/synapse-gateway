@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Fixed — `DELETE /internal/mcp/servers/{name}` no longer reports a store outage as a successful deregistration (`admin`)**:
+  - The handler answered `204 No Content` unconditionally, because `McpRegistry::deregister`
+    discards the `DeregisterOutcome`. With a durable `RegistrationStore` attached, a failed
+    tombstone write leaves the row live and still routing traffic — so an operator deleting a
+    server during a store outage was told it had succeeded. It now calls `deregister_scoped` at
+    `McpScope::fleet()` itself and returns **`503 Service Unavailable`** for
+    `DeregisterOutcome::StoreUnavailable`, matching the tenant-facing `DELETE /mcp/servers/{name}`,
+    which has always reported that case as `503`. A name nobody registered still answers `204`, as
+    this route has always done. `McpRegistry::deregister`'s own signature is unchanged: it is
+    public API that predates the store and external consumers depend on it.
 - **Breaking (library): wall-clock expiry and `async` mutation on `McpRegistry` (`registry`)**:
   - `RegisteredUpstream`'s `expires_at` changed from `Option<std::time::Instant>` to
     `Option<chrono::DateTime<Utc>>`, so a registration's expiry can round-trip through a durable

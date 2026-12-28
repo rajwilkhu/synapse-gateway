@@ -61,6 +61,7 @@ unit, labels and label values.
 | Jev | `synapse_routing_decisions_total`, `synapse_routing_decision_duration_seconds` for the [Jev router](../guides/jev-router.md#metrics-and-logs); `synapse_jev_extraction_total` for [hybrid extraction](../guides/jev-lane.md#ledger-and-metrics). |
 | Guardrails | `synapse_guard_scans_total`, `synapse_guard_matches_total`, `synapse_guard_scan_duration_seconds`. See [Guardrails policy](../configuration/guardrails-policy.md#metrics). |
 | Cost ledger | `synapse_ledger_dropped_total`, `synapse_ledger_errors_total`. See [Delivery](../guides/cost-ledger.md#delivery). |
+| MCP registration store | `synapse_registry_expiry_sweep_total`, labelled by `outcome`, one per background sweep of expired registration rows. Emitted only when `SYNAPSE_REGISTRY_BACKEND` attaches a store. See [MCP registration store](../configuration/environment-variables.md#mcp-registration-store). |
 
 Tenant, workspace, user and thread are deliberately not labels: their values come from
 clients and are unbounded, and every new value would create new series. Use the ledger for

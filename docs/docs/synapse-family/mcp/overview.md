@@ -23,6 +23,11 @@ MCP runs in two deployment modes in Synapse:
      Streamable HTTP proxy at `POST` / `GET` / `DELETE /mcp/{server}` (`16 MiB` body limit) on
      `SYNAPSE_ADDR` behind `GatewayAuth` (`SPIFFE mTLS`, `RFC 8693 STS` + `RFC 9449 DPoP`, or
      `OIDC` JWTs).
+   - Lets a tenant register its own upstreams on that same listener via `POST /mcp/servers`,
+     `GET /mcp/servers/{name}`, and `DELETE /mcp/servers/{name}`, each owned by the caller's
+     verified tenant or workspace scope and resolved most-specific-first (workspace → tenant →
+     fleet). Fleet-wide rows stay operator-seeded. See
+     [Registration](registration.md#self-service-registration).
    - Binds each `Mcp-Session-Id` to `(server, principal)` in a bounded 1024-session LRU table and
      maintains a concurrent 256-entry LRU upstream `rmcp` client pool injecting server-scoped
      backend credentials alongside verified `x-synapse-tenant`, `x-synapse-workspace`,

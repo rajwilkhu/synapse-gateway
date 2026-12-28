@@ -11,9 +11,11 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde::Deserialize;
 
+use synapse_registration_store::McpScope;
+
 use crate::registry::{
-    is_valid_server_name, validate_outbound_headers, validate_upstream_url, McpRegistration,
-    McpRegistry, RedactedHeaders,
+    is_valid_server_name, validate_outbound_headers, validate_upstream_url, DeregisterOutcome,
+    McpRegistration, McpRegistry, RedactedHeaders,
 };
 
 #[derive(Clone, Deserialize)]
@@ -78,12 +80,37 @@ async fn register_server(
     StatusCode::NO_CONTENT
 }
 
+/// `DELETE /internal/mcp/servers/{name}` — tombstone the **fleet-scoped**
+/// row for `name`.
+///
+/// Calls [`McpRegistry::deregister_scoped`] at [`McpScope::fleet`] directly
+/// rather than the equivalent [`McpRegistry::deregister`] convenience
+/// wrapper, for one reason only: `deregister` discards the
+/// [`DeregisterOutcome`], and this route needs it. When a durable
+/// `RegistrationStore` is attached and its tombstone write fails,
+/// `deregister_scoped` leaves memory untouched (write-through, not
+/// write-behind) and reports [`DeregisterOutcome::StoreUnavailable`] — the
+/// row is still registered and still routing traffic. Answering `204` there,
+/// as this handler did before, told an operator the server was gone while it
+/// demonstrably was not; the tenant-facing `DELETE /mcp/servers/{name}` has
+/// always reported that case as `503`, and the two verbs must not disagree
+/// about one failure. `deregister`'s own signature is deliberately left
+/// alone: it is public API that predates the store and external consumers
+/// depend on it.
+///
+/// [`DeregisterOutcome::NotRegistered`] keeps answering `204`, which is what
+/// this route has always returned for a name nobody registered. That is
+/// unchanged on purpose — whether an unknown name *should* be a `404` here
+/// is a separate, pre-existing question, and conflating it with the outage
+/// fix would make a store outage indistinguishable from the status change.
 async fn deregister_server(
     State(registry): State<Arc<McpRegistry>>,
     Path(name): Path<String>,
 ) -> StatusCode {
-    registry.deregister(&name).await;
-    StatusCode::NO_CONTENT
+    match registry.deregister_scoped(&McpScope::fleet(), &name).await {
+        DeregisterOutcome::Tombstoned | DeregisterOutcome::NotRegistered => StatusCode::NO_CONTENT,
+        DeregisterOutcome::StoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 #[cfg(test)]

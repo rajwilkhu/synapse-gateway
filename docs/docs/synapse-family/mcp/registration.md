@@ -292,12 +292,17 @@ pooled upstream connections for the old URL are swept automatically on subsequen
 
 ### `DELETE /internal/mcp/servers/{name}` {#delete-internalmcpserversname}
 
-Removes the fleet-scoped registration. Returns `204 No Content` whether or not the name was
-registered — and, unlike the tenant-facing `DELETE /mcp/servers/{name}`, also when a durable store
-write failed, since this route reports no outcome. Internally the row is tombstoned rather than
-erased, exactly as at tenant scope; because the fleet scope has no parent to fall through to, a
-tombstoned fleet row is indistinguishable from an absent one through every read. A tenant's own
-registration of the same name is more specific and keeps resolving.
+Removes the fleet-scoped registration.
+
+| Status | When |
+|---|---|
+| `204 No Content` | The row was tombstoned, **or** no such name was registered. This route does not distinguish the two. |
+| `503 Service Unavailable` | A durable [registration store](#durable-registration-store) is attached and the tombstone write to it failed. Nothing was deregistered and the server is still live and still routing traffic, so a `204` here would tell an operator it was gone while it demonstrably was not — the same answer the tenant-facing `DELETE /mcp/servers/{name}` gives for the same failure. |
+
+Internally the row is tombstoned rather than erased, exactly as at tenant scope; because the fleet
+scope has no parent to fall through to, a tombstoned fleet row is indistinguishable from an absent
+one through every read. A tenant's own registration of the same name is more specific and keeps
+resolving.
 
 ## Expiry {#expiry}
 
