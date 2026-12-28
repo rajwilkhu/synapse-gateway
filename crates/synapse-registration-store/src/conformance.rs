@@ -845,6 +845,14 @@ pub async fn upsert_rejects_an_empty_string_tenant_or_workspace_component(
     );
     assert!(
         store
+            .get(&empty_workspace, "empty-workspace-server")
+            .await
+            .expect("get")
+            .is_none(),
+        "a rejected upsert must not have persisted anything"
+    );
+    assert!(
+        store
             .get(&McpScope::tenant(tenant), "empty-workspace-server")
             .await
             .expect("get")
@@ -874,6 +882,15 @@ pub async fn upsert_rejects_an_empty_string_tenant_or_workspace_component(
     assert!(
         matches!(err, RegistrationStoreError::InvalidScope),
         "expected RegistrationStoreError::InvalidScope, got {err:?}"
+    );
+    assert!(
+        store
+            .get(&laundered, "laundered-scope-server")
+            .await
+            .expect("get")
+            .is_none(),
+        "a rejected upsert must not have persisted anything, even when the empty tenant is \
+         paired with a present workspace"
     );
 }
 

@@ -51,6 +51,9 @@ jobs:
           - name: lint + test (registrations-sqlite)
             cache: registrations-sqlite
             run: lint-registrations-sqlite test-registrations-sqlite
+          - name: build + lint (registrations-postgres)
+            cache: registrations-postgres
+            run: build-registrations-postgres lint-registrations-postgres
           - name: synapse-task-store + synapse-registration-store conformance
             cache: store-conformance
             run: lint-conformance test-conformance

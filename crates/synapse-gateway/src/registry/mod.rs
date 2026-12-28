@@ -1,9 +1,13 @@
 //! MCP registration-store backends.
 //!
-//! `SqliteRegistrationStore` (feature `registrations-sqlite`) implements
-//! `synapse_registration_store::RegistrationStore` against the schema
-//! described by `migrations/0003_mcp_registrations.sql`. The feature is not
-//! default-on, and this module declares no unconditional dependency beyond
+//! `SqliteRegistrationStore` (feature `registrations-sqlite`) and
+//! `PostgresRegistrationStore` (feature `registrations-postgres`) both
+//! implement `synapse_registration_store::RegistrationStore` against the
+//! schema described by `migrations/0003_mcp_registrations.sql` —
+//! `postgres.rs`'s module docs explain why that backend loads the same
+//! migration file rather than re-implementing it inline, unlike
+//! `tasks::postgres`. Neither feature is default-on, and this module
+//! declares no unconditional dependency beyond
 //! `synapse-registration-store`'s trait and types, so `cargo build -p
 //! synapse-gateway --no-default-features` still succeeds with this module
 //! compiled in (empty).
@@ -14,11 +18,14 @@
 //! pins that `list_for_scope`'s query plan is an index range scan on
 //! `(tenant, workspace, name)` with no separate sort pass, served by the
 //! primary key's own index (see the migration file for why there is no
-//! secondary index).
+//! secondary index). `PostgresRegistrationStore`'s conformance run is
+//! `#[ignore]`-gated on `SYNAPSE_TEST_POSTGRES_DSN`, matching
+//! `tasks-postgres`'s precedent, since CI provides no Postgres service.
 //! `synapse_registration_store::memory::MemoryRegistrationStore` (behind
-//! that crate's `conformance` feature) is the reference implementation this
-//! backend follows in structure and naming, exactly as
-//! `tasks::sqlite::SqliteTaskStore` follows `MemoryTaskStore`.
+//! that crate's `conformance` feature) is the reference implementation both
+//! backends follow in structure and naming, exactly as
+//! `tasks::sqlite::SqliteTaskStore`/`tasks::postgres::PostgresTaskStore`
+//! follow `MemoryTaskStore`.
 //!
 //! [`connect_store`] mirrors `tasks::connect_backend`'s backend-selection
 //! shape (match on a backend enum, fail naming the missing feature when the
@@ -33,6 +40,8 @@
 //! `config.rs` is not among this task's files, and no code here reads from
 //! `crate::config::Config`.
 
+#[cfg(feature = "registrations-postgres")]
+pub mod postgres;
 #[cfg(feature = "registrations-sqlite")]
 pub mod sqlite;
 
@@ -41,13 +50,10 @@ use std::sync::Arc;
 use synapse_registration_store::RegistrationStore;
 
 /// The registration-store backend named by [`RegistryStoreConfig::backend`].
-///
-/// One variant today (`Sqlite`); a `Postgres` variant would follow the
-/// exact pattern `tasks::connect_backend`'s `TaskBackend` already
-/// establishes, once that backend exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistryBackend {
     Sqlite,
+    Postgres,
 }
 
 /// What [`connect_store`] needs in order to connect: which backend, and its
@@ -75,6 +81,17 @@ pub async fn connect_store(
         RegistryBackend::Sqlite => anyhow::bail!(
             "registry backend sqlite requested but this binary was not compiled with the \
              registrations-sqlite feature"
+        ),
+        #[cfg(feature = "registrations-postgres")]
+        RegistryBackend::Postgres => Ok(Arc::new(
+            postgres::PostgresRegistrationStore::connect(&cfg.dsn)
+                .await
+                .map_err(|e| anyhow::anyhow!("connecting registry backend postgres: {e}"))?,
+        )),
+        #[cfg(not(feature = "registrations-postgres"))]
+        RegistryBackend::Postgres => anyhow::bail!(
+            "registry backend postgres requested but this binary was not compiled with the \
+             registrations-postgres feature"
         ),
     }
 }

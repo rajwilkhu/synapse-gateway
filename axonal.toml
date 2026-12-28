@@ -59,6 +59,18 @@ command = "cargo build -p synapse-gateway --features tasks-postgres"
 [projects."crates/synapse-gateway".targets.lint-tasks-postgres]
 command = "cargo clippy -p synapse-gateway --features 'server tasks-postgres' --tests -- -D warnings"
 
+# The Postgres MCP registration-store backend (Task 6) is feature-gated (registrations-postgres)
+# and in neither `default` nor `server` — the same gap tasks-postgres's targets above close for
+# the A2A task store's Postgres backend. Its conformance case is `#[ignore]`d behind
+# `SYNAPSE_TEST_POSTGRES_DSN` (see tests/registration_store_conformance.rs) because CI provides
+# no Postgres service, matching tasks-postgres's own treatment; this target therefore builds and
+# clippy-checks the backend without attempting to run that ignored case.
+[projects."crates/synapse-gateway".targets.build-registrations-postgres]
+command = "cargo build -p synapse-gateway --features registrations-postgres"
+
+[projects."crates/synapse-gateway".targets.lint-registrations-postgres]
+command = "cargo clippy -p synapse-gateway --features 'server registrations-postgres' --tests -- -D warnings"
+
 # synapse-task-store (new crate, this branch) was in neither $CRATES (.github/workflows/ci.yml)
 # nor any target here, so inference never ran it at all — the first and most foundational
 # instance of Critical 2's gap (whole-branch review), since this crate holds the `TaskStore`
