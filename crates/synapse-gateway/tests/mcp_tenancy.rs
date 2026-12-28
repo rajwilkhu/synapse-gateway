@@ -80,6 +80,37 @@ async fn spawn_upstream() -> String {
     format!("http://{addr}/mcp")
 }
 
+/// Like [`spawn_upstream`], but every inbound HTTP request's headers are
+/// captured into the returned handle -- the last request's headers win.
+/// Used to prove which `RegisteredUpstream::headers` the gateway actually
+/// injected, by inspecting what reached the upstream itself rather than
+/// trusting `build_upstream_headers`'s construction.
+async fn spawn_header_capturing_upstream(
+) -> (String, Arc<std::sync::Mutex<Option<axum::http::HeaderMap>>>) {
+    let captured: Arc<std::sync::Mutex<Option<axum::http::HeaderMap>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let captured_for_mw = captured.clone();
+    let service = StreamableHttpService::new(
+        || Ok(EchoMcpServer),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default().disable_allowed_hosts(),
+    );
+    let router = Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn(
+            move |req: Request<Body>, next: axum::middleware::Next| {
+                *captured_for_mw.lock().unwrap() = Some(req.headers().clone());
+                next.run(req)
+            },
+        ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{addr}/mcp"), captured)
+}
+
 fn build_app(mcp_registry: Arc<McpRegistry>) -> Router {
     let routes = RouteTable::from_toml_str("[routes.\"d\"]\nlegs = []").unwrap();
     let catalog = Catalog::build(
@@ -111,13 +142,13 @@ fn build_app(mcp_registry: Arc<McpRegistry>) -> Router {
 }
 
 async fn get_servers(app: &Router, headers: &[(&str, &str)]) -> (StatusCode, Value) {
-    let mut builder = Request::builder()
-        .method("GET")
-        .uri("/mcp/servers")
-        .header(header::HOST, "localhost");
-    for (k, v) in headers {
-        builder = builder.header(*k, *v);
-    }
+    let builder = headers.iter().fold(
+        Request::builder()
+            .method("GET")
+            .uri("/mcp/servers")
+            .header(header::HOST, "localhost"),
+        |builder, (k, v)| builder.header(*k, *v),
+    );
     let resp = app
         .clone()
         .oneshot(builder.body(Body::empty()).unwrap())
@@ -136,24 +167,21 @@ fn parse_mcp_http_payload(headers: &axum::http::HeaderMap, body: &[u8]) -> Value
         .unwrap_or("");
     let raw = String::from_utf8_lossy(body);
     if ct.contains("text/event-stream") {
-        for block in raw.split("\n\n") {
-            let joined: String = block
-                .lines()
-                .map(|l| l.trim_end_matches('\r'))
-                .filter_map(|l| l.strip_prefix("data:"))
-                .map(|l| l.strip_prefix(' ').unwrap_or(l))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if joined.trim().is_empty() {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(&joined) {
-                if val.get("result").is_some() || val.get("error").is_some() {
-                    return val;
-                }
-            }
-        }
-        panic!("no JSON-RPC response found in MCP SSE stream: {raw}");
+        return raw
+            .split("\n\n")
+            .map(|block| {
+                block
+                    .lines()
+                    .map(|l| l.trim_end_matches('\r'))
+                    .filter_map(|l| l.strip_prefix("data:"))
+                    .map(|l| l.strip_prefix(' ').unwrap_or(l))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|joined| !joined.trim().is_empty())
+            .filter_map(|joined| serde_json::from_str::<Value>(&joined).ok())
+            .find(|val| val.get("result").is_some() || val.get("error").is_some())
+            .unwrap_or_else(|| panic!("no JSON-RPC response found in MCP SSE stream: {raw}"));
     }
     serde_json::from_slice(body)
         .unwrap_or_else(|e| panic!("expected JSON response ({e}), got: {raw}"))
@@ -165,15 +193,15 @@ async fn mcp_post(
     extra_headers: &[(&str, &str)],
     payload: &Value,
 ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
-    let mut builder = Request::builder()
-        .method("POST")
-        .uri(format!("/mcp/{server}"))
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream");
-    for (k, v) in extra_headers {
-        builder = builder.header(*k, *v);
-    }
+    let builder = extra_headers.iter().fold(
+        Request::builder()
+            .method("POST")
+            .uri(format!("/mcp/{server}"))
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream"),
+        |builder, (k, v)| builder.header(*k, *v),
+    );
     let resp = app
         .clone()
         .oneshot(builder.body(Body::from(payload.to_string())).unwrap())
@@ -275,6 +303,31 @@ fn visible(scope: McpScope, name: &str, url: &str) -> ScopedRegistration {
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
         expires_at: None,
+    }
+}
+
+fn visible_with_headers(
+    scope: McpScope,
+    name: &str,
+    url: &str,
+    headers: HashMap<String, String>,
+) -> ScopedRegistration {
+    ScopedRegistration {
+        headers,
+        ..visible(scope, name, url)
+    }
+}
+
+/// A `Visibility::Shadowed` tombstone registered directly at `scope` — the
+/// shape an explicit tenant-level deregistration takes when it sits over a
+/// still-live parent registration (`deregister_scoped` only tombstones an
+/// already-existing entry at that exact scope, so a tombstone created
+/// *ahead of* any tenant-level registration is built the same way the
+/// registry's own unit tests build one).
+fn shadowed(scope: McpScope, name: &str) -> ScopedRegistration {
+    ScopedRegistration {
+        visibility: Visibility::Shadowed,
+        ..visible(scope, name, "https://ignored.internal/mcp")
     }
 }
 
@@ -408,4 +461,143 @@ async fn a_fleet_seed_remains_visible_to_every_tenant() {
     let (no_tenant_status, no_tenant_body) = get_servers(&app, &[]).await;
     assert_eq!(no_tenant_status, StatusCode::OK);
     assert_eq!(no_tenant_body["servers"][0]["name"], "fleet-wide");
+
+    // An empty `x-synapse-tenant` header must behave exactly like an
+    // absent one -- this is the literal exploit string `scope_from_ctx`'s
+    // `.filter(|s| !s.is_empty())` exists to catch (auth.rs's
+    // `header_string` carries an empty header value straight through with
+    // no filter of its own). Pinned here rather than asserted indirectly:
+    // deleting that `.filter` locally reproduces a failure of this exact
+    // assertion (confirmed, then restored).
+    let (empty_tenant_status, empty_tenant_body) =
+        get_servers(&app, &[("x-synapse-tenant", "")]).await;
+    assert_eq!(empty_tenant_status, StatusCode::OK);
+    assert_eq!(
+        empty_tenant_body, no_tenant_body,
+        "an empty x-synapse-tenant header must resolve identically to no header at all"
+    );
+}
+
+#[tokio::test]
+async fn a_tenant_tombstone_over_a_fleet_server_is_invisible_but_only_to_that_tenant() {
+    // `Visibility::Shadowed` terminating the ancestor walk is pinned at the
+    // registry layer (`registry.rs`'s
+    // `an_explicit_tombstone_blocks_inheritance_rather_than_unmasking_the_parent`)
+    // but never driven through the live HTTP surface. Register a fleet
+    // "github", shadow it with a tenant-level tombstone, and confirm the
+    // shadowed tenant gets -32004 from `tools/list` and "github" absent
+    // from its catalog, while a second tenant still sees and reaches the
+    // fleet row untouched.
+    let upstream = spawn_upstream().await;
+    let registry = Arc::new(McpRegistry::new());
+    registry
+        .register("github".into(), upstream.clone(), None)
+        .await;
+    assert!(
+        registry
+            .register_scoped(shadowed(McpScope::tenant("acme"), "github"))
+            .await
+    );
+    let app = build_app(registry);
+
+    // Tenant acme: the tombstone blocks inheritance from the fleet row.
+    let acme_headers = [("x-synapse-tenant", "acme")];
+    let (acme_cat_status, acme_cat_body) = get_servers(&app, &acme_headers).await;
+    assert_eq!(acme_cat_status, StatusCode::OK);
+    let acme_names: Vec<&str> = acme_cat_body["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert!(!acme_names.contains(&"github"), "{acme_cat_body}");
+
+    let acme_sid = mcp_initialize_session(&app, "github", &acme_headers).await;
+    let acme_rpc = tools_list(&app, "github", &acme_headers, &acme_sid).await;
+    assert_eq!(acme_rpc["error"]["code"], -32004, "{acme_rpc}");
+
+    // Tenant beta has no tombstone of its own: the fleet row is untouched.
+    let beta_headers = [("x-synapse-tenant", "beta")];
+    let (beta_cat_status, beta_cat_body) = get_servers(&app, &beta_headers).await;
+    assert_eq!(beta_cat_status, StatusCode::OK);
+    assert_eq!(beta_cat_body["servers"][0]["name"], "github");
+
+    let beta_sid = mcp_initialize_session(&app, "github", &beta_headers).await;
+    let beta_rpc = tools_list(&app, "github", &beta_headers, &beta_sid).await;
+    assert!(beta_rpc.get("result").is_some(), "{beta_rpc}");
+}
+
+#[tokio::test]
+async fn injected_upstream_headers_follow_the_resolved_scope_not_a_sibling_scope() {
+    // `build_upstream_headers` reads `upstream.headers` from exactly the
+    // one `RegisteredUpstream` `resolve_scoped_at` returned, so a tenant
+    // can never receive another scope's upstream credentials -- that holds
+    // by construction, but nothing previously made it explicit by checking
+    // what actually lands on the wire. Give a tenant row and the
+    // same-named fleet row distinct header values pointing at the same
+    // capturing upstream, and assert each caller's request carries its own
+    // scope's value, never the other's.
+    let (upstream_url, captured) = spawn_header_capturing_upstream().await;
+    let registry = Arc::new(McpRegistry::new());
+    assert!(
+        registry
+            .register_scoped(visible_with_headers(
+                McpScope::fleet(),
+                "secure-tool",
+                &upstream_url,
+                HashMap::from([("x-upstream-secret".to_string(), "fleet-secret".to_string())]),
+            ))
+            .await
+    );
+    assert!(
+        registry
+            .register_scoped(visible_with_headers(
+                McpScope::tenant("acme"),
+                "secure-tool",
+                &upstream_url,
+                HashMap::from([(
+                    "x-upstream-secret".to_string(),
+                    "acme-tenant-secret".to_string()
+                )]),
+            ))
+            .await
+    );
+    let app = build_app(registry);
+
+    // Tenant acme resolves its own tenant-scoped row and its own secret.
+    let acme_headers = [("x-synapse-tenant", "acme")];
+    let acme_sid = mcp_initialize_session(&app, "secure-tool", &acme_headers).await;
+    let acme_rpc = tools_list(&app, "secure-tool", &acme_headers, &acme_sid).await;
+    assert!(acme_rpc.get("result").is_some(), "{acme_rpc}");
+    let acme_seen = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("upstream must have received a request");
+    assert_eq!(
+        acme_seen
+            .get("x-upstream-secret")
+            .and_then(|v| v.to_str().ok()),
+        Some("acme-tenant-secret"),
+        "tenant acme must receive its own scope's upstream credential"
+    );
+
+    // Tenant beta has no scoped row of its own: it falls back to fleet and
+    // must receive the fleet row's secret, never acme's.
+    let beta_headers = [("x-synapse-tenant", "beta")];
+    let beta_sid = mcp_initialize_session(&app, "secure-tool", &beta_headers).await;
+    let beta_rpc = tools_list(&app, "secure-tool", &beta_headers, &beta_sid).await;
+    assert!(beta_rpc.get("result").is_some(), "{beta_rpc}");
+    let beta_seen = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("upstream must have received a request");
+    assert_eq!(
+        beta_seen
+            .get("x-upstream-secret")
+            .and_then(|v| v.to_str().ok()),
+        Some("fleet-secret"),
+        "tenant beta must fall back to the fleet row's upstream credential, never acme's"
+    );
 }

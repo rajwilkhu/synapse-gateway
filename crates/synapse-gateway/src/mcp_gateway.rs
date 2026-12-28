@@ -119,6 +119,23 @@ struct McpProxyState {
 /// `McpScope::fleet()` — never to a workspace scope floating without a
 /// tenant, and never to a tenant guessed from `state.gateway.default_tenant`
 /// or anywhere else.
+///
+/// This asymmetry with attribution is deliberate, not a gap: every call
+/// site separately computes `ctx.tenant.as_deref().unwrap_or(&gateway.default_tenant)`
+/// to label RBAC, quotas, the ledger, the session principal, and the
+/// injected upstream `x-synapse-tenant` header — so a headerless caller is
+/// *attributed* as `default_tenant` while *resolving* at fleet scope. An
+/// attribution label is not an authentication result, so this function
+/// must not be made to agree with it.
+///
+/// Any **write** path that creates or mutates a scoped registration
+/// (self-service registration, future admin APIs, etc.) must build its
+/// owning scope with this exact function — ctx-derived, no default
+/// substitution — never with the `tenant_or_default` idiom above. If a
+/// write path ever substitutes `default_tenant` for a missing `ctx.tenant`,
+/// a headerless caller would register a row under a named tenant's scope
+/// and then be unable to see it again through this function, since reads
+/// of the same caller still resolve at fleet.
 fn scope_from_ctx(ctx: &RequestCtx) -> McpScope {
     ctx.tenant
         .as_deref()
@@ -840,6 +857,14 @@ fn build_upstream_headers(
 struct PooledEntry {
     client: Arc<UpstreamClient>,
     last_used: u64,
+    /// Scope the caller resolved `server_name` at when this entry was
+    /// connected. Staleness must be re-checked against **this** scope, not
+    /// the scope of whichever later caller happens to look the entry up:
+    /// `PoolKey` carries no scope, so a tenant- or workspace-scoped
+    /// registration with no same-named fleet row would otherwise never
+    /// satisfy a fleet-only validity check and would be swept on every
+    /// lookup, permanently bypassing the pool.
+    scope: McpScope,
 }
 
 struct PoolInner {
@@ -863,10 +888,15 @@ impl McpClientPool {
         }
     }
 
+    /// Validate every pooled entry against **its own** recorded scope —
+    /// never a fleet-only or caller-supplied scope — so a tenant- or
+    /// workspace-scoped connection is judged by the same ancestor chain it
+    /// was resolved through when connected.
     fn sweep_stale(entries: &mut HashMap<PoolKey, PooledEntry>, registry: &McpRegistry) {
-        entries.retain(|k, _| {
+        let now = chrono::Utc::now();
+        entries.retain(|k, v| {
             registry
-                .get(&k.server_name)
+                .resolve_scoped_at(&v.scope, &k.server_name, now)
                 .is_some_and(|u| u.url == k.upstream_url)
         });
     }
@@ -888,6 +918,7 @@ impl McpClientPool {
         registry: &McpRegistry,
         key: PoolKey,
         client: Arc<UpstreamClient>,
+        scope: McpScope,
     ) -> Arc<UpstreamClient> {
         let mut inner = self.inner.lock();
         Self::sweep_stale(&mut inner.entries, registry);
@@ -899,8 +930,13 @@ impl McpClientPool {
             return existing.client.clone();
         }
 
+        // Validated against the *caller's own* scope, exactly as
+        // `resolve_scoped_at` resolved `upstream` in the first place — a
+        // fleet-only check here would make every tenant- or
+        // workspace-scoped connection fail `still_valid` on arrival and
+        // never enter the pool at all.
         let still_valid = registry
-            .get(&key.server_name)
+            .resolve_scoped_at(&scope, &key.server_name, chrono::Utc::now())
             .is_some_and(|u| u.url == key.upstream_url);
         if !still_valid {
             return client;
@@ -923,6 +959,7 @@ impl McpClientPool {
             PooledEntry {
                 client: client.clone(),
                 last_used: tick,
+                scope,
             },
         );
         client
@@ -943,6 +980,7 @@ impl McpClientPool {
         upstream: &RegisteredUpstream,
         key: &PoolKey,
         header_map: HashMap<HeaderName, HeaderValue>,
+        scope: &McpScope,
     ) -> Result<Arc<UpstreamClient>, ()> {
         if let Some(cached) = self.lookup_cached(registry, key) {
             return Ok(cached);
@@ -964,7 +1002,7 @@ impl McpClientPool {
             );
         })?;
 
-        Ok(self.insert_connected(registry, key.clone(), Arc::new(connected)))
+        Ok(self.insert_connected(registry, key.clone(), Arc::new(connected), scope.clone()))
     }
 
     #[cfg(test)]
@@ -976,8 +1014,9 @@ impl McpClientPool {
         tenant: &str,
     ) -> Result<(PoolKey, Arc<UpstreamClient>), ()> {
         let (key, header_map) = build_upstream_headers(upstream, ctx, tenant)?;
+        let scope = scope_from_ctx(ctx);
         let client = self
-            .get_or_connect_with_key(registry, upstream, &key, header_map)
+            .get_or_connect_with_key(registry, upstream, &key, header_map, &scope)
             .await?;
         Ok((key, client))
     }
@@ -1252,11 +1291,11 @@ impl GatewayMcpHandler {
                     }
                 }
 
-                let Some(upstream) = self.registry.resolve_scoped_at(
-                    &scope_from_ctx(&meta.ctx),
-                    &meta.server,
-                    chrono::Utc::now(),
-                ) else {
+                let scope = scope_from_ctx(&meta.ctx);
+                let Some(upstream) =
+                    self.registry
+                        .resolve_scoped_at(&scope, &meta.server, chrono::Utc::now())
+                else {
                     return Err((
                         "not_found",
                         McpError::new(
@@ -1319,7 +1358,13 @@ impl GatewayMcpHandler {
                 let rpc_res = tokio::time::timeout(timeout, async {
                     let client = self
                         .pool
-                        .get_or_connect_with_key(&self.registry, &upstream, &key, header_map)
+                        .get_or_connect_with_key(
+                            &self.registry,
+                            &upstream,
+                            &key,
+                            header_map,
+                            &scope,
+                        )
                         .await
                         .map_err(|()| UpstreamCallFailure::Transport)?;
                     match client.list_tools(request).await {
@@ -1563,11 +1608,11 @@ impl GatewayMcpHandler {
                 }
 
                 // Step 2 — Resolve server, enforce quotas, & run Input Guardrails (`GuardLane::Mcp`).
-                let Some(upstream) = self.registry.resolve_scoped_at(
-                    &scope_from_ctx(&meta.ctx),
-                    &meta.server,
-                    chrono::Utc::now(),
-                ) else {
+                let scope = scope_from_ctx(&meta.ctx);
+                let Some(upstream) =
+                    self.registry
+                        .resolve_scoped_at(&scope, &meta.server, chrono::Utc::now())
+                else {
                     return Err((
                         "not_found",
                         McpError::new(
@@ -1755,7 +1800,13 @@ impl GatewayMcpHandler {
                 let upstream_res = tokio::time::timeout(timeout, async {
                     let client = self
                         .pool
-                        .get_or_connect_with_key(&self.registry, &upstream, &key, header_map)
+                        .get_or_connect_with_key(
+                            &self.registry,
+                            &upstream,
+                            &key,
+                            header_map,
+                            &scope,
+                        )
                         .await
                         .map_err(|()| UpstreamCallFailure::Transport)?;
                     match client.call_tool(request).await {
@@ -2031,6 +2082,7 @@ mod tests {
     use super::*;
     use rmcp::model::{ContentBlock, Tool};
     use synapse_mcp::McpRegistration;
+    use synapse_registration_store::{RegistrationSource, ScopedRegistration, Visibility};
     use tower::ServiceExt as _;
 
     fn test_gateway_with_timeout(first_chunk: Duration) -> Arc<Gateway> {
@@ -2197,6 +2249,89 @@ mod tests {
         // Deregistering s2 sweeps its pooled entry on next lookup.
         registry.deregister("s2").await;
         assert!(pool.lookup_cached(&registry, &key_a).is_some());
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pool_reuses_pooled_connection_for_a_tenant_scoped_server() {
+        // Regression test for Important 1 (task-8-fix-1): `still_valid`
+        // and `sweep_stale` used to validate every pooled entry with the
+        // fleet-only `registry.get`, so a tenant- or workspace-scoped
+        // registration with no same-named fleet row never satisfied
+        // `still_valid`, was never inserted into the pool, and was swept
+        // on every subsequent lookup -- every call re-opened and re-tore
+        // down an upstream `rmcp` session. This asserts the second
+        // successive request against the same tenant-scoped server reuses
+        // the exact same pooled `Arc<UpstreamClient>` as the first.
+        #[derive(Clone, Default)]
+        struct NoopServer;
+        impl ServerHandler for NoopServer {
+            fn get_info(&self) -> ServerInfo {
+                ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            }
+        }
+
+        let svc = StreamableHttpService::new(
+            || Ok(NoopServer),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, Router::new().nest_service("/mcp", svc)).await;
+        });
+
+        let registry = McpRegistry::new();
+        let scope = McpScope::tenant("acme");
+        assert!(
+            registry
+                .register_scoped(ScopedRegistration {
+                    scope: scope.clone(),
+                    name: "scoped-tool".into(),
+                    url: format!("http://{addr}/mcp"),
+                    policy: None,
+                    headers: HashMap::new(),
+                    visibility: Visibility::Visible,
+                    source: RegistrationSource::Runtime,
+                    expires_at: None,
+                })
+                .await,
+            "no same-named fleet row exists, so only the tenant scope resolves this"
+        );
+        // Confirm there is genuinely no fleet-scoped fallback: the old,
+        // fleet-only `still_valid` check would see nothing here at all.
+        assert!(registry.get("scoped-tool").is_none());
+
+        let upstream = registry
+            .resolve_scoped_at(&scope, "scoped-tool", chrono::Utc::now())
+            .expect("tenant-scoped lookup must resolve the registration");
+
+        let pool = McpClientPool::new(8);
+        let ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            ..Default::default()
+        };
+
+        let (key_first, client_first) = pool
+            .get_or_connect(&registry, &upstream, &ctx, "acme")
+            .await
+            .unwrap();
+        assert_eq!(
+            pool.len(),
+            1,
+            "a tenant-scoped connection must enter the pool, not bypass it"
+        );
+
+        let (key_second, client_second) = pool
+            .get_or_connect(&registry, &upstream, &ctx, "acme")
+            .await
+            .unwrap();
+        assert_eq!(key_first, key_second);
+        assert!(
+            Arc::ptr_eq(&client_first, &client_second),
+            "second request must reuse the pooled upstream connection, not open a fresh one"
+        );
         assert_eq!(pool.len(), 1);
     }
 
