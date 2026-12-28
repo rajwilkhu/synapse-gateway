@@ -5,9 +5,10 @@ description: Lo que las superficies de gateway MCP de Synapse todavía no soport
 ---
 
 `synapse-gateway` monta un proxy MCP gobernado multitenant (`GET /mcp/servers`,
-`ANY /mcp/{server}`) alimentado desde `config/mcp.toml` y `/internal/mcp/servers`, mientras que
-`synapse-mcp` ofrece además un router independiente de loopback (`mcp_gateway_router`). Todavía
-no se soporta:
+`ANY /mcp/{server}`) alimentado desde `config/mcp.toml` y `/internal/mcp/servers`, con registro de
+autoservicio con alcance por tenant en `POST /mcp/servers`, `GET /mcp/servers/{name}` y
+`DELETE /mcp/servers/{name}`, mientras que `synapse-mcp` ofrece además un router independiente de
+loopback (`mcp_gateway_router`). Todavía no se soporta:
 
 - **Agregación de herramientas entre servidores.** No existe un espacio de nombres combinado en
   un único endpoint. Los clientes descubren los servidores autorizados mediante `GET /mcp/servers`
@@ -16,9 +17,29 @@ no se soporta:
   Streamable HTTP; los servidores que solo implementan el transporte HTTP+SSE obsoleto no se
   pueden registrar.
 - **Recursos, prompts y otras capacidades MCP.** Solo se reenvían `tools/list` y `tools/call`.
-- **Registros dinámicos en memoria por instancia.** Los servidores añadidos en caliente mediante
-  `POST /internal/mcp/servers` residen en memoria en la instancia que recibió la llamada; define
-  los servidores compartidos en toda la flota mediante `config/mcp.toml` (`SYNAPSE_MCP_PATH`).
+- **Propagación entre réplicas de los registros creados en caliente.** Con
+  `SYNAPSE_REGISTRY_BACKEND` definido, un registro creado en caliente —mediante
+  `POST /mcp/servers` o `POST /internal/mcp/servers`— es duradero, se comparte a través del almacén
+  de registros y sobrevive al reinicio de la réplica que lo recibió. Pero una réplica en ejecución
+  carga el almacén **solo al arrancar**: una recarga vuelve a reconciliar `config/mcp.toml` y los
+  CRDs sin releer el almacén, así que un registro (o una baja) hecho en una réplica se vuelve
+  visible para las demás únicamente cuando estas se reinician. Una consecuencia relacionada: como
+  una baja decide si hay algo a lo que poner lápida leyendo la memoria de la propia réplica, dar de
+  baja a través de la réplica A una fila que la réplica B creó después de la última carga de A
+  responde «no registrado» y deja viva en el almacén la fila de B. Sin
+  `SYNAPSE_REGISTRY_BACKEND`, los registros creados en caliente viven solo en memoria y se pierden
+  al reiniciar. Define los servidores que deben ser idénticos en toda la flota mediante
+  `config/mcp.toml` (`SYNAPSE_MCP_PATH`) o un CRD `SynapseMcpServer`, que todas las réplicas releen
+  al arrancar y en cada recarga.
+- **OAuth delegado de usuario hacia servidores MCP upstream.** No hay flujo de consentimiento de
+  usuario, intercambio de código de autorización, almacén de tokens por usuario ni gestión de
+  refresco. Un upstream protegido por OAuth sigue necesitando una credencial estática suministrada
+  en los `headers` de un registro; consulta
+  [Registro](registration.md#not-built-delegated-user-oauth).
+- **Medición y registro en el ledger de las rutas de autoservicio.** `POST /mcp/servers`,
+  `GET /mcp/servers/{name}` y `DELETE /mcp/servers/{name}` no toman reserva de cuota, no registran
+  métricas de petición, no escriben filas `mcp_call` en el ledger y no ejecutan ninguna llamada de
+  Service Extension. La ruta del catálogo y el plano de datos `/mcp/{server}` sí hacen todo eso.
 - **Una única vinculación activa de `ContextStore` en `mcp_gateway_router` independiente.** Al
   integrar `synapse-mcp::mcp_gateway_router` de forma independiente con `synapse-context` (en
   lugar de usar el pool LRU multitenant de 256 clientes de `synapse-gateway`), solo hay una

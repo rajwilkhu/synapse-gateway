@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- **Breaking (library): wall-clock expiry and `async` mutation on `McpRegistry` (`registry`)**:
+  - `RegisteredUpstream`'s `expires_at` changed from `Option<std::time::Instant>` to
+    `Option<chrono::DateTime<Utc>>`, so a registration's expiry can round-trip through a durable
+    store. The `*_at` test seams change with it: `McpRegistry::resolve_at`, `get_at`, and `list_at`
+    now take `DateTime<Utc>` where they took `Instant`.
+  - `McpRegistry::register`, `register_with_options`, and `deregister` are now `async`, because they
+    write through to an attached `RegistrationStore` before mutating memory. Call sites must
+    `.await` them. `reconcile_declarative` stays synchronous and store-free: GitOps config is
+    already its own durable source of truth.
+  - `McpRegistry::deregister` (and so `DELETE /internal/mcp/servers/{name}`) now tombstones the
+    fleet-scoped row rather than erasing it. The fleet scope has no parent to fall through to, so a
+    tombstoned fleet row is indistinguishable from an absent one through every read method on the
+    type — but with a store attached the deletion is now durable instead of being undone by the next
+    hydration.
+- **Tenant-scoped registrations with optional durable backing (`registry`)**:
+  - Added scope-keyed `McpRegistry::register_scoped` and `deregister_scoped`, and the scope-aware
+    reads `resolve_scoped_at`, `resolve_scoped_detailed_at`, and `list_scoped_at`. Resolution walks
+    a scope's ancestor chain most-specific-first (workspace → tenant → fleet) and the first row
+    found at any level ends the walk. The pre-existing fleet-only API is implemented in terms of
+    the scoped one at `McpScope::fleet()`.
+  - A deregistration writes a `Visibility::Shadowed` **tombstone** rather than deleting the row, and
+    a tombstone terminates the ancestor walk instead of falling through to the parent scope — so a
+    tenant that removes its own registration is never silently routed to a differently credentialed
+    parent-scope upstream of the same name. The change is one-way: `register_scoped` with
+    `Visibility::Visible` replaces a tombstone, but nothing restores inheritance. Tombstones are
+    persisted with `expires_at: None` and are never pruned by expiry.
+  - Added `DeregisterOutcome` (`Tombstoned` / `NotRegistered` / `StoreUnavailable`), returned by
+    `deregister_scoped`, so a caller answering a client can tell "nothing was registered at your
+    scope" from "the durable write failed and the registration is still live". `NotRegistered`
+    deliberately also covers a name that resolves only because an **ancestor** scope registered it.
+  - Added `ResolvedRegistration` (`origin` + `upstream`), returned by
+    `resolve_scoped_detailed_at`, reporting which level of the chain the entry was found at — what a
+    caller needs in order to treat its own registration differently from one it merely inherits.
+  - Added `McpRegistry::with_store` (attach an `Arc<dyn RegistrationStore>`) and
+    `McpRegistry::hydrate` (load every persisted row back into memory, to be called once at boot
+    before the first `reconcile_declarative`). Writes are write-through, never write-behind: a
+    failed store write leaves memory unchanged. `McpRegistry::new` keeps the store `None`, so a
+    storeless registry — including the standalone loopback router — is unchanged.
+  - Re-exported `synapse_registration_store`'s `RegistrationSource`; `McpScope`,
+    `ScopedRegistration`, and `Visibility` come from that crate directly.
 - **Declarative hot-reload reconciliation & header expansion (`registry`, `seed`)**:
   - Added `RegistrationSource` (`Runtime` vs `Declarative`, exposed on `RegisteredUpstream::source`) and `McpRegistry::reconcile_declarative` to atomically add, replace, and prune declarative upstream servers under a single write lock while leaving runtime `/internal/mcp/servers` registrations intact.
   - Added `build_seed_registrations` (building validated `McpRegistration` entries without mutating `McpRegistry`) and `expand_headers_with_env` (reusable `${ENV_VAR}` outbound header expansion with `$${LITERAL}` escaping and header validation for both `mcp.toml` and `SynapseMcpServer` CRDs).

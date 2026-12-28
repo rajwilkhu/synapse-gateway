@@ -31,7 +31,7 @@ Docker es `/app`, así que los valores por defecto apuntan a los archivos de `/a
 | `SYNAPSE_HARNESSES_PATH` | `config/harnesses.toml` | Catálogo de bases de ejecución UHP (`[bases]`), semillas de arnés (`[harnesses]`) y tablas de enrutamiento 2D `(profile × tier)` (`[harness_routes]`). Opcional. Consulta [Enrutador Jev 2D de arneses](../guides/jev-harness-router.md). |
 | `SYNAPSE_AI_TASK_TYPES_PATH` | `config/ai_task_types.toml` | Asigna los alias de ruta al tipo de tarea de IA que se registra en las filas del registro de costes. Opcional: sin el archivo, todas las peticiones registran `simple`. Consulta [Tipos de tarea de IA](../guides/tenant-attribution.md#ai-task-types). |
 | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | Archivo semilla del registro de agentes A2A en memoria que se sirve en el puerto de la API (rutas públicas) y en `SYNAPSE_ADMIN_ADDR` (rutas de administración). Opcional: sin el archivo, el registro empieza vacío. |
-| `SYNAPSE_MCP_PATH` | `config/mcp.toml` | Archivo semilla del registro de servidores MCP en memoria (`GET /mcp/servers`, `/mcp/{server}` y `/internal/mcp/servers`), con soporte para expansión `${ENV_VAR}` en encabezados de salida (escape `$${LITERAL}`). Opcional: sin el archivo, el registro empieza vacío; si existe y referencia variables `${ENV_VAR}` no definidas o vacías, el arranque falla de inmediato. Consulta [Registro MCP](../synapse-family/mcp/registration.md). |
+| `SYNAPSE_MCP_PATH` | `config/mcp.toml` | Archivo semilla de los registros de servidores MCP de toda la flota (`GET /mcp/servers`, `/mcp/{server}`, `/mcp/servers/{name}` y `/internal/mcp/servers`), con soporte para expansión `${ENV_VAR}` en encabezados de salida (escape `$${LITERAL}`). Opcional: sin el archivo no se siembra ningún servidor de flota; si existe y referencia variables `${ENV_VAR}` no definidas o vacías, el arranque falla de inmediato. Se relee en cada recarga, a diferencia del almacén de registros descrito más abajo. Consulta [Registro MCP](../synapse-family/mcp/registration.md). |
 | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Política declarativa RBAC de denegación por defecto para servidores/herramientas MCP y agentes A2A. Su comportamiento cuando falta depende de `SYNAPSE_ACCESS_POLICY_MODE`. Consulta [Política de acceso (RBAC)](access-policy.md). |
 | `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | Extensiones de Servicio síncronas externas (llamadas de políticas `webhook` y `envoy_http`) en las superficies de Modelos, MCP y A2A. Su comportamiento cuando falta depende de `SYNAPSE_EXTENSIONS_MODE`. Consulta [Extensiones de servicio](service-extensions.md). |
 | `SYNAPSE_QUOTAS_PATH` | `config/quotas.toml` | Límites declarativos de tasa, topes de concurrencia y cuotas móviles de gasto en USD en las superficies de Modelos, MCP y A2A. Su comportamiento cuando falta depende de `SYNAPSE_QUOTAS_MODE`. Consulta [Cuotas y limitación de tasa](quotas-and-rate-limiting.md). |
@@ -124,6 +124,23 @@ cómo de fiable es la entrega.
 
 Consulta [Atribución por tenant](../guides/tenant-attribution.md) para ver los encabezados de
 atribución.
+
+## Almacén de registros MCP {#mcp-registration-store}
+
+Consulta [Registro MCP](../synapse-family/mcp/registration.md#durable-registration-store) para el
+modelo de alcances que estas variables hacen duradero, y la
+[hoja de ruta de MCP](../synapse-family/mcp/roadmap.md) para lo que *no* hacen entre réplicas.
+
+| Variable | Valor por defecto | Descripción |
+|---|---|---|
+| `SYNAPSE_REGISTRY_BACKEND` | — | Almacén duradero para los registros de servidores MCP con alcance por tenant: `sqlite` o `postgres`. Sin definir o vacío no conecta ningún almacén y el registro se queda solo en memoria, exactamente como antes: los registros creados en caliente se pierden al reiniciar. Un valor que nombre un backend con el que este binario no se compiló (`registrations-sqlite` / `registrations-postgres`, ninguna de ellas feature por defecto) detiene el gateway al arrancar. |
+| `SYNAPSE_REGISTRY_DSN` | — | Cadena de conexión del almacén de registros, con su propio pool, independiente de los de `SYNAPSE_LEDGER_*` y `SYNAPSE_TASKS_*`. Obligatoria en cuanto se define `SYNAPSE_REGISTRY_BACKEND`: nombrar un backend sin un DSN no vacío detiene el gateway al arrancar en lugar de ejecutarse en silencio sin almacén. Ambos backends crean su esquema al conectar, así que no hay un paso de migración aparte. |
+| `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS` | `60` | Cada cuántos segundos un worker en segundo plano borra del almacén las filas de registro caducadas. Solo se arranca cuando hay un almacén conectado. `0` desactiva el barrido por completo; un valor que no sea un entero no negativo cae en silencio al valor por defecto en lugar de impedir el arranque. Registra `synapse_registry_expiry_sweep_total{outcome}`. |
+
+Los registros se cargan del almacén a memoria **una sola vez, al arrancar**, antes de reconciliar
+`config/mcp.toml` y los CRDs `SynapseMcpServer`, de modo que una entrada declarativa anula de forma
+determinista una fila persistida obsoleta con el mismo nombre. Una recarga en caliente vuelve a
+reconciliar las fuentes declarativas pero nunca relee el almacén.
 
 ## Tareas A2A duraderas {#a2a-durable-tasks}
 

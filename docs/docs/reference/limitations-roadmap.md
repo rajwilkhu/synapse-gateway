@@ -90,6 +90,17 @@ supported:
   at its own `/mcp/<server>` path.
 - **SSE back-compat** for upstream servers that speak only the legacy HTTP+SSE transport.
 - **Resources, prompts, and other MCP capabilities** beyond `tools/list` and `tools/call`.
+- **Cross-replica propagation of runtime registrations.** With `SYNAPSE_REGISTRY_BACKEND` set,
+  registrations made through `POST /mcp/servers` or `POST /internal/mcp/servers` are durable and
+  shared through the registration store and survive a restart, but a running replica loads that
+  store only at boot — not on a reload — so a registration made on one replica becomes visible to
+  the others when they restart. Without the variable set, runtime registrations are in memory only.
+- **Delegated user OAuth to upstream MCP servers.** No user-consent flow, authorization-code
+  exchange, per-user token store, or refresh handling; an OAuth-protected upstream needs a static
+  credential in a registration's `headers`.
+- **Metering and ledgering on the self-service registration routes** (`POST /mcp/servers`,
+  `GET`/`DELETE /mcp/servers/{name}`): no quota lease, request metrics, `mcp_call` ledger rows, or
+  Service Extension callout. The catalog and `/mcp/{server}` data plane have all of those.
 - **Concurrent bindings in standalone `mcp_gateway_router`.** While `synapse-gateway` pools up to
   256 concurrent multi-tenant upstream sessions, standalone `synapse-mcp::mcp_gateway_router`
   uses `synapse-context`'s `ContextStore` (one active identity overlay per sandbox process).
