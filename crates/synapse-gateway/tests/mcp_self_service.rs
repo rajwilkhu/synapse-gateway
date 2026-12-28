@@ -678,20 +678,38 @@ async fn registration_rejects_a_name_is_valid_server_name_refuses() {
 // A failed durable write is not a success
 // ---------------------------------------------------------------------------
 
-/// A `RegistrationStore` whose `upsert` always fails — the one way
-/// `register_scoped` can return `false` after the handler has already
-/// validated name, URL and headers and confirmed a non-fleet scope.
+/// A `RegistrationStore` whose `upsert` fails on demand — the one way
+/// `register_scoped` can return `false`, and `deregister_scoped`
+/// `DeregisterOutcome::StoreUnavailable`, after the handler has already
+/// validated name, URL and headers and confirmed a non-fleet scope. The
+/// toggle exists so a `DELETE` scenario can seed a live row through a
+/// working store and only then take the store away, which is exactly the
+/// shape of the outage being modelled. Mirrors Task 7's
+/// `ToggleFailureStore` in `mcp_registration_persistence.rs`.
 struct FailingStore {
+    fail: AtomicBool,
     upsert_attempted: AtomicBool,
+}
+
+impl FailingStore {
+    fn new(fail: bool) -> Self {
+        Self {
+            fail: AtomicBool::new(fail),
+            upsert_attempted: AtomicBool::new(false),
+        }
+    }
 }
 
 #[async_trait]
 impl RegistrationStore for FailingStore {
     async fn upsert(&self, _reg: &ScopedRegistration) -> Result<(), RegistrationStoreError> {
         self.upsert_attempted.store(true, Ordering::SeqCst);
-        Err(RegistrationStoreError::Backend(
-            "simulated store failure".to_string(),
-        ))
+        match self.fail.load(Ordering::SeqCst) {
+            true => Err(RegistrationStoreError::Backend(
+                "simulated store failure".to_string(),
+            )),
+            false => Ok(()),
+        }
     }
 
     async fn get(
@@ -729,9 +747,7 @@ impl RegistrationStore for FailingStore {
 
 #[tokio::test]
 async fn a_failed_durable_write_is_not_reported_as_a_successful_registration() {
-    let store = Arc::new(FailingStore {
-        upsert_attempted: AtomicBool::new(false),
-    });
+    let store = Arc::new(FailingStore::new(true));
     let registry = Arc::new(McpRegistry::with_store(
         Arc::clone(&store) as Arc<dyn RegistrationStore>
     ));
@@ -758,5 +774,96 @@ async fn a_failed_durable_write_is_not_reported_as_a_successful_registration() {
         resolves(&registry, &McpScope::tenant("tenant-a"), "crm"),
         None,
         "write-through, not write-behind: memory must be unchanged"
+    );
+}
+
+/// The `DELETE` counterpart, and the reason `deregister_scoped` reports a
+/// [`synapse_mcp::DeregisterOutcome`] rather than nothing: a store outage
+/// must not be answered with the same `404` a name nobody registered gets.
+/// A `404` here would tell a tenant's automation the registration is gone
+/// while the row is still live and still routing traffic — and the same
+/// outage already answers `503` on `POST`, so a `404` would make the two
+/// verbs disagree about one failure.
+#[tokio::test]
+async fn a_failed_durable_tombstone_is_not_reported_as_a_deletion_or_as_not_found() {
+    let store = Arc::new(FailingStore::new(false));
+    let registry = Arc::new(McpRegistry::with_store(
+        Arc::clone(&store) as Arc<dyn RegistrationStore>
+    ));
+    let scope = McpScope::tenant("tenant-a");
+    seed(&registry, scope.clone(), "crm", "https://crm.internal/mcp").await;
+    let app = build_app(registry.clone());
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    // The store goes away only now, with a live row already registered.
+    store.fail.store(true, Ordering::SeqCst);
+    store.upsert_attempted.store(false, Ordering::SeqCst);
+
+    let (status, bytes) = delete_server(&app, &headers, "crm").await;
+    assert!(
+        store.upsert_attempted.load(Ordering::SeqCst),
+        "the handler must actually have attempted the durable tombstone write"
+    );
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a failed tombstone write is neither a deletion nor a 404; got {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        resolves(&registry, &scope, "crm"),
+        Some("https://crm.internal/mcp".to_string()),
+        "write-through, not write-behind: the registration must still resolve"
+    );
+
+    // Once the store recovers, the very same request succeeds — proving the
+    // 503 was about the store and not about the request.
+    store.fail.store(false, Ordering::SeqCst);
+    let (status, bytes) = delete_server(&app, &headers, "crm").await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(resolves(&registry, &scope, "crm"), None);
+}
+
+/// All three `DeregisterOutcome` variants, side by side on one surface, so
+/// a future change that collapses any two of them into a shared status
+/// fails here. `StoreUnavailable` is covered above; this pins that
+/// `NotRegistered` and `Tombstoned` do not drift into it.
+#[tokio::test]
+async fn the_three_deregister_outcomes_map_to_three_distinct_statuses() {
+    let store = Arc::new(FailingStore::new(false));
+    let registry = Arc::new(McpRegistry::with_store(
+        Arc::clone(&store) as Arc<dyn RegistrationStore>
+    ));
+    let scope = McpScope::tenant("tenant-a");
+    seed(&registry, scope.clone(), "owned", "https://a.internal/mcp").await;
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "inherited",
+        "https://fleet.internal/mcp",
+    )
+    .await;
+    let app = build_app(registry);
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    let (owned, _) = delete_server(&app, &headers, "owned").await;
+    assert_eq!(owned, StatusCode::NO_CONTENT, "Tombstoned");
+
+    let (unknown, unknown_bytes) = delete_server(&app, &headers, "never-registered").await;
+    assert_eq!(unknown, StatusCode::NOT_FOUND, "NotRegistered");
+
+    // An inherited fleet row is `NotRegistered` at the caller's own scope,
+    // and must answer with the *same* bytes as a name nobody registered:
+    // a distinct status would reveal that an ancestor scope holds it.
+    let (inherited, inherited_bytes) = delete_server(&app, &headers, "inherited").await;
+    assert_eq!(inherited, StatusCode::NOT_FOUND);
+    assert_eq!(
+        inherited_bytes, unknown_bytes,
+        "an inherited name must be indistinguishable from an unregistered one"
     );
 }

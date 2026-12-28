@@ -26,6 +26,19 @@
 //! `validate_upstream_url`, `validate_outbound_headers` — never a second
 //! implementation that could drift laxer than the one `register_scoped`
 //! itself applies.
+//!
+//! **No `ExtensionSurface::Mcp` evaluation here, deliberately.**
+//! `list_mcp_servers` runs one and then re-derives its tenant from the
+//! `RequestCtx` the extension hands back (`ExtensionVerdict::Allow(updated_ctx)`).
+//! Doing that on a *write* path would make an external extension a second
+//! input to the owning scope of a registration — precisely what
+//! `scope_from_ctx`'s single-construction-site invariant forbids, since a
+//! row created under an extension-rewritten tenant would be unfindable by
+//! the same caller's reads. Letting an extension gate these routes without
+//! letting it influence their scope is a coherent design, but it is a
+//! decision to be taken deliberately rather than inherited by copying the
+//! catalog's handler. Quota leases and `mcp_call` ledger rows are omitted
+//! on the same grounds: not oversights, deferred choices.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,8 +53,8 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use synapse_mcp::{
-    is_valid_server_name, validate_outbound_headers, validate_upstream_url, McpRegistry,
-    RegisteredUpstream,
+    is_valid_server_name, validate_outbound_headers, validate_upstream_url, DeregisterOutcome,
+    McpRegistry, RegisteredUpstream,
 };
 use synapse_registration_store::{McpScope, RegistrationSource, ScopedRegistration, Visibility};
 
@@ -263,15 +276,22 @@ async fn get_mcp_server(
 /// `DELETE /mcp/servers/{name}` — tombstone a registration the caller's own
 /// scope owns.
 ///
-/// Responds `404` — the same byte-identical body an unregistered name gets
-/// — unless a registration visible to this caller was actually hidden by
-/// the call. `deregister_scoped` returns no value and is a no-op when the
-/// caller's exact scope holds no row, so the effect is confirmed by
-/// re-resolving rather than inferred: a name the caller only *inherits*
-/// from an ancestor scope, and a store write that failed, both leave the
-/// name still resolving and must not be reported as a deletion. Both land
-/// on the same `404` deliberately — a distinct status for the inherited
-/// case would tell a tenant that an ancestor scope holds that name.
+/// The status comes straight from [`DeregisterOutcome`], which is the only
+/// place that can tell the three cases apart:
+///
+/// - `Tombstoned` → `204`.
+/// - `NotRegistered` → the byte-identical `404`. This deliberately covers
+///   both "nobody ever registered that name" and "the name resolves for you
+///   only because an **ancestor** scope registered it": a distinct status
+///   for the latter would tell a tenant that a scope above it holds that
+///   name. Masking an inherited registration is a different capability
+///   (`register_scoped(.., Shadowed)`) and is not offered here.
+/// - `StoreUnavailable` → `503`, matching `POST`. The row is still live and
+///   still routing traffic, so a `404` here would tell a tenant's
+///   automation the registration is gone while it demonstrably is not.
+///
+/// Idempotent for the caller's own row: a second `DELETE` re-upserts the
+/// tombstone and answers `204` again, rather than `404`.
 async fn deregister_mcp_server(
     State(state): State<SelfServiceState>,
     Path(name): Path<String>,
@@ -290,23 +310,17 @@ async fn deregister_mcp_server(
 }
 
 /// The body of [`deregister_mcp_server`] once the caller's writable scope is
-/// known: tombstone `name` at exactly `scope`, and report `204` only if the
-/// name genuinely stopped resolving for that scope.
+/// known. A malformed name is rejected before the registry is touched: it
+/// could never have been registered (`register_scoped` applies the same
+/// check), so the lookup's answer is a foregone conclusion.
 async fn tombstone_in_scope(registry: &McpRegistry, scope: &McpScope, name: &str) -> Response {
-    let resolves = || {
-        registry
-            .resolve_scoped_at(scope, name, Utc::now())
-            .is_some()
-    };
-    match is_valid_server_name(name) && resolves() {
+    match is_valid_server_name(name) {
         false => not_found(),
-        true => {
-            registry.deregister_scoped(scope, name).await;
-            match resolves() {
-                false => StatusCode::NO_CONTENT.into_response(),
-                true => not_found(),
-            }
-        }
+        true => match registry.deregister_scoped(scope, name).await {
+            DeregisterOutcome::Tombstoned => StatusCode::NO_CONTENT.into_response(),
+            DeregisterOutcome::NotRegistered => not_found(),
+            DeregisterOutcome::StoreUnavailable => store_unavailable(),
+        },
     }
 }
 
@@ -387,7 +401,7 @@ fn store_unavailable() -> Response {
         Json(json!({ "error": {
             "type": "registration_store_unavailable",
             "code": "registration_store_unavailable",
-            "message": "registration could not be persisted",
+            "message": "registration store write failed",
         }})),
     )
         .into_response()

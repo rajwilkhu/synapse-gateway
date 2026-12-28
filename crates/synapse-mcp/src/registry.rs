@@ -51,8 +51,12 @@
 //! replica's own memory**, not the store. If replica B writes a row after
 //! replica A last hydrated, and an operator then deregisters that
 //! `(scope, name)` through replica A, A finds nothing in its memory, no-ops,
-//! and reports success — while the store still holds B's `Visible` row,
-//! which A's (or a third replica's) next `hydrate` resurrects. Closing this
+//! and reports [`DeregisterOutcome::NotRegistered`] — while the store still
+//! holds B's `Visible` row, which A's (or a third replica's) next `hydrate`
+//! resurrects. The outcome enum narrows the symptom (A no longer claims to
+//! have tombstoned anything) without fixing the cause: A still answers
+//! "nothing registered here" about a row that is registered and live.
+//! Closing this
 //! needs either a design decision to make `deregister_scoped` store-exact
 //! (an extra read per call) or some other cross-replica invalidation
 //! mechanism; it is out of this task's scope.
@@ -274,6 +278,43 @@ fn ancestor_chain(scope: &McpScope) -> Option<Vec<McpScope>> {
         ]),
         (None, Some(_)) => None,
     }
+}
+
+/// What [`McpRegistry::deregister_scoped`] actually did.
+///
+/// Three states, not a `bool`, because a caller answering a client has to
+/// tell two different "no tombstone in memory" cases apart:
+/// [`DeregisterOutcome::NotRegistered`] is an ordinary, expected answer —
+/// nothing was ever registered at that exact scope — while
+/// [`DeregisterOutcome::StoreUnavailable`] means the row is still live and
+/// still routing traffic. Reporting the second as the first would tell a
+/// tenant's automation the registration is gone while it demonstrably is
+/// not.
+///
+/// Only `deregister_scoped` itself can make this distinction: a caller
+/// inferring it from a `resolve_scoped_at` before and after the call sees
+/// the name still resolving in both cases, and also in the unrelated case
+/// of a name owned by an ancestor scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeregisterOutcome {
+    /// The row at exactly this `(scope, name)` is now a
+    /// `Visibility::Shadowed` tombstone: persisted first when a store is
+    /// attached, then applied to memory. Resolution for this scope now
+    /// stops here rather than falling through to a parent scope.
+    Tombstoned,
+    /// No row existed at exactly this `(scope, name)`, so there was nothing
+    /// to convert into a tombstone and nothing was written — including when
+    /// the name resolves for this scope only because an **ancestor** scope
+    /// registered it (see [`McpRegistry::resolve_scoped_at`]). Blocking
+    /// inheritance of a name this scope never owned is a different
+    /// operation: `register_scoped(.., Visibility::Shadowed)`.
+    NotRegistered,
+    /// A row existed, but the attached store's tombstone `upsert` failed,
+    /// so memory was deliberately left unchanged (write-through, not
+    /// write-behind). Nothing was deregistered and the registration is
+    /// still live. Never returned by a storeless registry
+    /// ([`McpRegistry::new`]), whose memory-only mutation cannot fail.
+    StoreUnavailable,
 }
 
 /// A scoped registry row: the resolved upstream plus its tombstone state.
@@ -587,8 +628,13 @@ impl McpRegistry {
     /// `deregister_scoped`); since the fleet scope has no parent to fall
     /// through to, a tombstoned fleet row is indistinguishable from an
     /// absent one through every read method on this type.
+    ///
+    /// The [`DeregisterOutcome`] is discarded, matching this method's
+    /// original no-return-value contract; use
+    /// [`McpRegistry::deregister_scoped`] directly when the caller needs to
+    /// tell "nothing was registered" apart from "the store write failed".
     pub async fn deregister(&self, name: &str) {
-        self.deregister_scoped(&McpScope::fleet(), name).await;
+        let _ = self.deregister_scoped(&McpScope::fleet(), name).await;
     }
 
     /// Remove a scoped registration by turning it into a tombstone
@@ -605,8 +651,19 @@ impl McpRegistry {
     /// no operation that removes the tombstone and restores inheritance
     /// from the parent scope.
     ///
-    /// No-op if there is no existing row at this exact `(scope, name)` —
-    /// there is nothing to convert into a tombstone. To pre-emptively block
+    /// Returns which of the three things happened — see
+    /// [`DeregisterOutcome`]. The distinction matters to any caller that
+    /// answers a client: "nothing was registered at your scope" and "the
+    /// durable write failed" are the same absence of a tombstone in memory
+    /// but opposite answers to give a caller, and only this method can tell
+    /// them apart. A caller re-deriving the outcome from a `resolve_scoped_at`
+    /// before and after cannot: both leave the name still resolving, so a
+    /// store outage would be indistinguishable from a name owned by an
+    /// ancestor scope.
+    ///
+    /// [`DeregisterOutcome::NotRegistered`] if there is no existing row at
+    /// this exact `(scope, name)` — there is nothing to convert into a
+    /// tombstone, and nothing is written. To pre-emptively block
     /// inheritance of a name you never registered yourself (for example, a
     /// fleet seed this scope must never pick up), call
     /// [`McpRegistry::register_scoped`] directly with
@@ -620,9 +677,10 @@ impl McpRegistry {
     /// all and fall through to the parent scope, exactly the permanent
     /// block this method exists to prevent. If the store write fails,
     /// memory is left unchanged — the tombstone is not applied, and the
-    /// failure is logged (`tracing::warn!`) — so memory can never run ahead
-    /// of the store, and a database outage is distinguishable in the logs
-    /// from "nothing to deregister."
+    /// failure is both logged (`tracing::warn!`) and reported as
+    /// [`DeregisterOutcome::StoreUnavailable`] — so memory can never run
+    /// ahead of the store, and a database outage is distinguishable from
+    /// "nothing to deregister" in the return value, not only in the logs.
     ///
     /// The persisted tombstone's `expires_at` is always `None`, regardless
     /// of whatever `expires_at` the entry being replaced carried — **not**
@@ -642,7 +700,7 @@ impl McpRegistry {
     /// is ever created from a live entry, is what keeps that failure mode
     /// from being reachable at all, rather than relying solely on every
     /// expiry path downstream remembering to special-case `Shadowed`.
-    pub async fn deregister_scoped(&self, scope: &McpScope, name: &str) {
+    pub async fn deregister_scoped(&self, scope: &McpScope, name: &str) -> DeregisterOutcome {
         let key = scope_key(scope, name);
         let existing = self
             .servers
@@ -652,7 +710,7 @@ impl McpRegistry {
             .cloned();
 
         match existing {
-            None => {}
+            None => DeregisterOutcome::NotRegistered,
             Some(entry) => {
                 let tombstone = ScopedRegistration {
                     scope: scope.clone(),
@@ -680,15 +738,16 @@ impl McpRegistry {
                     },
                     None => true,
                 };
-                // Plain `if`, not `match persisted { true => ..., false => {} }`:
-                // clippy's own `single_match` lint flags the latter as the
-                // worse style for a boolean with no `else` arm.
-                if persisted {
-                    self.servers
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .entry(key)
-                        .and_modify(|entry| entry.visibility = Visibility::Shadowed);
+                match persisted {
+                    true => {
+                        self.servers
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .entry(key)
+                            .and_modify(|entry| entry.visibility = Visibility::Shadowed);
+                        DeregisterOutcome::Tombstoned
+                    }
+                    false => DeregisterOutcome::StoreUnavailable,
                 }
             }
         }
