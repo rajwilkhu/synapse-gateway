@@ -136,6 +136,12 @@ struct McpProxyState {
 /// a headerless caller would register a row under a named tenant's scope
 /// and then be unable to see it again through this function, since reads
 /// of the same caller still resolve at fleet.
+///
+/// The `.filter(|s| !s.is_empty())` calls are defence-in-depth on the read
+/// path (HTTP entry points `list_mcp_servers` and `extract_request_meta_from_parts`
+/// already filter empty `x-synapse-tenant` upstream) but load-bearing for write paths,
+/// which must not construct a registration scope from an empty component.
+/// Pinned by the unit test `scope_from_ctx_handles_all_cases`.
 fn scope_from_ctx(ctx: &RequestCtx) -> McpScope {
     ctx.tenant
         .as_deref()
@@ -2897,6 +2903,56 @@ mod tests {
             ),
             "{prom}"
         );
+    }
+
+    #[test]
+    fn scope_from_ctx_handles_all_cases() {
+        // Empty tenant → fleet scope (identical to absent tenant).
+        let empty_tenant_ctx = RequestCtx {
+            tenant: Some("".into()),
+            ..Default::default()
+        };
+        assert_eq!(scope_from_ctx(&empty_tenant_ctx), McpScope::fleet());
+
+        // Absent tenant → fleet scope.
+        let no_tenant_ctx = RequestCtx::default();
+        assert_eq!(scope_from_ctx(&no_tenant_ctx), McpScope::fleet());
+
+        // Non-empty tenant, no workspace → tenant scope.
+        let tenant_only_ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            ..Default::default()
+        };
+        assert_eq!(scope_from_ctx(&tenant_only_ctx), McpScope::tenant("acme"));
+
+        // Non-empty tenant, empty workspace → tenant scope (identical to no workspace).
+        let tenant_empty_ws_ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            workspace: Some("".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            scope_from_ctx(&tenant_empty_ws_ctx),
+            McpScope::tenant("acme")
+        );
+
+        // Non-empty tenant and workspace → workspace scope.
+        let full_ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            workspace: Some("us-west-2".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            scope_from_ctx(&full_ctx),
+            McpScope::workspace("acme", "us-west-2")
+        );
+
+        // Workspace never alters tenant component: workspace scope without tenant is impossible.
+        let workspace_no_tenant_ctx = RequestCtx {
+            workspace: Some("ignored".into()),
+            ..Default::default()
+        };
+        assert_eq!(scope_from_ctx(&workspace_no_tenant_ctx), McpScope::fleet());
     }
 
     #[tokio::test]

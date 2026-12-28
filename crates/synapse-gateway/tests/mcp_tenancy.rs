@@ -463,12 +463,11 @@ async fn a_fleet_seed_remains_visible_to_every_tenant() {
     assert_eq!(no_tenant_body["servers"][0]["name"], "fleet-wide");
 
     // An empty `x-synapse-tenant` header must behave exactly like an
-    // absent one -- this is the literal exploit string `scope_from_ctx`'s
-    // `.filter(|s| !s.is_empty())` exists to catch (auth.rs's
-    // `header_string` carries an empty header value straight through with
-    // no filter of its own). Pinned here rather than asserted indirectly:
-    // deleting that `.filter` locally reproduces a failure of this exact
-    // assertion (confirmed, then restored).
+    // absent one end-to-end. This is an end-to-end integration check that
+    // `scope_from_ctx`'s `.filter(|s| !s.is_empty())` on the read path and
+    // upstream filters (`extract_request_meta_from_parts`, `list_mcp_servers`)
+    // work together correctly. The filter itself is pinned by the unit test
+    // `scope_from_ctx_handles_all_cases` in `mcp_gateway.rs`.
     let (empty_tenant_status, empty_tenant_body) =
         get_servers(&app, &[("x-synapse-tenant", "")]).await;
     assert_eq!(empty_tenant_status, StatusCode::OK);
