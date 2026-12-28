@@ -20,9 +20,10 @@
 //! fleet-scoped result with `403` and write nothing — fleet rows stay
 //! operator-seeded via config and `reload.rs`, and are never self-service.
 //! `GET` carries no such guard: resolving fleet-ward is exactly what the
-//! ancestor chain is for. What it *discloses* is scoped instead — a row the
-//! caller owns comes back in full, a row it inherits comes back as a name
-//! and nothing else (see [`found`]).
+//! ancestor chain is for. What it *discloses* is scoped instead — a row
+//! owned by the caller's own tenant comes back in full, an operator's
+//! fleet row comes back as a name and nothing else (see
+//! [`discloses_full_detail`]).
 //!
 //! Validation is `synapse_mcp::registry`'s — `is_valid_server_name`,
 //! `validate_upstream_url`, `validate_outbound_headers` — never a second
@@ -363,35 +364,61 @@ fn registered(scope: &McpScope, name: &str, url: &str) -> Response {
         .into_response()
 }
 
-/// The `200` body, which depends on **where** the entry resolved from.
+/// Whether the caller may see a resolved row's full detail: **only when the
+/// row is owned by the caller's own verified tenant** — the tenant scope
+/// itself, or any workspace scope beneath it.
 ///
-/// A row the caller registered at its own scope comes back in full: its
-/// URL is the caller's own and returning it is the route's whole purpose.
-/// A row inherited from an ancestor scope — a tenant seed above a
-/// workspace, or an operator's fleet seed — comes back as its `name` and
-/// nothing more: `url`, `policy` and `source` all describe a registration
-/// somebody else made, and an upstream hostname in particular is
-/// operator-private. The catalog on this same surface has always taken that
-/// position, rewriting every entry to `{gateway}/mcp/{name}` and returning
-/// no upstream URL, policy or source at all (`mcp_gateway.rs`'s
+/// The boundary is the tenant, not the caller's exact scope, because
+/// `ctx.workspace` is **never verified**: both `RequestCtx` construction
+/// paths read it straight from `x-synapse-workspace`
+/// (`auth.rs`'s `verified_request_ctx` as well as `legacy_request_ctx`), in
+/// every auth mode. A workspace caller denied its own tenant's row could
+/// therefore read that row by simply dropping the header and resolving as a
+/// tenant caller, so a workspace-exact boundary buys no isolation and costs
+/// real usability. Pinned by
+/// `a_workspace_caller_and_the_same_caller_without_the_header_see_the_same_row`.
+///
+/// A `(None, _)` or `(_, None)` tenant pairing is always `false`, which
+/// covers two distinct cases on purpose: a **fleet-owned row** is
+/// operator-authored and never fully disclosed to anyone through this
+/// route, and a **caller with no verified tenant** owns nothing it could be
+/// shown. Matching `None == None` would have disclosed an operator's fleet
+/// seed to a caller sending no `x-synapse-tenant` at all — `GET` carries no
+/// fleet guard (deliberately, see this module's doc), so that pairing is
+/// reachable.
+fn discloses_full_detail(origin: &McpScope, caller_scope: &McpScope) -> bool {
+    match (&origin.tenant, &caller_scope.tenant) {
+        (Some(owner), Some(caller)) => owner == caller,
+        _ => false,
+    }
+}
+
+/// The `200` body, which depends on **who owns** the entry that resolved.
+///
+/// A row owned by the caller's own tenant comes back in full: its URL is the
+/// tenant's own and returning it is the route's whole purpose. A row
+/// inherited from outside the tenant — an operator's fleet seed — comes back
+/// as its `name` and nothing more: `url`, `policy` and `source` all describe
+/// a registration the operator made, and an upstream hostname in particular
+/// is operator-private. The catalog on this same surface has always taken
+/// that position, rewriting every entry to `{gateway}/mcp/{name}` and
+/// returning no upstream URL, policy or source at all (`mcp_gateway.rs`'s
 /// `list_mcp_servers`); two shapes on one API must not disagree about
 /// whether upstreams are tenant-visible.
 ///
-/// The comparison is against the caller's **own scope**, not its tenant, so
-/// a workspace caller reading its tenant's row sees the inherited shape.
-/// That is the conservative reading: a workspace is a distinct principal
-/// from the tenant above it everywhere else in this module.
-///
-/// `inherited` is reported explicitly rather than left to be inferred from
-/// a missing field, so a client can tell "this is somebody else's row" from
-/// "this field happened to be null".
+/// `inherited` means "owned outside your tenant", which is what the
+/// disclosure turns on — so a workspace caller reading its own tenant's row
+/// sees `inherited: false`, since nothing is being withheld from it. It is
+/// reported explicitly rather than left to be inferred from a missing field,
+/// so a client can tell "this is the operator's row" from "this field
+/// happened to be null".
 ///
 /// Outbound `headers` are omitted in **both** cases — they are upstream
 /// credentials, and no caller of this route has any business reading them
 /// back, not even the registration's owner.
 fn found(name: &str, resolved: &ResolvedRegistration, caller_scope: &McpScope) -> Response {
     let upstream = &resolved.upstream;
-    match &resolved.origin == caller_scope {
+    match discloses_full_detail(&resolved.origin, caller_scope) {
         true => Json(json!({
             "name": name,
             "url": upstream.url,
@@ -568,6 +595,58 @@ mod tests {
             ..base
         })
         .is_err());
+    }
+
+    #[test]
+    fn full_detail_is_disclosed_exactly_within_the_callers_own_tenant() {
+        let tenant_a = McpScope::tenant("acme");
+        let workspace_a = McpScope::workspace("acme", "finance");
+        let other_workspace_a = McpScope::workspace("acme", "legal");
+
+        // The caller's own tenant, read at either level.
+        assert!(discloses_full_detail(&tenant_a, &tenant_a));
+        assert!(discloses_full_detail(&workspace_a, &workspace_a));
+        // A workspace caller reading its own tenant's row: disclosed,
+        // because dropping the unverified `x-synapse-workspace` header
+        // would make it a tenant caller and disclose it anyway.
+        assert!(discloses_full_detail(&tenant_a, &workspace_a));
+        // Two workspaces of one tenant: also disclosed, for the same reason
+        // — a workspace label is caller-supplied, so a boundary between
+        // sibling workspaces would be unenforceable. Resolution never
+        // produces this pairing anyway (no ancestor chain crosses
+        // sideways), so it is the predicate's consistency being pinned, not
+        // a reachable disclosure.
+        assert!(discloses_full_detail(&workspace_a, &other_workspace_a));
+    }
+
+    #[test]
+    fn a_fleet_row_is_never_fully_disclosed_and_an_unidentified_caller_sees_nothing() {
+        let fleet = McpScope::fleet();
+        // An operator's row, to any tenant or workspace caller.
+        assert!(!discloses_full_detail(&fleet, &McpScope::tenant("acme")));
+        assert!(!discloses_full_detail(
+            &fleet,
+            &McpScope::workspace("acme", "finance")
+        ));
+        // And to a caller with no verified tenant at all — `GET` has no
+        // fleet guard, so this pairing is reachable, and a `None == None`
+        // comparison would have disclosed the operator's upstream to an
+        // unidentified caller.
+        assert!(!discloses_full_detail(&fleet, &fleet));
+    }
+
+    #[test]
+    fn another_tenants_row_is_never_fully_disclosed() {
+        // Unreachable through resolution (no chain crosses tenants), but the
+        // predicate must not depend on that for its answer.
+        assert!(!discloses_full_detail(
+            &McpScope::tenant("globex"),
+            &McpScope::tenant("acme")
+        ));
+        assert!(!discloses_full_detail(
+            &McpScope::workspace("globex", "finance"),
+            &McpScope::workspace("acme", "finance")
+        ));
     }
 
     #[test]

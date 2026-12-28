@@ -36,15 +36,18 @@
 //!   nothing in the body, not even an error message, confirms that a name
 //!   is taken somewhere else in the fleet.
 //!
-//! - **A caller sees the details of its own row, and only the existence of
-//!   an inherited one.** `GET` resolves fleet-ward, but a row owned by an
-//!   ancestor scope comes back as its name plus `inherited: true` — no
-//!   `url`, `policy` or `source`, since those describe a registration the
-//!   caller did not make and an upstream hostname in particular is
-//!   operator-private. The catalog on this same surface has always taken
-//!   that position (every entry rewritten to `{gateway}/mcp/{name}`, no
-//!   upstream URL at all), and two shapes on one API must not disagree
-//!   about whether upstreams are tenant-visible.
+//! - **A caller sees its own tenant's rows in detail, and only the
+//!   existence of an operator's.** `GET` resolves fleet-ward, but a row
+//!   owned outside the caller's tenant comes back as its name plus
+//!   `inherited: true` — no `url`, `policy` or `source`, since those
+//!   describe a registration the operator made and an upstream hostname in
+//!   particular is operator-private. The catalog on this same surface has
+//!   always taken that position (every entry rewritten to
+//!   `{gateway}/mcp/{name}`, no upstream URL at all), and two shapes on one
+//!   API must not disagree about whether upstreams are tenant-visible. The
+//!   boundary is the *tenant* and not the caller's exact scope because
+//!   `x-synapse-workspace` is never verified in any auth mode, so a
+//!   workspace-exact boundary would be bypassed by dropping the header.
 //!
 //! Auth mode is `GatewayAuth::disabled()` throughout, matching
 //! `mcp_tenancy.rs`: it runs every request through `auth::legacy_request_ctx`,
@@ -597,14 +600,10 @@ async fn a_tenant_sees_that_a_fleet_seed_exists_but_not_the_operators_upstream()
     );
 }
 
-/// The boundary is the caller's **own scope**, not its tenant: a workspace
-/// caller inherits its tenant's row the same way it inherits a fleet seed,
-/// and sees it the same way. Pinned separately because it is the one case
-/// where "inherited" covers a row the caller's own organisation made — the
-/// conservative reading of the disclosure rule, and a deliberate choice
-/// rather than an accident of the comparison.
+/// The boundary is the caller's **tenant**, not its exact scope: a
+/// workspace caller reading its own tenant's row sees it in full.
 #[tokio::test]
-async fn a_workspace_caller_inherits_its_own_tenants_row_without_seeing_its_url() {
+async fn a_workspace_caller_sees_its_own_tenants_row_in_full() {
     let registry = Arc::new(McpRegistry::new());
     seed(
         &registry,
@@ -631,20 +630,108 @@ async fn a_workspace_caller_inherits_its_own_tenants_row_without_seeing_its_url(
         String::from_utf8_lossy(&bytes)
     );
     let body = json_body(&bytes);
-    assert_eq!(body["inherited"], json!(true));
-    assert_eq!(body["url"], Value::Null);
-
-    // The same row read at the scope that owns it comes back in full.
-    let (status, bytes) = get_server(&app, &[("x-synapse-tenant", "tenant-a")], "crm").await;
     assert_eq!(
-        status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&bytes)
+        body["url"],
+        json!("https://crm.internal/mcp"),
+        "a row owned by the caller's own tenant is not withheld from a \
+         workspace under it"
     );
-    let body = json_body(&bytes);
-    assert_eq!(body["inherited"], json!(false));
-    assert_eq!(body["url"], json!("https://crm.internal/mcp"));
+    assert_eq!(
+        body["inherited"],
+        json!(false),
+        "`inherited` tracks ownership outside the tenant, not the chain level"
+    );
+}
+
+/// *Why* the boundary is the tenant rather than the caller's exact scope,
+/// made explicit so a future reader does not have to rediscover it.
+///
+/// `ctx.workspace` is never verified: both `RequestCtx` construction paths
+/// read it straight from `x-synapse-workspace` — `auth.rs`'s
+/// `verified_request_ctx` as well as `legacy_request_ctx` — in every auth
+/// mode. So a workspace-exact disclosure boundary would be bypassed by
+/// simply **dropping the header**: the same caller then resolves as a
+/// tenant caller and reads the row it was just denied. This asserts the two
+/// requests return the same disclosure, which is what makes that bypass a
+/// non-issue rather than a hole.
+///
+/// Only the *disclosure* has to match. The two callers still resolve at
+/// different scopes, which is a separate guarantee pinned by
+/// `a_registration_from_a_workspace_caller_lands_at_workspace_scope`.
+#[tokio::test]
+async fn a_workspace_caller_and_the_same_caller_without_the_header_see_the_same_row() {
+    let registry = Arc::new(McpRegistry::new());
+    seed(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "crm",
+        "https://crm.internal/mcp",
+    )
+    .await;
+    let app = build_app(registry);
+
+    let (with_status, with_bytes) = get_server(
+        &app,
+        &[
+            ("x-synapse-tenant", "tenant-a"),
+            ("x-synapse-workspace", "finance"),
+        ],
+        "crm",
+    )
+    .await;
+    let (without_status, without_bytes) =
+        get_server(&app, &[("x-synapse-tenant", "tenant-a")], "crm").await;
+
+    assert_eq!(with_status, StatusCode::OK);
+    assert_eq!(without_status, StatusCode::OK);
+    assert_eq!(
+        with_bytes, without_bytes,
+        "dropping an unverified header must not change what the caller may \
+         see, or the boundary it crosses was never a boundary"
+    );
+}
+
+/// A caller with **no verified tenant** owns nothing, so an operator's
+/// fleet seed is withheld from it too.
+///
+/// `GET` deliberately carries no fleet guard (unlike `POST`/`DELETE`), so
+/// such a caller reaches resolution and resolves at `McpScope::fleet()` —
+/// which is also where the row lives. A disclosure test of the form
+/// `origin == caller_scope`, or a tenant comparison letting `None` match
+/// `None`, would hand an unidentified caller the operator's upstream URL.
+#[tokio::test]
+async fn a_caller_without_a_verified_tenant_cannot_see_a_fleet_seeds_upstream() {
+    let registry = Arc::new(McpRegistry::new());
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "seeded",
+        "https://seed.internal/mcp",
+    )
+    .await;
+    let app = build_app(registry);
+
+    for headers in [&[][..], &[("x-synapse-tenant", "")][..]] {
+        let (status, bytes) = get_server(&app, headers, "seeded").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let body = json_body(&bytes);
+        assert_eq!(
+            body["url"],
+            Value::Null,
+            "an unidentified caller must not see the operator's upstream: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(body["inherited"], json!(true));
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("seed.internal"),
+            "the operator's hostname must appear nowhere in the body"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
