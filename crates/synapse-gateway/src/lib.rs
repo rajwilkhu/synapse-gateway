@@ -23,6 +23,7 @@ pub mod pricing;
 pub mod providers;
 pub mod quotas;
 pub mod rbac;
+pub mod registry;
 #[cfg(feature = "server")]
 pub mod reload;
 pub mod resilience;

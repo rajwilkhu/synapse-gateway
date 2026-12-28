@@ -4239,6 +4239,7 @@ dependencies = [
  "synapse-a2a",
  "synapse-identity",
  "synapse-mcp",
+ "synapse-registration-store",
  "synapse-task-store",
  "tap",
  "tempfile",

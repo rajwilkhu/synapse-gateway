@@ -62,6 +62,7 @@ synapse-a2a = { workspace = true, optional = true }
 synapse-identity = { workspace = true, optional = true }
 synapse-mcp = { workspace = true, optional = true }
 synapse-task-store = { workspace = true }
+synapse-registration-store = { workspace = true }
 rmcp = { workspace = true, optional = true }
 tokio-rustls = { version = "0.26", optional = true }
 hyper = { version = "1", features = ["server", "http1", "http2"], optional = true }
@@ -77,6 +78,7 @@ rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "
 tempfile = "3"
 synapse-identity = { workspace = true }
 synapse-task-store = { workspace = true, features = ["conformance"] }
+synapse-registration-store = { workspace = true, features = ["conformance"] }
 tokio-rustls = "0.26"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -104,5 +106,6 @@ ledger-sqlite = ["dep:sqlx", "sqlx/sqlite"]
 ledger-postgres = ["dep:sqlx", "sqlx/postgres"]
 tasks-sqlite = ["dep:sqlx", "sqlx/sqlite"]
 tasks-postgres = ["dep:sqlx", "sqlx/postgres"]
+registrations-sqlite = ["dep:sqlx", "sqlx/sqlite"]
 ledger-pubsub = ["dep:google-cloud-pubsub", "dep:google-cloud-googleapis"]
 ledger-sns = ["dep:aws-sdk-sns", "dep:aws-config"]

@@ -48,8 +48,11 @@ jobs:
           - name: build + lint (tasks-postgres)
             cache: tasks-postgres
             run: build-tasks-postgres lint-tasks-postgres
-          - name: synapse-task-store conformance
-            cache: task-store-conformance
+          - name: lint + test (registrations-sqlite)
+            cache: registrations-sqlite
+            run: lint-registrations-sqlite test-registrations-sqlite
+          - name: synapse-task-store + synapse-registration-store conformance
+            cache: store-conformance
             run: lint-conformance test-conformance
           - name: build (crates + lean core)
             cache: build
