@@ -1,15 +1,16 @@
 //! On-demand, TTL-scoped registry of upstream MCP servers.
 //!
 //! Mirrors the `ContextStore` pattern in `synapse-context`: a sync
-//! lock guards a plain map, expiry is tracked via `Instant`, and a
+//! lock guards a plain map, expiry is tracked via wall-clock `DateTime<Utc>`, and a
 //! `resolve_at(now)` / `get_at(now)` / `list_at(now)` seam makes TTL expiry
 //! deterministically testable. No lock is ever held across an `.await` — all
 //! operations here are synchronous by construction.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{PoisonError, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer};
 
@@ -152,7 +153,7 @@ pub struct RegisteredUpstream {
     pub policy: Option<String>,
     pub headers: HashMap<String, String>,
     pub source: RegistrationSource,
-    expires_at: Option<Instant>,
+    expires_at: Option<DateTime<Utc>>,
 }
 
 impl std::fmt::Debug for RegisteredUpstream {
@@ -299,22 +300,22 @@ impl McpRegistry {
     /// Resolve the URL for `name` if present and unexpired. An expired entry
     /// is lazily dropped from the registry.
     pub fn resolve(&self, name: &str) -> Option<String> {
-        self.resolve_at(name, Instant::now())
+        self.resolve_at(name, Utc::now())
     }
 
-    /// Test seam: resolve as of `now` instead of `Instant::now()`.
-    pub fn resolve_at(&self, name: &str, now: Instant) -> Option<String> {
+    /// Test seam: resolve as of `now` instead of `Utc::now()`.
+    pub fn resolve_at(&self, name: &str, now: DateTime<Utc>) -> Option<String> {
         self.get_at(name, now).map(|entry| entry.url)
     }
 
     /// Look up the full [`RegisteredUpstream`] entry for `name` if present and
     /// unexpired. Expired entries are lazily dropped.
     pub fn get(&self, name: &str) -> Option<RegisteredUpstream> {
-        self.get_at(name, Instant::now())
+        self.get_at(name, Utc::now())
     }
 
-    /// Test seam: get as of `now` instead of `Instant::now()`.
-    pub fn get_at(&self, name: &str, now: Instant) -> Option<RegisteredUpstream> {
+    /// Test seam: get as of `now` instead of `Utc::now()`.
+    pub fn get_at(&self, name: &str, now: DateTime<Utc>) -> Option<RegisteredUpstream> {
         let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
         match guard.get(name) {
             Some(entry) if is_expired(entry, now) => {
@@ -329,11 +330,11 @@ impl McpRegistry {
     /// List all unexpired [`RegisteredUpstream`] entries sorted by `name`.
     /// Expired entries are lazily dropped.
     pub fn list(&self) -> Vec<RegisteredUpstream> {
-        self.list_at(Instant::now())
+        self.list_at(Utc::now())
     }
 
-    /// Test seam: list as of `now` instead of `Instant::now()`.
-    pub fn list_at(&self, now: Instant) -> Vec<RegisteredUpstream> {
+    /// Test seam: list as of `now` instead of `Utc::now()`.
+    pub fn list_at(&self, now: DateTime<Utc>) -> Vec<RegisteredUpstream> {
         let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
         guard.retain(|_, entry| !is_expired(entry, now));
         let mut entries: Vec<RegisteredUpstream> = guard.values().cloned().collect();
@@ -348,11 +349,11 @@ impl Default for McpRegistry {
     }
 }
 
-fn expiry_from_ttl(ttl: Option<Duration>) -> Option<Instant> {
-    ttl.and_then(|d| Instant::now().checked_add(d))
+fn expiry_from_ttl(ttl: Option<Duration>) -> Option<DateTime<Utc>> {
+    ttl.and_then(|d| chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd))
 }
 
-fn is_expired(entry: &RegisteredUpstream, now: Instant) -> bool {
+fn is_expired(entry: &RegisteredUpstream, now: DateTime<Utc>) -> bool {
     entry.expires_at.is_some_and(|e| now >= e)
 }
 
@@ -394,7 +395,7 @@ mod tests {
     #[test]
     fn ttl_expiry_via_resolve_at() {
         let r = McpRegistry::new();
-        let now = Instant::now();
+        let now = Utc::now();
         r.register(
             "alpha".to_string(),
             "http://alpha.local".to_string(),
@@ -403,12 +404,15 @@ mod tests {
 
         // Before expiry: resolves.
         assert_eq!(
-            r.resolve_at("alpha", now + Duration::from_secs(5)),
+            r.resolve_at("alpha", now + chrono::Duration::seconds(5)),
             Some("http://alpha.local".to_string())
         );
 
         // After expiry: None, and the entry is dropped from the map.
-        assert_eq!(r.resolve_at("alpha", now + Duration::from_secs(20)), None);
+        assert_eq!(
+            r.resolve_at("alpha", now + chrono::Duration::seconds(20)),
+            None
+        );
         assert!(!r.servers.read().unwrap().contains_key("alpha"));
     }
 
@@ -512,7 +516,7 @@ mod tests {
     #[test]
     fn register_with_options_normalizes_policy_redacts_debug_and_supports_get_and_list() {
         let r = McpRegistry::new();
-        let now = Instant::now();
+        let now = Utc::now();
 
         assert!(!r.register_with_options(McpRegistration {
             name: "../bad".to_string(),
@@ -543,7 +547,9 @@ mod tests {
             headers: HashMap::new(),
         }));
 
-        let zeta = r.get_at("zeta", now + Duration::from_secs(5)).unwrap();
+        let zeta = r
+            .get_at("zeta", now + chrono::Duration::seconds(5))
+            .unwrap();
         assert_eq!(zeta.url, "https://zeta.internal/mcp");
         assert_eq!(zeta.policy.as_deref(), Some("strict-tools"));
         assert_eq!(
@@ -558,7 +564,7 @@ mod tests {
         assert_eq!(alpha.policy, None);
 
         // Deterministic sorted ordering by name ("alpha" before "zeta").
-        let listed = r.list_at(now + Duration::from_secs(5));
+        let listed = r.list_at(now + chrono::Duration::seconds(5));
         assert_eq!(
             listed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["alpha", "zeta"]
@@ -579,7 +585,7 @@ mod tests {
         );
 
         // Expiry drops "zeta" via list_at / get_at while keeping "alpha".
-        let after_expiry = r.list_at(now + Duration::from_secs(20));
+        let after_expiry = r.list_at(now + chrono::Duration::seconds(20));
         assert_eq!(
             after_expiry
                 .iter()
@@ -587,7 +593,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["alpha"]
         );
-        assert!(r.get_at("zeta", now + Duration::from_secs(20)).is_none());
+        assert!(r
+            .get_at("zeta", now + chrono::Duration::seconds(20))
+            .is_none());
     }
 
     #[test]
@@ -696,5 +704,26 @@ mod tests {
             r.get("runtime-keep").unwrap().url,
             "http://runtime.local/mcp"
         );
+    }
+
+    #[test]
+    fn a_ttl_is_honoured_from_a_wall_clock_instant_not_a_process_instant() {
+        let r = McpRegistry::new();
+        let base_time = Utc::now();
+
+        // Register with 60s TTL at a fixed UTC instant
+        r.register(
+            "test-server".to_string(),
+            "http://test.local".to_string(),
+            Some(Duration::from_secs(60)),
+        );
+
+        // At base_time + 59s, should still be present
+        let result_at_59s = r.resolve_at("test-server", base_time + chrono::Duration::seconds(59));
+        assert_eq!(result_at_59s, Some("http://test.local".to_string()));
+
+        // At base_time + 61s, should be expired and None
+        let result_at_61s = r.resolve_at("test-server", base_time + chrono::Duration::seconds(61));
+        assert_eq!(result_at_61s, None);
     }
 }

@@ -23,6 +23,7 @@ toml = { workspace = true }
 url = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
 # Optional gateway metrics: instruments are built on a `Meter` the broker
 # hands in (from synapse-proxy's shared `SdkMeterProvider`), so this crate only
 # needs the OTel API, not the SDK/exporters.

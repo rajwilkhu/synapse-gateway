@@ -4288,6 +4288,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "http 1.4.2",
  "http-body-util",
  "opentelemetry",
@@ -4298,6 +4299,7 @@ dependencies = [
  "serde",
  "serde_json",
  "synapse-context",
+ "synapse-registration-store",
  "tokio",
  "toml",
  "tower 0.5.3",
@@ -4341,6 +4343,14 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "wiremock",
+]
+
+[[package]]
+name = "synapse-registration-store"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
 ]
 
 [[package]]
