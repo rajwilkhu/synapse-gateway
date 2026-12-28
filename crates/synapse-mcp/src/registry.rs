@@ -15,6 +15,7 @@ use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer};
 
 pub use synapse_registration_store::RegistrationSource;
+use synapse_registration_store::{McpScope, ScopedRegistration, Visibility};
 
 /// Returns `true` when `name` is a safe, non-empty MCP server identifier
 /// (`1..=128` ASCII `[A-Za-z0-9._-]` bytes, excluding `.` and `..`).
@@ -191,11 +192,51 @@ impl std::fmt::Debug for McpRegistration {
     }
 }
 
-/// Registry of upstream MCP servers, keyed by name. Registering a name that
-/// already exists replaces the prior entry (hot-swap) rather than erroring
-/// or duplicating.
+/// Internal map key for a scoped registration: `(tenant, workspace, name)`.
+/// A plain tuple is used (rather than `McpScope` itself) so the map key is
+/// `Hash`-able without extending `McpScope` in the registration-store crate.
+type ScopeKey = (Option<String>, Option<String>, String);
+
+fn scope_key(scope: &McpScope, name: &str) -> ScopeKey {
+    (
+        scope.tenant.clone(),
+        scope.workspace.clone(),
+        name.to_string(),
+    )
+}
+
+/// The ancestor chain, most specific first, that resolution walks for
+/// `scope`: workspace → tenant → fleet. Returns `None` for the invalid scope
+/// (`tenant: None, workspace: Some(_)`) so that an invalid scope can never
+/// enter resolution and never rank against valid scopes — see
+/// [`McpScope::specificity`].
+fn ancestor_chain(scope: &McpScope) -> Option<Vec<McpScope>> {
+    match (&scope.tenant, &scope.workspace) {
+        (None, None) => Some(vec![McpScope::fleet()]),
+        (Some(tenant), None) => Some(vec![McpScope::tenant(tenant), McpScope::fleet()]),
+        (Some(tenant), Some(workspace)) => Some(vec![
+            McpScope::workspace(tenant, workspace),
+            McpScope::tenant(tenant),
+            McpScope::fleet(),
+        ]),
+        (None, Some(_)) => None,
+    }
+}
+
+/// A scoped registry row: the resolved upstream plus its tombstone state.
+#[derive(Clone)]
+struct ScopedEntry {
+    upstream: RegisteredUpstream,
+    visibility: Visibility,
+}
+
+/// Registry of upstream MCP servers, keyed by `(scope, name)`. Registering a
+/// `(scope, name)` pair that already exists replaces the prior entry
+/// (hot-swap) rather than erroring or duplicating. The unscoped
+/// `register`/`resolve`/`get`/`list`/`deregister` API operates entirely
+/// within the fleet scope.
 pub struct McpRegistry {
-    servers: RwLock<HashMap<String, RegisteredUpstream>>,
+    servers: RwLock<HashMap<ScopeKey, ScopedEntry>>,
 }
 
 impl McpRegistry {
@@ -205,59 +246,108 @@ impl McpRegistry {
         }
     }
 
-    /// Register (or hot-swap replace) an upstream. `ttl` of `None` means no
-    /// expiry.
+    /// Register (or hot-swap replace) a fleet-scoped upstream. `ttl` of
+    /// `None` means no expiry.
     pub fn register(&self, name: String, url: String, ttl: Option<Duration>) {
-        let entry = RegisteredUpstream {
-            name: name.clone(),
-            url,
-            policy: None,
-            headers: HashMap::new(),
-            source: RegistrationSource::Runtime,
-            expires_at: expiry_from_ttl(ttl),
-        };
-        self.servers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(name, entry);
-    }
-
-    /// Register (or hot-swap replace) an upstream with optional guardrail
-    /// `policy` and outbound `headers`. Returns `false` without inserting when
-    /// `reg.name`, `reg.url`, or `reg.headers` fail validation.
-    pub fn register_with_options(&self, reg: McpRegistration) -> bool {
-        if !is_valid_server_name(&reg.name) {
-            return false;
-        }
-        let Ok(normalized_url) = validate_upstream_url(&reg.url) else {
-            return false;
-        };
-        if validate_outbound_headers(&reg.headers).is_err() {
-            return false;
-        }
-        let key = reg.name.clone();
-        let entry = RegisteredUpstream {
-            name: reg.name,
-            url: normalized_url,
-            policy: normalize_policy(reg.policy),
-            headers: reg.headers,
-            source: RegistrationSource::Runtime,
-            expires_at: expiry_from_ttl(reg.ttl),
+        let key = scope_key(&McpScope::fleet(), &name);
+        let entry = ScopedEntry {
+            upstream: RegisteredUpstream {
+                name,
+                url,
+                policy: None,
+                headers: HashMap::new(),
+                source: RegistrationSource::Runtime,
+                expires_at: expiry_from_ttl(ttl),
+            },
+            visibility: Visibility::Visible,
         };
         self.servers
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, entry);
-        true
     }
 
-    /// Reconcile declarative MCP registrations atomically under a single write lock:
+    /// Register (or hot-swap replace) a fleet-scoped upstream with optional
+    /// guardrail `policy` and outbound `headers`. Returns `false` without
+    /// inserting when `reg.name`, `reg.url`, or `reg.headers` fail
+    /// validation.
+    pub fn register_with_options(&self, reg: McpRegistration) -> bool {
+        match (
+            is_valid_server_name(&reg.name),
+            validate_upstream_url(&reg.url),
+            validate_outbound_headers(&reg.headers),
+        ) {
+            (true, Ok(normalized_url), Ok(())) => {
+                let key = scope_key(&McpScope::fleet(), &reg.name);
+                let entry = ScopedEntry {
+                    upstream: RegisteredUpstream {
+                        name: reg.name,
+                        url: normalized_url,
+                        policy: normalize_policy(reg.policy),
+                        headers: reg.headers,
+                        source: RegistrationSource::Runtime,
+                        expires_at: expiry_from_ttl(reg.ttl),
+                    },
+                    visibility: Visibility::Visible,
+                };
+                self.servers
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key, entry);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Register (or hot-swap replace) a scoped upstream. Returns `false`
+    /// without inserting when `reg.scope` is invalid (see
+    /// [`McpScope::specificity`]) or when `reg.name`, `reg.url`, or
+    /// `reg.headers` fail validation. An invalid scope is rejected here —
+    /// at the single point of entry into the map — so it can never be
+    /// present for a resolver to rank.
+    pub fn register_scoped(&self, reg: ScopedRegistration) -> bool {
+        match reg.scope.specificity() {
+            None => false,
+            Some(_) => match (
+                is_valid_server_name(&reg.name),
+                validate_upstream_url(&reg.url),
+                validate_outbound_headers(&reg.headers),
+            ) {
+                (true, Ok(normalized_url), Ok(())) => {
+                    let key = scope_key(&reg.scope, &reg.name);
+                    let entry = ScopedEntry {
+                        upstream: RegisteredUpstream {
+                            name: reg.name,
+                            url: normalized_url,
+                            policy: normalize_policy(reg.policy),
+                            headers: reg.headers,
+                            source: reg.source,
+                            expires_at: reg.expires_at,
+                        },
+                        visibility: reg.visibility,
+                    };
+                    self.servers
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key, entry);
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Reconcile declarative MCP registrations atomically under a single write lock,
+    /// within the fleet scope only:
     /// - Filters `desired` to valid names (`is_valid_server_name`), URLs, and outbound headers.
-    /// - Removes any existing `Declarative` entry whose name is absent from `desired`.
+    /// - Removes any existing fleet-scoped `Declarative` entry whose name is absent from `desired`.
     /// - Inserts or replaces every entry in `desired` with `RegistrationSource::Declarative`.
-    /// - Leaves all other `RegistrationSource::Runtime` entries untouched.
+    /// - Leaves all other `RegistrationSource::Runtime` entries, and every tenant- or
+    ///   workspace-scoped entry, untouched — a CRD reconcile cannot delete a tenant's
+    ///   registrations.
     pub fn reconcile_declarative(&self, desired: Vec<McpRegistration>) {
-        let valid: Vec<(String, RegisteredUpstream)> = desired
+        let valid: Vec<(ScopeKey, ScopedEntry)> = desired
             .into_iter()
             .filter_map(|reg| {
                 if !is_valid_server_name(&reg.name) {
@@ -265,40 +355,63 @@ impl McpRegistry {
                 }
                 let normalized_url = validate_upstream_url(&reg.url).ok()?;
                 validate_outbound_headers(&reg.headers).ok()?;
-                let key = reg.name.clone();
+                let key = scope_key(&McpScope::fleet(), &reg.name);
                 Some((
                     key,
-                    RegisteredUpstream {
-                        name: reg.name,
-                        url: normalized_url,
-                        policy: normalize_policy(reg.policy),
-                        headers: reg.headers,
-                        source: RegistrationSource::Declarative,
-                        expires_at: expiry_from_ttl(reg.ttl),
+                    ScopedEntry {
+                        upstream: RegisteredUpstream {
+                            name: reg.name,
+                            url: normalized_url,
+                            policy: normalize_policy(reg.policy),
+                            headers: reg.headers,
+                            source: RegistrationSource::Declarative,
+                            expires_at: expiry_from_ttl(reg.ttl),
+                        },
+                        visibility: Visibility::Visible,
                     },
                 ))
             })
             .collect();
-        let desired_names: HashSet<&str> = valid.iter().map(|(name, _)| name.as_str()).collect();
+        let desired_names: HashSet<&str> = valid.iter().map(|(key, _)| key.2.as_str()).collect();
         let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
-        guard.retain(|name, entry| {
-            entry.source != RegistrationSource::Declarative || desired_names.contains(name.as_str())
+        guard.retain(|key, entry| {
+            let is_fleet_scope = key.0.is_none() && key.1.is_none();
+            !is_fleet_scope
+                || entry.upstream.source != RegistrationSource::Declarative
+                || desired_names.contains(key.2.as_str())
         });
         for (key, entry) in valid {
             guard.insert(key, entry);
         }
     }
 
-    /// Remove an upstream by name. No-op if absent.
+    /// Remove a fleet-scoped upstream by name. No-op if absent.
     pub fn deregister(&self, name: &str) {
         self.servers
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(name);
+            .remove(&scope_key(&McpScope::fleet(), name));
     }
 
-    /// Resolve the URL for `name` if present and unexpired. An expired entry
-    /// is lazily dropped from the registry.
+    /// Remove a scoped registration by turning it into a tombstone
+    /// (`Visibility::Shadowed`) rather than deleting the row outright. This
+    /// is the isolation-critical difference from [`McpRegistry::deregister`]:
+    /// a tenant or workspace that deregisters its own entry must not
+    /// silently fall back to a differently credentialed parent scope's
+    /// registration of the same name. No-op if absent — there is nothing to
+    /// tombstone, and an absent entry already falls through to the parent by
+    /// design.
+    pub fn deregister_scoped(&self, scope: &McpScope, name: &str) {
+        let key = scope_key(scope, name);
+        self.servers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .and_modify(|entry| entry.visibility = Visibility::Shadowed);
+    }
+
+    /// Resolve the URL for the fleet-scoped `name` if present and unexpired.
+    /// An expired entry is lazily dropped from the registry.
     pub fn resolve(&self, name: &str) -> Option<String> {
         self.resolve_at(name, Utc::now())
     }
@@ -308,38 +421,99 @@ impl McpRegistry {
         self.get_at(name, now).map(|entry| entry.url)
     }
 
-    /// Look up the full [`RegisteredUpstream`] entry for `name` if present and
-    /// unexpired. Expired entries are lazily dropped.
+    /// Look up the full [`RegisteredUpstream`] entry for the fleet-scoped
+    /// `name` if present and unexpired. Expired entries are lazily dropped.
     pub fn get(&self, name: &str) -> Option<RegisteredUpstream> {
         self.get_at(name, Utc::now())
     }
 
     /// Test seam: get as of `now` instead of `Utc::now()`.
     pub fn get_at(&self, name: &str, now: DateTime<Utc>) -> Option<RegisteredUpstream> {
-        let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
-        match guard.get(name) {
-            Some(entry) if is_expired(entry, now) => {
-                guard.remove(name);
-                None
-            }
-            Some(entry) => Some(entry.clone()),
-            None => None,
-        }
+        self.resolve_scoped_at(&McpScope::fleet(), name, now)
     }
 
-    /// List all unexpired [`RegisteredUpstream`] entries sorted by `name`.
-    /// Expired entries are lazily dropped.
+    /// List all unexpired fleet-scoped [`RegisteredUpstream`] entries sorted
+    /// by `name`. Expired entries are lazily dropped.
     pub fn list(&self) -> Vec<RegisteredUpstream> {
         self.list_at(Utc::now())
     }
 
     /// Test seam: list as of `now` instead of `Utc::now()`.
     pub fn list_at(&self, now: DateTime<Utc>) -> Vec<RegisteredUpstream> {
+        self.list_scoped_at(&McpScope::fleet(), now)
+    }
+
+    /// Resolve `name` for `scope` as of `now`, walking the ancestor chain
+    /// most-specific first (workspace → tenant → fleet). The first entry
+    /// found at any level terminates the walk: a `Visibility::Shadowed`
+    /// entry (a tombstone) terminates it with `None` rather than continuing
+    /// on to the parent scope. Returns `None` immediately, without walking
+    /// anything, when `scope` itself is invalid.
+    pub fn resolve_scoped_at(
+        &self,
+        scope: &McpScope,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Option<RegisteredUpstream> {
+        let chain = ancestor_chain(scope)?;
+        chain
+            .iter()
+            .find_map(|level| self.lookup_scope_level(level, name, now))
+            .flatten()
+    }
+
+    /// List the resolved set of upstreams visible to `scope` as of `now`:
+    /// every distinct name registered anywhere in `scope`'s ancestor chain,
+    /// each resolved via [`McpRegistry::resolve_scoped_at`] so the most
+    /// specific, non-tombstoned entry wins and no name appears twice.
+    /// Sorted by name. Returns an empty list when `scope` itself is invalid.
+    pub fn list_scoped_at(&self, scope: &McpScope, now: DateTime<Utc>) -> Vec<RegisteredUpstream> {
+        let Some(chain) = ancestor_chain(scope) else {
+            return Vec::new();
+        };
+        let candidate_names: HashSet<String> = {
+            let guard = self.servers.read().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .keys()
+                .filter(|(tenant, workspace, _)| {
+                    chain
+                        .iter()
+                        .any(|level| &level.tenant == tenant && &level.workspace == workspace)
+                })
+                .map(|(_, _, name)| name.clone())
+                .collect()
+        };
+        let mut resolved: Vec<RegisteredUpstream> = candidate_names
+            .iter()
+            .filter_map(|candidate| self.resolve_scoped_at(scope, candidate, now))
+            .collect();
+        resolved.sort_by(|a, b| a.name.cmp(&b.name));
+        resolved
+    }
+
+    /// Look up `name` at exactly one scope level (no chain-walking). Returns
+    /// `None` when absent at this level (the walk should continue to the
+    /// parent), `Some(None)` when the entry here is a `Visibility::Shadowed`
+    /// tombstone (the walk must stop, resolving to nothing), and
+    /// `Some(Some(upstream))` when a live, visible entry is found. Expired
+    /// entries are lazily dropped and treated as absent.
+    fn lookup_scope_level(
+        &self,
+        level: &McpScope,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Option<Option<RegisteredUpstream>> {
+        let key = scope_key(level, name);
         let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
-        guard.retain(|_, entry| !is_expired(entry, now));
-        let mut entries: Vec<RegisteredUpstream> = guard.values().cloned().collect();
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        entries
+        match guard.get(&key) {
+            Some(entry) if is_expired(&entry.upstream, now) => {
+                guard.remove(&key);
+                None
+            }
+            Some(entry) if entry.visibility == Visibility::Shadowed => Some(None),
+            Some(entry) => Some(Some(entry.upstream.clone())),
+            None => None,
+        }
     }
 }
 
@@ -417,7 +591,11 @@ mod tests {
             r.resolve_at("alpha", now + chrono::Duration::seconds(20)),
             None
         );
-        assert!(!r.servers.read().unwrap().contains_key("alpha"));
+        assert!(!r
+            .servers
+            .read()
+            .unwrap()
+            .contains_key(&scope_key(&McpScope::fleet(), "alpha")));
     }
 
     #[test]
@@ -762,5 +940,189 @@ mod tests {
         let entry = r.get("huge-ttl-server").unwrap();
         assert_eq!(entry.url, "https://huge.local/mcp");
         assert!(entry.expires_at.is_none());
+    }
+
+    /// Build a `ScopedRegistration` with sane defaults for the scoped-registry tests below.
+    fn scoped(
+        scope: McpScope,
+        name: &str,
+        url: &str,
+        visibility: Visibility,
+    ) -> ScopedRegistration {
+        ScopedRegistration {
+            scope,
+            name: name.to_string(),
+            url: url.to_string(),
+            policy: None,
+            headers: HashMap::new(),
+            visibility,
+            source: RegistrationSource::Runtime,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn a_workspace_registration_shadows_a_tenant_one_of_the_same_name() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        assert!(r.register_scoped(scoped(
+            McpScope::tenant("acme"),
+            "github",
+            "https://tenant.internal/mcp",
+            Visibility::Visible,
+        )));
+        assert!(r.register_scoped(scoped(
+            McpScope::workspace("acme", "finance"),
+            "github",
+            "https://workspace.internal/mcp",
+            Visibility::Visible,
+        )));
+
+        let resolved = r
+            .resolve_scoped_at(&McpScope::workspace("acme", "finance"), "github", now)
+            .unwrap();
+        assert_eq!(resolved.url, "https://workspace.internal/mcp");
+    }
+
+    #[test]
+    fn a_tenant_registration_shadows_a_fleet_seed_of_the_same_name() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        );
+        assert!(r.register_scoped(scoped(
+            McpScope::tenant("acme"),
+            "github",
+            "https://tenant.internal/mcp",
+            Visibility::Visible,
+        )));
+
+        let resolved = r
+            .resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+            .unwrap();
+        assert_eq!(resolved.url, "https://tenant.internal/mcp");
+    }
+
+    #[test]
+    fn a_tenant_never_resolves_another_tenants_registration() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        assert!(r.register_scoped(scoped(
+            McpScope::tenant("a"),
+            "github",
+            "https://tenant-a.internal/mcp",
+            Visibility::Visible,
+        )));
+
+        assert!(r
+            .resolve_scoped_at(&McpScope::tenant("b"), "github", now)
+            .is_none());
+    }
+
+    #[test]
+    fn an_explicit_tombstone_blocks_inheritance_rather_than_unmasking_the_parent() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        );
+        assert!(r.register_scoped(scoped(
+            McpScope::tenant("acme"),
+            "github",
+            "https://ignored.internal/mcp",
+            Visibility::Shadowed,
+        )));
+
+        assert!(r
+            .resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+            .is_none());
+    }
+
+    #[test]
+    fn deleting_a_scoped_registration_does_not_silently_expose_a_differently_credentialed_parent() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        );
+        assert!(r.register_scoped(scoped(
+            McpScope::tenant("acme"),
+            "github",
+            "https://tenant.internal/mcp",
+            Visibility::Visible,
+        )));
+
+        // Sanity: before deregistering, the tenant's own registration resolves.
+        assert_eq!(
+            r.resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+                .unwrap()
+                .url,
+            "https://tenant.internal/mcp"
+        );
+
+        r.deregister_scoped(&McpScope::tenant("acme"), "github");
+
+        // After deregistering, resolution must not fall through to the fleet's
+        // differently-credentialed registration of the same name.
+        assert!(r
+            .resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+            .is_none());
+    }
+
+    #[test]
+    fn list_scoped_returns_only_the_resolved_set_for_that_scope() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        );
+        r.register(
+            "jira".to_string(),
+            "https://fleet-jira.internal/mcp".to_string(),
+            None,
+        );
+        assert!(r.register_scoped(scoped(
+            McpScope::tenant("acme"),
+            "github",
+            "https://tenant.internal/mcp",
+            Visibility::Visible,
+        )));
+        assert!(r.register_scoped(scoped(
+            McpScope::workspace("acme", "finance"),
+            "jira",
+            "https://workspace.internal/mcp",
+            Visibility::Visible,
+        )));
+        // A different tenant's registration must never leak into "acme"'s list.
+        assert!(r.register_scoped(scoped(
+            McpScope::tenant("other"),
+            "slack",
+            "https://other-tenant.internal/mcp",
+            Visibility::Visible,
+        )));
+
+        let listed = r.list_scoped_at(&McpScope::workspace("acme", "finance"), now);
+        let mut by_name: Vec<(&str, &str)> = listed
+            .iter()
+            .map(|e| (e.name.as_str(), e.url.as_str()))
+            .collect();
+        by_name.sort();
+
+        assert_eq!(
+            by_name,
+            vec![
+                ("github", "https://tenant.internal/mcp"),
+                ("jira", "https://workspace.internal/mcp"),
+            ]
+        );
     }
 }
