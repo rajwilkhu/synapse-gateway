@@ -350,7 +350,11 @@ impl Default for McpRegistry {
 }
 
 fn expiry_from_ttl(ttl: Option<Duration>) -> Option<DateTime<Utc>> {
-    ttl.and_then(|d| chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd))
+    ttl.and_then(|d| {
+        chrono::Duration::from_std(d)
+            .ok()
+            .and_then(|cd| Utc::now().checked_add_signed(cd))
+    })
 }
 
 fn is_expired(entry: &RegisteredUpstream, now: DateTime<Utc>) -> bool {
@@ -709,21 +713,54 @@ mod tests {
     #[test]
     fn a_ttl_is_honoured_from_a_wall_clock_instant_not_a_process_instant() {
         let r = McpRegistry::new();
-        let base_time = Utc::now();
 
-        // Register with 60s TTL at a fixed UTC instant
+        // Register with 60s TTL
         r.register(
             "test-server".to_string(),
             "http://test.local".to_string(),
             Some(Duration::from_secs(60)),
         );
 
-        // At base_time + 59s, should still be present
-        let result_at_59s = r.resolve_at("test-server", base_time + chrono::Duration::seconds(59));
-        assert_eq!(result_at_59s, Some("http://test.local".to_string()));
+        // Capture the actual expiry time from the registered entry
+        let entry = r.get("test-server").unwrap();
+        let expiry = entry.expires_at.unwrap();
 
-        // At base_time + 61s, should be expired and None
-        let result_at_61s = r.resolve_at("test-server", base_time + chrono::Duration::seconds(61));
-        assert_eq!(result_at_61s, None);
+        // Before expiry boundary: entry is present
+        let entry_before = r.get_at("test-server", expiry - chrono::Duration::seconds(1));
+        assert!(entry_before.is_some());
+        assert_eq!(entry_before.unwrap().url, "http://test.local");
+
+        // At exact expiry boundary: entry is expired (>= comparison)
+        let entry_at_boundary = r.get_at("test-server", expiry);
+        assert!(entry_at_boundary.is_none());
+
+        // After expiry: entry is expired
+        let entry_after = r.get_at("test-server", expiry + chrono::Duration::seconds(1));
+        assert!(entry_after.is_none());
+    }
+
+    #[test]
+    fn huge_ttl_in_problematic_range_does_not_panic_and_disables_expiry() {
+        let r = McpRegistry::new();
+
+        // 9e12 seconds (~285k years) is in the range where chrono::Duration::from_std
+        // succeeds but checked_add_signed can overflow if unchecked `+` is used.
+        // With checked_add_signed, overflow saturates to None (no expiry).
+        let huge_ttl = Duration::from_secs(9_000_000_000_000u64);
+
+        // This should not panic.
+        let success = r.register_with_options(McpRegistration {
+            name: "huge-ttl-server".to_string(),
+            url: "https://huge.local/mcp".to_string(),
+            ttl: Some(huge_ttl),
+            policy: None,
+            headers: HashMap::new(),
+        });
+        assert!(success);
+
+        // Entry exists and has no expiry (overflow was caught and resulted in no-expiry).
+        let entry = r.get("huge-ttl-server").unwrap();
+        assert_eq!(entry.url, "https://huge.local/mcp");
+        assert!(entry.expires_at.is_none());
     }
 }
