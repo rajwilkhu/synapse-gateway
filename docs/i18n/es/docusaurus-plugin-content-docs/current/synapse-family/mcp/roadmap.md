@@ -31,6 +31,17 @@ loopback (`mcp_gateway_router`). Todavía no se soporta:
   al reiniciar. Define los servidores que deben ser idénticos en toda la flota mediante
   `config/mcp.toml` (`SYNAPSE_MCP_PATH`) o un CRD `SynapseMcpServer`, que todas las réplicas releen
   al arrancar y en cada recarga.
+- **Límites de tasa, cuotas o topes por alcance en los registros de autoservicio.**
+  `POST /mcp/servers` y `DELETE /mcp/servers/{name}` no tienen límite de tasa y no existe tope
+  alguno sobre cuántos registros puede tener un tenant o un workspace. Un `DELETE` nunca elimina la
+  fila: la reescribe como una lápida permanente (consulta
+  [Registro](registration.md#tombstones)), así que repetir ciclos de alta y baja acumula filas que
+  nada poda; el barrido de expiración (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`) nunca borra una lápida,
+  de forma deliberada. Todas las réplicas releen cada fila al arrancar, así que este crecimiento se
+  paga en el arranque de cada una. La lectura sin alcance que hace una réplica al arrancar se detiene
+  en 50 000 filas y registra una advertencia indicando cuántas recuperó; los registros que queden
+  más allá de ese punto no se cargan y se resolverán en un alcance ancestro o no se resolverán. Hasta
+  que existan cuotas, acota esto con política del operador en el borde.
 - **OAuth delegado de usuario hacia servidores MCP upstream.** No hay flujo de consentimiento de
   usuario, intercambio de código de autorización, almacén de tokens por usuario ni gestión de
   refresco. Un upstream protegido por OAuth sigue necesitando una credencial estática suministrada

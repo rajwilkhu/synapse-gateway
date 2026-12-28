@@ -78,10 +78,34 @@ Every registration is owned by exactly one scope:
 | Workspace | tenant + workspace | A caller sending both headers, via `POST /mcp/servers`. |
 
 The caller's own scope comes from the tenant `GatewayAuth` resolved for the request
-(`x-synapse-tenant`, verified according to the configured auth mode) plus `x-synapse-workspace`.
+(`x-synapse-tenant`) plus `x-synapse-workspace`.
 Both components are ignored when empty, a workspace never substitutes for a missing tenant, and a
 caller with no tenant resolves at **fleet** scope. A scope with a workspace but no tenant is invalid
 and is rejected at registration, as is an empty-string tenant or workspace component.
+
+:::warning Tenant scoping is an isolation boundary only under `SYNAPSE_AUTH_MODE=strict`
+
+How much of a boundary the owning scope is depends entirely on
+[`SYNAPSE_AUTH_MODE`](security.md), and **the default is the weakest
+setting**:
+
+| `SYNAPSE_AUTH_MODE` | Where the tenant comes from | Is the scope a boundary? |
+|---|---|---|
+| `strict` | The verified token's own `tenant` claim. `x-synapse-tenant` is ignored. | **Yes** — and an unauthenticated request never reaches these routes. |
+| `permissive` | The token's `tenant` claim, falling back to `x-synapse-tenant` when the token carries none. | Only for callers whose token carries a tenant. |
+| `disabled` *(the default when the variable is unset)* | `x-synapse-tenant`, read straight off the wire. | **No** — the scope is caller-asserted. |
+
+Under `disabled` and under `permissive` with a tenant-less token, any caller can register at another
+tenant's scope, tombstone that tenant's registrations, and read back its upstream URLs in full,
+simply by setting a header. The self-service routes are what first make `x-synapse-tenant` a
+*write-authorization and disclosure* boundary rather than an attribution label, so run them under
+`strict` if you rely on that boundary.
+
+A tenant string is also taken byte-for-byte, with no trimming: a whitespace-only
+`x-synapse-tenant: " "` is non-empty, so it resolves to its own tenant namespace — distinct from the
+fleet and from any trimmed spelling of the same value.
+
+:::
 
 Resolving a server name walks that chain **most specific first** — workspace, then tenant, then
 fleet — and the first row found at any level ends the walk. So a tenant's own `github` wins over a
@@ -138,14 +162,16 @@ curl -s -X POST https://gateway.internal/mcp/servers \
 The body takes the same fields as `POST /internal/mcp/servers` (`name`, `url`, `ttl_seconds`,
 `policy`, `headers`), checked by the same validators, and `headers` are likewise stored verbatim
 without `${ENV_VAR}` expansion. There is **no** `tenant`, `workspace`, or `scope` field: the owning
-scope comes only from the caller's verified identity, and a body claiming another tenant's scope is
-not merely ignored — the field does not exist to deserialize.
+scope comes only from the caller's resolved identity (see the
+[auth-mode caveat](#scopes-and-resolution) above for what "resolved" is worth in each mode), and a
+body claiming another tenant's scope is not merely ignored — the field does not exist to
+deserialize.
 
 | Status | When |
 |---|---|
 | `201 Created` | Registered. The body echoes `name`, the canonicalized `url`, and the `scope` it was written at (`{"tenant": …, "workspace": …}`). |
 | `400 Bad Request` | `name`, `url`, or `headers` fail validation, or `name` is the reserved name `servers`. |
-| `403 Forbidden` | The caller has no verified tenant (see [below](#fleet-rows-are-operator-seeded)). |
+| `403 Forbidden` | The caller resolved at fleet scope, i.e. has no tenant (see [below](#fleet-rows-are-operator-seeded)). |
 | `503 Service Unavailable` | A durable [registration store](#durable-registration-store) is attached and the write to it failed. Nothing was registered; memory is never allowed to run ahead of the store. |
 
 Registering a name that already exists at the same scope hot-swaps its URL, policy, headers, and
@@ -196,20 +222,20 @@ point: anything that varied by reason would let a prober map another tenant's re
 | Status | When |
 |---|---|
 | `204 No Content` | A row at exactly the caller's own scope was tombstoned. Repeating the call answers `204` again — the tombstone is itself a row at that scope — so the route is idempotent for the caller. |
-| `403 Forbidden` | The caller has no verified tenant. Checked before the name is even inspected. |
+| `403 Forbidden` | The caller resolved at fleet scope, i.e. has no tenant. Checked before the name is even inspected. |
 | `404 Not Found` | No row at exactly the caller's own scope, including a name that resolves for the caller only because an **ancestor** scope registered it. Byte-identical to the `GET` `404`, and identical for both reasons. |
 | `503 Service Unavailable` | The durable store's tombstone write failed. Nothing was deregistered, and the registration is still live and still routing traffic. |
 
 ### Fleet rows are operator-seeded only {#fleet-rows-are-operator-seeded}
 
-`POST /mcp/servers` and `DELETE /mcp/servers/{name}` **reject a caller with no verified tenant with
-`403`** and write nothing. They cannot create or tombstone fleet-wide rows at all. The asymmetry is
+`POST /mcp/servers` and `DELETE /mcp/servers/{name}` **reject a caller that resolves at fleet
+scope — one with no tenant at all — with `403`** and write nothing. They cannot create or tombstone fleet-wide rows at all. The asymmetry is
 deliberate and you will hit it: a fleet row is inherited by every tenant and a fleet tombstone would
 blind every tenant at once, so fleet rows stay operator-seeded through `config/mcp.toml`
 (`SYNAPSE_MCP_PATH`), a `SynapseMcpServer` CRD, or the loopback admin API.
 
 `GET /mcp/servers/{name}` carries no such guard — resolving fleet-ward is exactly what the ancestor
-chain is for — but a caller with no verified tenant owns nothing, so every row it can resolve comes
+chain is for — but a caller with no tenant owns nothing, so every row it can resolve comes
 back in the `{"name": …, "inherited": true}` shape.
 
 ### Observability on these routes {#self-service-observability}
@@ -246,6 +272,24 @@ How the store and memory relate:
 - **A deregistration is persisted as a tombstone, never as a row deletion.** Deleting the row would
   let a restart (or another replica's load) see no row at all and fall through to a
   differently-credentialed parent scope.
+:::danger Credentials at rest
+
+A registration's `headers` — the field whose purpose is `Authorization: Bearer …` — are serialised
+to JSON and written to the store **verbatim and unencrypted**. Before tenant-scoped registration
+these values lived only in process memory, reaching it through `config/mcp.toml`'s
+[`${ENV_VAR}` expansion](#env-var-credential-expansion) precisely so they were never in a file; a
+self-service registration persists them. So:
+
+- **`SYNAPSE_REGISTRY_DSN` points at a secret store** and must be treated as one — restrictive
+  filesystem permissions on a SQLite file, an encrypted volume, or Postgres TDE.
+- **Database backups, snapshots, and read replicas now carry every tenant's upstream credentials.**
+  Anyone who can restore a backup can read them.
+
+`GET /mcp/servers/{name}` never returns `headers`, and `Debug` formatting redacts every value, so
+they do not reach logs or API responses. Nothing redacts them in the store itself.
+
+:::
+
 - **Rows are loaded back into memory once, at boot**, before declarative config is reconciled — so a
   `config/mcp.toml` or CRD entry deterministically overrides a stale persisted row of the same name,
   and keeps overriding it on every subsequent reload. A reload re-reconciles declarative config but
@@ -317,6 +361,17 @@ A registration with `ttl_seconds` stops resolving once that many seconds have pa
   which servers are registered.)
 - In standalone `synapse-mcp::mcp_gateway_router`, calls fail with MCP error
   `unknown or expired mcp server '<name>'`.
+
+Two `ttl_seconds` boundaries are worth knowing, since callers reach both:
+
+- **`ttl_seconds: 0`** is accepted and answers `201`, writing a row that is already expired. It
+  never resolves, and the next expiry sweep removes it.
+- **A very large `ttl_seconds`** means "expires at the maximum representable instant",
+  `9999-12-31T23:59:59.999999999Z`, not an overflow. Expiries are clamped to that ceiling because
+  the durable store encodes them as fixed-width RFC3339 text and compares them as text; a year past
+  9999 would widen the encoding, becoming unreadable on the next boot and sorting as though it had
+  already expired. `ttl_seconds` beyond roughly 8.3e12 is treated as no expiry at all — the same
+  "effectively never" answer by another route.
 
 ## Register in code {#register-in-code}
 

@@ -70,6 +70,7 @@ use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use synapse::auth::GatewayAuth;
+use synapse::config::{AuthMode, IdentitySettings};
 use synapse::gateway::Gateway;
 use synapse::ledger::{InMemoryLedger, LedgerHandle, LedgerStore};
 use synapse::pricing::PricingTable;
@@ -77,7 +78,9 @@ use synapse::providers::Catalog;
 use synapse::rbac::AccessPolicy;
 use synapse::routing::table::RouteTable;
 use synapse::server::apps_with_registries;
+use synapse::telemetry::GatewayMetrics;
 use synapse_a2a::A2aRegistry;
+use synapse_identity::MintTokenParams;
 use synapse_mcp::McpRegistry;
 use synapse_registration_store::{
     McpScope, RegistrationSource, RegistrationStore, RegistrationStoreError, ScopedRegistration,
@@ -107,6 +110,20 @@ fn build_apps_with_policy(
     mcp_registry: Arc<McpRegistry>,
     access_policy: AccessPolicy,
 ) -> (Router, Option<Router>) {
+    build_apps_with_auth(mcp_registry, access_policy, GatewayAuth::disabled())
+}
+
+/// [`build_apps_with_policy`] with the auth mode as a parameter, so the one
+/// strict-mode case at the bottom of this file can prove that a verified
+/// token's tenant claim beats the `x-synapse-tenant` header. Every other
+/// test here passes `GatewayAuth::disabled()` through the wrapper above —
+/// see this file's module doc for why that is the right default for the
+/// isolation cases.
+fn build_apps_with_auth(
+    mcp_registry: Arc<McpRegistry>,
+    access_policy: AccessPolicy,
+    auth: GatewayAuth,
+) -> (Router, Option<Router>) {
     let routes = RouteTable::from_toml_str("[routes.\"d\"]\nlegs = []").unwrap();
     let catalog = Catalog::build(
         &HashMap::new(),
@@ -127,13 +144,7 @@ fn build_apps_with_policy(
             .build()
             .unwrap(),
     );
-    apps_with_registries(
-        gw,
-        Arc::new(A2aRegistry::new()),
-        mcp_registry,
-        false,
-        GatewayAuth::disabled(),
-    )
+    apps_with_registries(gw, Arc::new(A2aRegistry::new()), mcp_registry, false, auth)
 }
 
 /// Issue one request against the self-service surface and return the status
@@ -1677,4 +1688,92 @@ async fn the_admin_delete_reports_a_store_outage_instead_of_a_false_204() {
         String::from_utf8_lossy(&bytes)
     );
     assert_eq!(resolves(&registry, &fleet, "erp"), None);
+}
+
+// ---------------------------------------------------------------------------
+// Under SYNAPSE_AUTH_MODE=strict, the token's tenant claim is the scope
+// ---------------------------------------------------------------------------
+
+/// Every other test on this surface runs under `GatewayAuth::disabled()`,
+/// where `x-synapse-tenant` is read straight off the wire by
+/// `auth::legacy_request_ctx`. That is the right default for the isolation
+/// cases — holding on the most permissive path means holding everywhere —
+/// but it leaves the one claim that makes tenant scoping an actual
+/// *security* boundary untested: that when a verified token carries a
+/// tenant, **the token wins and the header is inert**.
+///
+/// Without this, "writes require a verified tenant" is an argument about
+/// `verified_request_ctx` rather than a property of these routes. The
+/// request below carries a strict-mode Bearer token claiming
+/// `token-tenant` and a header claiming `header-tenant`; the registration
+/// must land at `token-tenant` and be invisible at `header-tenant`.
+///
+/// Strict mode is also what the docs now say is required for any of this to
+/// be a boundary at all — under `disabled` (the default) and `permissive`
+/// with a tenant-less token, the owning scope is caller-asserted, which is
+/// what the rest of this file exercises.
+#[tokio::test]
+async fn under_strict_auth_the_tokens_tenant_claim_beats_the_tenant_header() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let registry = Arc::new(McpRegistry::new());
+    let settings = IdentitySettings {
+        mode: AuthMode::Strict,
+        sts_ephemeral_key: true,
+        sts_issuer: "https://sts.synapse.local".into(),
+        ..IdentitySettings::default()
+    };
+    let auth = GatewayAuth::from_settings(&settings, GatewayMetrics::noop()).unwrap();
+    let sts_signer = auth.sts_signer().unwrap().clone();
+    let app = build_apps_with_auth(Arc::clone(&registry), AccessPolicy::permissive(), auth).0;
+
+    let (jwt, _) = sts_signer
+        .mint_access_token(&MintTokenParams {
+            sub: "alice".into(),
+            aud: Some("synapse-gateway".into()),
+            tenant: Some("token-tenant".into()),
+            scopes: vec!["llm:chat".into()],
+            agent_id: None,
+            cnf_jkt: None,
+            ttl_secs: 300,
+        })
+        .unwrap();
+
+    let (status, bytes) = post_server(
+        &app,
+        &[
+            (header::AUTHORIZATION.as_str(), &format!("Bearer {jwt}")),
+            ("x-synapse-tenant", "header-tenant"),
+        ],
+        &json!({ "name": "erp", "url": "https://erp.internal/mcp" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a strict-mode token bearing a tenant must be able to register: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["scope"]["tenant"], "token-tenant",
+        "the response must attribute the row to the token's tenant, not the header's: {body}"
+    );
+
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("token-tenant"), "erp"),
+        Some("https://erp.internal/mcp".to_string()),
+        "the registration must be owned by the token's tenant claim"
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("header-tenant"), "erp"),
+        None,
+        "the x-synapse-tenant header must be inert when a verified token carries a tenant — \
+         otherwise any caller could register into another tenant's scope by setting a header"
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::fleet(), "erp"),
+        None,
+        "and nothing may land at fleet scope, which every tenant inherits"
+    );
 }

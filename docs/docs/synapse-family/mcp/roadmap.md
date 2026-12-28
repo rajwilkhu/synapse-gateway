@@ -29,6 +29,16 @@ supported:
   `SYNAPSE_REGISTRY_BACKEND`, runtime registrations are in memory only and are lost on restart.
   Seed servers that must be identical fleet-wide via `config/mcp.toml` (`SYNAPSE_MCP_PATH`) or a
   `SynapseMcpServer` CRD, which every replica re-reads on boot and on every reload.
+- **Per-scope rate limits, quotas, or caps on self-service registrations.** `POST /mcp/servers`
+  and `DELETE /mcp/servers/{name}` are not rate-limited and there is no cap on how many
+  registrations one tenant or workspace may hold. A `DELETE` never removes a row — it rewrites it as
+  a permanent tombstone (see [Registration](registration.md#tombstones)) — so repeated
+  register/deregister cycles accumulate rows that nothing prunes; the expiry sweep
+  (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`) deliberately never deletes a tombstone. Every row is read
+  back by every replica at every boot, so growth here is paid at startup on each one. A replica's
+  unscoped boot-time read stops at 50,000 rows and logs a warning naming how many it fetched;
+  registrations beyond that point are not loaded and will resolve at an ancestor scope or not at
+  all. Until quotas exist, bound this by operator policy at the edge.
 - **Delegated user OAuth to upstream MCP servers.** There is no user-consent flow,
   authorization-code exchange, per-user token store, or refresh handling. An OAuth-protected
   upstream still needs a static credential supplied in a registration's `headers`; see

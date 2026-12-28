@@ -80,11 +80,34 @@ Cada registro pertenece exactamente a un alcance:
 | Workspace | tenant + workspace | Un cliente que envía ambos encabezados, mediante `POST /mcp/servers`. |
 
 El alcance propio del cliente se deriva del tenant que `GatewayAuth` resolvió para la petición
-(`x-synapse-tenant`, verificado según el modo de autenticación configurado) más
+(`x-synapse-tenant`) más
 `x-synapse-workspace`. Ambos componentes se ignoran si están vacíos, un workspace nunca sustituye a
 un tenant ausente, y un cliente sin tenant se resuelve en el alcance de **flota**. Un alcance con
 workspace pero sin tenant es inválido y se rechaza al registrar, igual que un componente tenant o
 workspace con cadena vacía.
+
+:::warning El alcance por tenant solo es una frontera de aislamiento con `SYNAPSE_AUTH_MODE=strict`
+
+Cuánta frontera es el alcance propietario depende por completo de
+[`SYNAPSE_AUTH_MODE`](security.md), y **el valor por defecto es el ajuste más débil**:
+
+| `SYNAPSE_AUTH_MODE` | De dónde sale el tenant | ¿Es el alcance una frontera? |
+|---|---|---|
+| `strict` | Del claim `tenant` del token verificado. `x-synapse-tenant` se ignora. | **Sí**, y una petición no autenticada ni siquiera llega a estas rutas. |
+| `permissive` | Del claim `tenant` del token, recurriendo a `x-synapse-tenant` cuando el token no lleva ninguno. | Solo para clientes cuyo token lleva tenant. |
+| `disabled` *(el valor por defecto cuando la variable no está definida)* | De `x-synapse-tenant`, leído tal cual del cable. | **No**: el alcance lo afirma el propio cliente. |
+
+Con `disabled`, y con `permissive` cuando el token no lleva tenant, cualquier cliente puede
+registrar en el alcance de otro tenant, poner lápidas sobre los registros de ese tenant y leer sus
+URLs upstream completas con solo poner una cabecera. Las rutas de autoservicio son lo que convierte
+por primera vez `x-synapse-tenant` en una frontera de *autorización de escritura y divulgación* y no
+en una mera etiqueta de atribución, así que ejecútalas con `strict` si dependes de esa frontera.
+
+La cadena del tenant también se toma byte a byte, sin recortes: un `x-synapse-tenant: " "` con solo
+espacios no está vacío, así que se resuelve en su propio espacio de nombres de tenant, distinto del
+de flota y del de cualquier escritura recortada del mismo valor.
+
+:::
 
 Resolver el nombre de un servidor recorre esa cadena **del más específico al menos específico**
 —workspace, luego tenant, luego flota— y la primera fila encontrada en cualquier nivel termina el
@@ -144,15 +167,16 @@ curl -s -X POST https://gateway.internal/mcp/servers \
 El cuerpo acepta los mismos campos que `POST /internal/mcp/servers` (`name`, `url`, `ttl_seconds`,
 `policy`, `headers`), comprobados por los mismos validadores, y los `headers` también se almacenan
 literalmente sin expansión `${ENV_VAR}`. **No** hay campo `tenant`, `workspace` ni `scope`: el
-alcance propietario procede únicamente de la identidad verificada del cliente, y un cuerpo que
-reclame el alcance de otro tenant no es que se ignore, es que el campo ni siquiera existe para
-deserializarse.
+alcance propietario procede únicamente de la identidad resuelta del cliente (consulta más arriba la
+[advertencia sobre el modo de autenticación](#scopes-and-resolution) para saber cuánto vale
+«resuelta» en cada modo), y un cuerpo que reclame el alcance de otro tenant no es que se ignore, es
+que el campo ni siquiera existe para deserializarse.
 
 | Código | Cuándo |
 |---|---|
 | `201 Created` | Registrado. El cuerpo repite `name`, la `url` canonicalizada y el `scope` en el que se escribió (`{"tenant": …, "workspace": …}`). |
 | `400 Bad Request` | `name`, `url` o `headers` no superan la validación, o `name` es el nombre reservado `servers`. |
-| `403 Forbidden` | El cliente no tiene un tenant verificado (véase [más abajo](#fleet-rows-are-operator-seeded)). |
+| `403 Forbidden` | El cliente se resolvió en el alcance de flota, es decir, no tiene tenant (véase [más abajo](#fleet-rows-are-operator-seeded)). |
 | `503 Service Unavailable` | Hay un [almacén de registros](#durable-registration-store) duradero conectado y la escritura falló. No se registró nada; nunca se deja que la memoria se adelante al almacén. |
 
 Registrar un nombre que ya existe en el mismo alcance reemplaza en caliente su URL, política,
@@ -207,21 +231,21 @@ cartografiar los registros de otro tenant.
 | Código | Cuándo |
 |---|---|
 | `204 No Content` | Se colocó una lápida sobre una fila situada exactamente en el alcance propio del cliente. Repetir la llamada vuelve a responder `204` —la lápida es en sí misma una fila en ese alcance—, de modo que la ruta es idempotente para el cliente. |
-| `403 Forbidden` | El cliente no tiene un tenant verificado. Se comprueba antes incluso de inspeccionar el nombre. |
+| `403 Forbidden` | El cliente se resolvió en el alcance de flota, es decir, no tiene tenant. Se comprueba antes incluso de inspeccionar el nombre. |
 | `404 Not Found` | No hay fila exactamente en el alcance propio del cliente, incluido un nombre que se resuelve para el cliente solo porque lo registró un alcance **ancestro**. Idéntico byte a byte al `404` del `GET`, e idéntico para ambos motivos. |
 | `503 Service Unavailable` | Falló la escritura de la lápida en el almacén duradero. No se eliminó nada y el registro sigue vivo y sigue enrutando tráfico. |
 
 ### Las filas de flota solo las siembra el operador {#fleet-rows-are-operator-seeded}
 
-`POST /mcp/servers` y `DELETE /mcp/servers/{name}` **rechazan con `403` a un cliente sin tenant
-verificado** y no escriben nada. No pueden crear ni poner lápidas sobre filas de toda la flota. La
+`POST /mcp/servers` y `DELETE /mcp/servers/{name}` **rechazan con `403` a un cliente que se
+resuelve en el alcance de flota —uno sin tenant alguno—** y no escriben nada. No pueden crear ni poner lápidas sobre filas de toda la flota. La
 asimetría es deliberada y te la vas a encontrar: una fila de flota la hereda cada tenant y una
 lápida de flota dejaría ciegos a todos los tenants a la vez, así que las filas de flota las siembra
 el operador mediante `config/mcp.toml` (`SYNAPSE_MCP_PATH`), un CRD `SynapseMcpServer` o la API de
 administración en loopback.
 
 `GET /mcp/servers/{name}` no lleva esa protección —resolver hacia la flota es justo para lo que
-existe la cadena de ancestros—, pero un cliente sin tenant verificado no es propietario de nada, así
+existe la cadena de ancestros—, pero un cliente sin tenant no es propietario de nada, así
 que toda fila que pueda resolver vuelve en la forma `{"name": …, "inherited": true}`.
 
 ### Observabilidad en estas rutas {#self-service-observability}
@@ -261,6 +285,25 @@ Cómo se relacionan el almacén y la memoria:
 - **Una baja se persiste como lápida, nunca como borrado de fila.** Borrar la fila haría que un
   reinicio (o la carga de otra réplica) no viera fila alguna y cayera hacia un alcance padre con
   credenciales distintas.
+:::danger Credenciales en reposo
+
+Los `headers` de un registro —el campo cuyo propósito es `Authorization: Bearer …`— se serializan a
+JSON y se escriben en el almacén **literalmente y sin cifrar**. Antes del registro con alcance por
+tenant esos valores vivían solo en la memoria del proceso, llegando a ella mediante la
+[expansión `${ENV_VAR}`](#env-var-credential-expansion) de `config/mcp.toml` precisamente para que
+no estuvieran en ningún fichero; un registro de autoservicio los persiste. Por tanto:
+
+- **`SYNAPSE_REGISTRY_DSN` apunta a un almacén de secretos** y hay que tratarlo como tal: permisos
+  restrictivos en el fichero SQLite, un volumen cifrado o TDE de Postgres.
+- **Las copias de seguridad, las instantáneas y las réplicas de lectura de la base de datos ahora
+  llevan las credenciales upstream de todos los tenants.** Cualquiera que pueda restaurar una copia
+  puede leerlas.
+
+`GET /mcp/servers/{name}` nunca devuelve `headers`, y el formateo `Debug` redacta todos los valores,
+así que no llegan a los logs ni a las respuestas de la API. Nada los redacta en el almacén mismo.
+
+:::
+
 - **Las filas se cargan en memoria una sola vez, al arrancar**, antes de reconciliar la
   configuración declarativa, de modo que una entrada de `config/mcp.toml` o de un CRD anula de forma
   determinista una fila persistida obsoleta con el mismo nombre, y la sigue anulando en cada recarga
@@ -335,6 +378,17 @@ Un registro con `ttl_seconds` deja de resolverse una vez transcurrido ese númer
   servidores existen.)
 - En `synapse-mcp::mcp_gateway_router` independiente, las llamadas fallan con el error MCP
   `unknown or expired mcp server '<name>'`.
+
+Conviene conocer dos límites de `ttl_seconds`, porque los clientes alcanzan ambos:
+
+- **`ttl_seconds: 0`** se acepta y responde `201`, escribiendo una fila ya caducada. Nunca se
+  resuelve, y el siguiente barrido de caducidad la elimina.
+- **Un `ttl_seconds` muy grande** significa «caduca en el instante máximo representable»,
+  `9999-12-31T23:59:59.999999999Z`, no un desbordamiento. Las caducidades se acotan a ese techo
+  porque el almacén duradero las codifica como texto RFC3339 de anchura fija y las compara como
+  texto; un año posterior a 9999 ensancharía la codificación, quedaría ilegible en el siguiente
+  arranque y se ordenaría como si ya hubiera caducado. Un `ttl_seconds` por encima de unos 8,3e12 se
+  trata como ausencia de caducidad: la misma respuesta de «prácticamente nunca» por otra vía.
 
 ## Registrar desde código {#register-in-code}
 

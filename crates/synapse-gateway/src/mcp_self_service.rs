@@ -2,7 +2,7 @@
 //! `GET /mcp/servers/{name}`, `DELETE /mcp/servers/{name}`).
 //!
 //! The write counterpart to `mcp_gateway`'s scope-aware read path. Every
-//! registration this module creates is owned by the **caller's verified
+//! registration this module creates is owned by the **caller's resolved
 //! scope**, derived once by [`crate::mcp_gateway::scope_from_ctx`] — the
 //! same single construction site the read path uses, deliberately shared
 //! rather than re-derived here, so that what a write creates is exactly
@@ -10,7 +10,38 @@
 //! construction site is the defect it exists to prevent). A `tenant` field
 //! in a request body is inert: it is not even deserialized.
 //!
-//! **Writes additionally require a verified tenant.** `scope_from_ctx` is a
+//! **How much of a boundary a scope is depends entirely on
+//! `SYNAPSE_AUTH_MODE`, and the default is the weakest setting.** This
+//! module is what first makes the tenant identity a *write-authorization
+//! and disclosure* boundary rather than an attribution label, so the
+//! distinction has to be stated plainly rather than left to
+//! "verified":
+//!
+//! - `strict` (with a tenant-bearing token) is the only mode in which
+//!   tenant scoping is an **isolation boundary**. `verified_request_ctx`
+//!   takes the tenant from the token's own claim and ignores
+//!   `x-synapse-tenant` entirely, and an unauthenticated request never
+//!   reaches these routes at all. `mcp_self_service.rs`'s
+//!   `under_strict_auth_the_tokens_tenant_claim_beats_the_tenant_header`
+//!   pins that precedence.
+//! - `disabled` — **the default** when `SYNAPSE_AUTH_MODE` is unset — runs
+//!   every request through [`crate::auth::legacy_request_ctx`], which reads
+//!   `x-synapse-tenant` straight off the wire. The owning scope is then
+//!   purely **caller-asserted**: any caller can register at another
+//!   tenant's scope, tombstone that tenant's registrations, and read back
+//!   its upstream URLs in full, simply by setting a header.
+//! - `permissive` is the same as `strict` while a token carries a tenant
+//!   claim, and falls back to the raw header when it does not.
+//!
+//! A tenant string is also taken byte-for-byte, with no trimming: a
+//! whitespace-only `x-synapse-tenant` of `" "` is non-empty, so
+//! `scope_from_ctx` resolves it to `McpScope::tenant(" ")` — its own
+//! namespace, distinct from both the fleet and from any trimmed spelling.
+//! Deliberate (see the migration file on why identities are not normalised),
+//! and worth knowing before treating a tenant header as sanitised.
+//!
+//! **Writes additionally require a resolved, non-fleet tenant.**
+//! `scope_from_ctx` is a
 //! read-path function: a caller with no `x-synapse-tenant` — or an empty
 //! one, which `auth::header_string` does not filter on the
 //! `GatewayAuth::disabled()` path — resolves to [`McpScope::fleet`]. That is
