@@ -415,6 +415,16 @@ impl McpRegistry {
     /// matching this method's original no-return-value contract; use
     /// [`McpRegistry::register_with_options`] when the caller needs to know
     /// whether the registration actually took.
+    ///
+    /// **Since this type grew a durable store, the discarded outcome also
+    /// covers a store-write failure**, which means a consumer calling this
+    /// method on a store-backed registry gets silent data loss: the write
+    /// is not applied to memory either (write-through, not write-behind), so
+    /// nothing is registered and nothing is reported. The registry logs the
+    /// store failure (`tracing::warn!`), and that log is the only signal.
+    /// This is stated here because it is published API and the behaviour
+    /// changed under existing callers — `McpRegistry::deregister`'s doc
+    /// already names its own discarded outcome, and this one did not.
     pub async fn register(&self, name: String, url: String, ttl: Option<Duration>) {
         let _ = self
             .register_scoped(ScopedRegistration {
@@ -501,13 +511,18 @@ impl McpRegistry {
     /// [`McpRegistry::register_scoped`]'s body, reporting a
     /// [`RegisterOutcome`] instead of collapsing it to a `bool`.
     ///
-    /// Private rather than `pub`: the one caller that needs the distinction
-    /// today reaches it through
-    /// [`McpRegistry::register_with_options_detailed`], and this crate treats
-    /// a public method with no caller as a defect rather than as
-    /// future-proofing (the same judgement Task 7 applied to an uncalled
-    /// trait method). Promote it if a scope-keyed caller ever needs it.
-    async fn register_scoped_detailed(&self, reg: ScopedRegistration) -> RegisterOutcome {
+    /// `pub` because a scope-keyed caller now needs it: the tenant-facing
+    /// `POST /mcp/servers` route maps all three outcomes directly, rather
+    /// than inferring a store outage from `register_scoped`'s `false` on the
+    /// argument that every caller-controlled rejection was already
+    /// pre-checked beside the call. That argument held when it was written,
+    /// and holding was never the point — it is the same arrangement that
+    /// produced three shipped bugs on this branch, and it breaks silently
+    /// the moment this method grows a validation rule the handler does not
+    /// mirror, reporting a bad payload as a `503` infrastructure outage. A
+    /// route that asks the registration itself what happened cannot drift
+    /// that way.
+    pub async fn register_scoped_detailed(&self, reg: ScopedRegistration) -> RegisterOutcome {
         match (
             reg.scope.validate().is_ok(),
             is_valid_server_name(&reg.name),

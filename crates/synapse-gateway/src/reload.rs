@@ -255,10 +255,26 @@ impl ReloadCoordinator {
     /// attached to the one persistent [`synapse_mcp::McpRegistry`] the same
     /// way — via [`synapse_mcp::McpRegistry::with_store`] — so that registry
     /// write-throughs every registration made through it for the life of
-    /// the process; `main.rs` still owns calling
-    /// [`synapse_mcp::McpRegistry::hydrate`] once this constructor returns,
-    /// since hydration failing is a boot-time decision the caller makes,
-    /// not this constructor's to make silently.
+    /// the process.
+    ///
+    /// **This constructor hydrates that registry itself**, calling
+    /// [`synapse_mcp::McpRegistry::hydrate`] before its first
+    /// [`synapse_mcp::McpRegistry::reconcile_declarative`] — the order
+    /// matters and is the reason it is not left to the caller: hydrating
+    /// first means a declarative fleet row deterministically overrides
+    /// whatever a prior process or another replica persisted for the same
+    /// name, rather than the two flip-flopping by call order (see
+    /// `reconcile_declarative`'s own doc). `main.rs` has nothing left to do
+    /// here, and says so.
+    ///
+    /// A hydrate failure is still fatal to boot, and that is deliberate: a
+    /// process claiming a durable registry but silently started with a
+    /// cold, disagreeing cache is worse than one that never starts. What
+    /// counts as a failure is narrower than it was, though —
+    /// `RegistrationStore::list_all` logs and skips a row it cannot decode
+    /// instead of returning `Err`, so only a connection or query failure
+    /// reaches this `?`. One tenant having once sent a large `ttl_seconds`
+    /// can no longer stop an entire fleet of replicas from starting.
     #[allow(clippy::too_many_arguments)]
     pub async fn bootstrap_with_tracer(
         config: Config,

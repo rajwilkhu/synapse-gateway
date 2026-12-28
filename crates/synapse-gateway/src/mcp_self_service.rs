@@ -57,7 +57,7 @@ use serde::Deserialize;
 use serde_json::json;
 use synapse_mcp::{
     is_valid_server_name, validate_outbound_headers, validate_upstream_url, DeregisterOutcome,
-    McpRegistry, ResolvedRegistration,
+    McpRegistry, RegisterOutcome, ResolvedRegistration,
 };
 use synapse_registration_store::{McpScope, RegistrationSource, ScopedRegistration, Visibility};
 
@@ -246,21 +246,28 @@ async fn register_mcp_server(
             Err(reason) => invalid_request(&reason),
             Ok(url) => {
                 let name = req.name.clone();
+                // `register_scoped_detailed`, not `register_scoped`: the
+                // `bool` conflates a rejected input with a store outage, and
+                // the only way to tell them apart from out here was to argue
+                // that every caller-controlled rejection had already been
+                // pre-checked above. The argument was true when written and
+                // that is not good enough — it is the same arrangement that
+                // produced three shipped status-misattribution bugs on this
+                // branch, and the first validation rule `register_scoped`
+                // grows that this handler does not mirror turns a bad
+                // payload into a `503` claiming the database is down. Asking
+                // the registration itself cannot drift. Memory is unchanged
+                // on either failure (write-through, not write-behind), so
+                // neither may answer success. Same three-way mapping as the
+                // fleet-facing `POST /internal/mcp/servers`.
                 match state
                     .registry
-                    .register_scoped(scoped_registration(&scope, url.clone(), req))
+                    .register_scoped_detailed(scoped_registration(&scope, url.clone(), req))
                     .await
                 {
-                    true => registered(&scope, &name, &url),
-                    // Every caller-controlled rejection `register_scoped`
-                    // can make (name, URL, headers) was already checked
-                    // above, and `scope_from_ctx` cannot produce an invalid
-                    // or empty-component scope — so `false` here is a
-                    // durable-store write failure, which the registry has
-                    // already logged. Memory is unchanged (write-through,
-                    // not write-behind), so reporting success would promise
-                    // a registration that does not exist anywhere.
-                    false => store_unavailable(),
+                    RegisterOutcome::Registered => registered(&scope, &name, &url),
+                    RegisterOutcome::Invalid => invalid_request("invalid mcp registration"),
+                    RegisterOutcome::StoreUnavailable => store_unavailable(),
                 }
             }
         },
