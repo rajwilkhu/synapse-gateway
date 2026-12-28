@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use synapse_identity::PeerSpiffeId;
 use synapse_mcp::{is_valid_server_name, McpRegistry, RegisteredUpstream};
+use synapse_registration_store::McpScope;
 use tower::Service;
 
 use crate::auth::TlsConnectionMarker;
@@ -104,6 +105,33 @@ struct McpProxyState {
     session_manager: Arc<LocalSessionManager>,
     session_tracker: Arc<McpSessionTracker>,
     service: StreamableHttpService<GatewayMcpHandler, LocalSessionManager>,
+}
+
+/// Build the MCP registry scope for a verified request: `tenant` comes
+/// from the resolved tenant only — a workspace value can never widen or
+/// change it — and `workspace` from `ctx.workspace`. Both components are
+/// filtered for emptiness **here**, independently of whatever upstream
+/// filtering already ran: an empty header value is legal HTTP, and
+/// `ctx.workspace` in particular is never filtered for emptiness or
+/// token-verified in any auth mode (`auth.rs`'s `header_string` carries it
+/// straight from `x-synapse-workspace`, unlike `extract_single_dpop_header`
+/// eight lines below it). A caller with no verified tenant resolves to
+/// `McpScope::fleet()` — never to a workspace scope floating without a
+/// tenant, and never to a tenant guessed from `state.gateway.default_tenant`
+/// or anywhere else.
+fn scope_from_ctx(ctx: &RequestCtx) -> McpScope {
+    ctx.tenant
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map_or_else(McpScope::fleet, |tenant| {
+            ctx.workspace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || McpScope::tenant(tenant),
+                    |workspace| McpScope::workspace(tenant, workspace),
+                )
+        })
 }
 
 /// Build the public MCP catalog (`GET /mcp/servers`) and Streamable HTTP proxy
@@ -617,7 +645,7 @@ async fn list_mcp_servers(
     let policy = &snap.access_policy;
     let servers = state
         .registry
-        .list()
+        .list_scoped_at(&scope_from_ctx(&ctx), chrono::Utc::now())
         .into_iter()
         .filter(|s| policy.allows_mcp_server(&ctx, &tenant, &s.name))
         .map(|s| McpServerCatalogEntry {
@@ -1224,7 +1252,11 @@ impl GatewayMcpHandler {
                     }
                 }
 
-                let Some(upstream) = self.registry.get(&meta.server) else {
+                let Some(upstream) = self.registry.resolve_scoped_at(
+                    &scope_from_ctx(&meta.ctx),
+                    &meta.server,
+                    chrono::Utc::now(),
+                ) else {
                     return Err((
                         "not_found",
                         McpError::new(
@@ -1531,7 +1563,11 @@ impl GatewayMcpHandler {
                 }
 
                 // Step 2 — Resolve server, enforce quotas, & run Input Guardrails (`GuardLane::Mcp`).
-                let Some(upstream) = self.registry.get(&meta.server) else {
+                let Some(upstream) = self.registry.resolve_scoped_at(
+                    &scope_from_ctx(&meta.ctx),
+                    &meta.server,
+                    chrono::Utc::now(),
+                ) else {
                     return Err((
                         "not_found",
                         McpError::new(
