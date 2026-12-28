@@ -47,15 +47,23 @@ impl McpScope {
         }
     }
 
-    /// Return specificity: 0 for fleet, 1 for tenant, 2 for workspace.
-    /// Returns 255 for invalid scope (workspace without tenant), which may occur
-    /// if the struct is constructed directly with public fields (e.g., from persisted data).
-    pub fn specificity(&self) -> u8 {
+    /// Return specificity for ordering: `Some(0)` for fleet, `Some(1)` for tenant,
+    /// `Some(2)` for workspace. Returns `None` for invalid scope (workspace without
+    /// tenant), which may occur if the struct is constructed directly with public
+    /// fields (e.g., from persisted data).
+    ///
+    /// `None` is returned instead of a numeric sentinel (like 0 or 255) to force
+    /// explicit handling in resolvers. With `max_by_key`, any numeric value wins in
+    /// comparisons; a sentinel that ties with fleet (0) can still win arbitrarily,
+    /// and one larger than workspace (255) silently shadows all legitimate
+    /// registrations. `None` cannot participate in numeric ordering, forcing the
+    /// caller to handle corruption explicitly.
+    pub fn specificity(&self) -> Option<u8> {
         match (&self.tenant, &self.workspace) {
-            (None, None) => 0,
-            (Some(_), None) => 1,
-            (Some(_), Some(_)) => 2,
-            (None, Some(_)) => 255, // Invalid state: workspace without tenant
+            (None, None) => Some(0),
+            (Some(_), None) => Some(1),
+            (Some(_), Some(_)) => Some(2),
+            (None, Some(_)) => None,
         }
     }
 }
@@ -120,11 +128,13 @@ mod tests {
 
     #[test]
     fn specificity_orders_fleet_below_tenant_below_workspace() {
-        assert!(McpScope::fleet().specificity() < McpScope::tenant("acme").specificity());
-        assert!(
-            McpScope::tenant("acme").specificity()
-                < McpScope::workspace("acme", "finance").specificity()
-        );
+        let fleet = McpScope::fleet().specificity();
+        let tenant = McpScope::tenant("acme").specificity();
+        let workspace = McpScope::workspace("acme", "finance").specificity();
+
+        // Unwrap to compare the Some values; all three should be Some for valid scopes.
+        assert!(fleet.unwrap() < tenant.unwrap());
+        assert!(tenant.unwrap() < workspace.unwrap());
     }
 
     #[test]
@@ -164,17 +174,20 @@ mod tests {
 
     #[test]
     fn fleet_scope_has_zero_specificity() {
-        assert_eq!(McpScope::fleet().specificity(), 0);
+        assert_eq!(McpScope::fleet().specificity(), Some(0));
     }
 
     #[test]
     fn tenant_scope_has_one_specificity() {
-        assert_eq!(McpScope::tenant("acme").specificity(), 1);
+        assert_eq!(McpScope::tenant("acme").specificity(), Some(1));
     }
 
     #[test]
     fn workspace_scope_has_two_specificity() {
-        assert_eq!(McpScope::workspace("acme", "finance").specificity(), 2);
+        assert_eq!(
+            McpScope::workspace("acme", "finance").specificity(),
+            Some(2)
+        );
     }
 
     #[test]
@@ -196,15 +209,20 @@ mod tests {
     }
 
     #[test]
-    fn specificity_returns_gracefully_on_invalid_scope() {
+    fn specificity_returns_none_on_invalid_scope() {
         // Even though the constructor methods prevent this state, public fields allow
         // struct-literal construction (needed for DB row mapping in later tasks).
-        // specificity() should degrade gracefully, not panic.
+        // specificity() returns None for invalid scope, not a numeric sentinel.
+        //
+        // Why None instead of 0 or 255? specificity() is a sort key (max_by_key).
+        // A sentinel that ties with fleet (0) can still win arbitrarily; one larger
+        // than workspace (255) silently shadows all legitimate registrations. None
+        // cannot participate in numeric ordering, forcing the resolver to handle
+        // the invalid state explicitly rather than letting it rank silently.
         let invalid = McpScope {
             tenant: None,
             workspace: Some("finance".to_string()),
         };
-        // Should not panic; returns 255 for invalid state
-        assert_eq!(invalid.specificity(), 255);
+        assert_eq!(invalid.specificity(), None);
     }
 }
