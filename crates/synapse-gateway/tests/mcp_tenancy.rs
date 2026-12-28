@@ -37,10 +37,11 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
-use rmcp::model::{ServerCapabilities, ServerInfo};
+use rmcp::model::{ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::ServerHandler;
+use rmcp::{ErrorData as McpError, ServerHandler};
 use serde_json::{json, Value};
 use synapse::auth::GatewayAuth;
 use synapse::gateway::Gateway;
@@ -69,6 +70,49 @@ impl ServerHandler for EchoMcpServer {
 async fn spawn_upstream() -> String {
     let service = StreamableHttpService::new(
         || Ok(EchoMcpServer),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default().disable_allowed_hosts(),
+    );
+    let router = Router::new().nest_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}/mcp")
+}
+
+/// A second trivial upstream MCP server, beside [`EchoMcpServer`], whose
+/// `tools/list` answers with two real tools (`read_repo`, `delete_repo`)
+/// rather than an empty set. Needed to observe `allows_mcp_tool`'s `retain`
+/// filter in `list_tools_scoped`, which has nothing to remove against
+/// `EchoMcpServer`'s empty tool list. Deliberately a separate fixture, not
+/// a change to `EchoMcpServer` itself: several existing tests in this file
+/// depend on its current (toolless) upstream behaviour.
+#[derive(Clone, Default)]
+struct TwoToolUpstream;
+
+impl ServerHandler for TwoToolUpstream {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let schema = serde_json::Map::new();
+        Ok(ListToolsResult::with_all_items(vec![
+            Tool::new("read_repo", "Read a repo", schema.clone()),
+            Tool::new("delete_repo", "Delete a repo", schema),
+        ]))
+    }
+}
+
+async fn spawn_two_tool_upstream() -> String {
+    let service = StreamableHttpService::new(
+        || Ok(TwoToolUpstream),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default().disable_allowed_hosts(),
     );
@@ -296,6 +340,34 @@ async fn tools_list(app: &Router, server: &str, headers: &[(&str, &str)], sid: &
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/list"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    parse_mcp_http_payload(&resp_headers, &body)
+}
+
+/// Run `tools/call` for `tool` over an established session and return the
+/// parsed JSON-RPC response (either a `result` or an `error`).
+async fn tools_call(
+    app: &Router,
+    server: &str,
+    headers: &[(&str, &str)],
+    sid: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Value {
+    let mut all_headers = headers.to_vec();
+    all_headers.push(("mcp-session-id", sid));
+    let (status, resp_headers, body) = mcp_post(
+        app,
+        server,
+        &all_headers,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
         }),
     )
     .await;
@@ -612,19 +684,31 @@ async fn injected_upstream_headers_follow_the_resolved_scope_not_a_sibling_scope
 }
 
 /// Task 9: registry scope decides *existence*; RBAC decides *access*; both
-/// must pass; deny wins. Tenant acme registers "github" in its own scope --
-/// scope resolution would happily find it -- but RBAC denies "github"
-/// outright, and that denial wins regardless. The reverse direction is
-/// pinned by `a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it`
-/// below: neither gate is sufficient alone.
+/// must pass; deny wins — pinned here specifically at the HTTP-boundary gate
+/// (`mcp_gateway.rs`'s `handle_mcp_http_request`, around line 453). Tenant
+/// acme registers "github" in its own scope -- scope resolution would
+/// happily find it -- but a *universal* RBAC deny (`tools = ["*"]`) on
+/// "github" makes `allows_mcp_server` false, so the boundary gate denies
+/// before `GatewayMcpHandler` -- and therefore `list_tools_scoped` /
+/// `call_tool_scoped` -- is ever entered.
 ///
-/// This hits the HTTP-boundary gate (`mcp_gateway.rs`'s
-/// `handle_mcp_http_request`, around line 453) directly with a bare
-/// `tools/list`, rather than first calling `mcp_initialize_session`: that
-/// gate runs `allows_mcp_server` unconditionally, for every method on
-/// `/mcp/{server}` including `initialize`, specifically so a denied caller
-/// cannot even allocate a session -- so a session could never be
-/// established here in the first place.
+/// This does not, by itself, pin the same composition *inside* those two
+/// handlers: a universal deny short-circuits at the boundary every time, so
+/// it can never reach their inner RBAC/scope-resolution checks. That
+/// narrower, tool-level composition (a *partial* deny, which leaves
+/// `allows_mcp_server` true and lets execution reach past the boundary) is
+/// pinned separately by
+/// `a_tool_level_rbac_denial_beats_a_resolvable_registration_on_call_tool`
+/// and `a_tool_level_rbac_denial_hides_only_the_denied_tool_from_tools_list`
+/// below. The reverse direction of *this* test is pinned by
+/// `a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it`.
+///
+/// Hits the boundary directly with a bare `tools/list`, rather than first
+/// calling `mcp_initialize_session`: that gate runs `allows_mcp_server`
+/// unconditionally, for every method on `/mcp/{server}` including
+/// `initialize`, specifically so a denied caller cannot even allocate a
+/// session -- so a session could never be established here in the first
+/// place.
 #[tokio::test]
 async fn rbac_denial_beats_a_tenants_own_registration() {
     let upstream = spawn_upstream().await;
@@ -689,5 +773,127 @@ async fn a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it() {
     assert_eq!(
         rpc["error"]["code"], -32004,
         "an RBAC allow must not rescue a server absent from the caller's scope: {rpc}"
+    );
+}
+
+/// Task 9 fix round 1 (a): `call_tool_scoped`'s own deny-wins composition,
+/// pinned directly rather than only inherited from the HTTP-boundary gate.
+/// Uses a *partial* deny (one named tool, not `tools = ["*"]`): a universal
+/// deny would make `allows_mcp_server` false and short-circuit at the
+/// boundary gate (as in `rbac_denial_beats_a_tenants_own_registration`
+/// above), before `call_tool_scoped`'s own RBAC check ever ran. A partial
+/// deny leaves `allows_mcp_server` true (`rbac.rs`'s
+/// `deny_overrides_allow_and_allows_mcp_server_handles_partial_vs_universal_deny`,
+/// `rbac.rs:911-914`) while `allows_mcp_tool` is false for just that one
+/// tool, so execution reaches past the boundary and trips the tool-level
+/// gate inside `call_tool_scoped` itself.
+#[tokio::test]
+async fn a_tool_level_rbac_denial_beats_a_resolvable_registration_on_call_tool() {
+    let upstream = spawn_upstream().await;
+    let registry = Arc::new(McpRegistry::new());
+    assert!(
+        registry
+            .register_scoped(visible(McpScope::tenant("acme"), "github", &upstream))
+            .await
+    );
+    let policy = AccessPolicy::from_toml_str(
+        r#"
+        [[rules]]
+        name = "allow-github-server"
+        effect = "allow"
+        mcp = [{ server = "github", tools = ["*"] }]
+
+        [[rules]]
+        name = "deny-delete-repo-tool"
+        effect = "deny"
+        mcp = [{ server = "github", tools = ["delete_repo"] }]
+        "#,
+    )
+    .unwrap();
+    let app = build_app_with_policy(registry, policy);
+
+    let acme_headers = [("x-synapse-tenant", "acme")];
+    let sid = mcp_initialize_session(&app, "github", &acme_headers).await;
+
+    let denied = tools_call(
+        &app,
+        "github",
+        &acme_headers,
+        &sid,
+        "delete_repo",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        denied["error"]["code"], -32003,
+        "a tool-level RBAC deny must win even though the registration resolves: {denied}"
+    );
+
+    // Load-bearing: a *different*, non-denied tool on the same server must
+    // not return the RBAC-denial code. `EchoMcpServer` implements no
+    // `call_tool`, so this fails some other way upstream once it clears
+    // RBAC and scope resolution -- assert only that the code is not
+    // `-32003`. Without this assertion the test cannot distinguish a
+    // tool-level deny from a server-level one: it would still pass if the
+    // gate were (wrongly) widened back to `allows_mcp_server`, which denies
+    // every tool on "github", including this one. Verified locally that
+    // widening the policy's deny rule to `tools = ["*"]` makes this
+    // assertion fail (the response becomes `-32003` too), then restored.
+    let allowed = tools_call(&app, "github", &acme_headers, &sid, "read_repo", &json!({})).await;
+    assert_ne!(
+        allowed["error"]["code"],
+        json!(-32003),
+        "a non-denied tool must not be blocked by the same-server tool-level deny: {allowed}"
+    );
+}
+
+/// Task 9 fix round 1 (b): `list_tools_scoped`'s tool-level `retain` filter
+/// (`allows_mcp_tool`) hides only the RBAC-denied tool from `tools/list`,
+/// never a sibling tool on the same server. Same partial-deny policy as
+/// `a_tool_level_rbac_denial_beats_a_resolvable_registration_on_call_tool`
+/// above, observed here against [`TwoToolUpstream`] instead of the toolless
+/// `EchoMcpServer`, since `retain` has nothing to remove against an empty
+/// tool list.
+#[tokio::test]
+async fn a_tool_level_rbac_denial_hides_only_the_denied_tool_from_tools_list() {
+    let upstream = spawn_two_tool_upstream().await;
+    let registry = Arc::new(McpRegistry::new());
+    assert!(
+        registry
+            .register_scoped(visible(McpScope::tenant("acme"), "github", &upstream))
+            .await
+    );
+    let policy = AccessPolicy::from_toml_str(
+        r#"
+        [[rules]]
+        name = "allow-github-server"
+        effect = "allow"
+        mcp = [{ server = "github", tools = ["*"] }]
+
+        [[rules]]
+        name = "deny-delete-repo-tool"
+        effect = "deny"
+        mcp = [{ server = "github", tools = ["delete_repo"] }]
+        "#,
+    )
+    .unwrap();
+    let app = build_app_with_policy(registry, policy);
+
+    let acme_headers = [("x-synapse-tenant", "acme")];
+    let sid = mcp_initialize_session(&app, "github", &acme_headers).await;
+    let rpc = tools_list(&app, "github", &acme_headers, &sid).await;
+    let names: Vec<&str> = rpc["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected a tools/list result: {rpc}"))
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"read_repo"),
+        "a non-denied sibling tool must remain listed: {rpc}"
+    );
+    assert!(
+        !names.contains(&"delete_repo"),
+        "the RBAC-denied tool must be filtered out of tools/list: {rpc}"
     );
 }

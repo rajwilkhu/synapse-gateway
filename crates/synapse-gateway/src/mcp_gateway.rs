@@ -1226,8 +1226,16 @@ impl GatewayMcpHandler {
                 // so a caller RBAC denies gets the identical answer whether
                 // `meta.server` exists anywhere in or out of their scope: existence
                 // is never leaked to a denied caller. Both gates must pass; either
-                // failing denies. Pinned by
-                // `mcp_tenancy::rbac_denial_beats_a_tenants_own_registration`.
+                // failing denies.
+                //
+                // Not reachable from this crate's HTTP integration tests: the HTTP
+                // boundary gate (`handle_mcp_http_request`, above `svc.call`) calls
+                // `allows_mcp_server` on the same `ctx`/`tenant`/`server` before
+                // `GatewayMcpHandler` is ever entered, so any input that would trip
+                // this check is already denied one layer up. This duplicate check is
+                // deliberate defence-in-depth for non-HTTP entry points into the same
+                // `rmcp` service (e.g. `synapse-mcp`'s standalone router, stdio
+                // transports), not dead code — it just has no HTTP-reachable citation.
                 if access_policy.is_enforcing() {
                     if !access_policy.allows_mcp_server(&meta.ctx, &meta.tenant, &meta.server) {
                         self.gateway.metrics.rbac_decision("mcp", "deny");
@@ -1445,6 +1453,16 @@ impl GatewayMcpHandler {
                     }
                 };
 
+                // Per-tool RBAC filter on an already-resolved, already-fetched tool
+                // list: a tool-level deny hides only that tool, never a sibling tool
+                // on the same server (`allows_mcp_tool` evaluated independently per
+                // `t.name`). Pinned by
+                // `mcp_tenancy::a_tool_level_rbac_denial_hides_only_the_denied_tool_from_tools_list`,
+                // which uses a partial (single-tool) deny against a fixture that
+                // actually returns tools — a universal deny, or the empty-tool-list
+                // `EchoMcpServer` fixture used elsewhere in that file, would make this
+                // `retain` a no-op and unable to tell a tool-level filter from a
+                // server-level one.
                 if access_policy.is_enforcing() {
                     result.tools.retain(|t| {
                         access_policy.allows_mcp_tool(
@@ -1516,7 +1534,12 @@ impl GatewayMcpHandler {
                 // it reads no registry state — so unauthorized callers cannot
                 // enumerate registered vs unregistered MCP servers/tools. Both gates
                 // must pass; either failing denies. Pinned by
-                // `mcp_tenancy::rbac_denial_beats_a_tenants_own_registration`.
+                // `mcp_tenancy::a_tool_level_rbac_denial_beats_a_resolvable_registration_on_call_tool`,
+                // which uses a *partial* (single-tool) deny: a universal deny
+                // (`tools = ["*"]`) makes `allows_mcp_server` false and is instead
+                // caught one layer up, at the HTTP boundary gate in
+                // `handle_mcp_http_request`, before this handler is ever entered —
+                // see `mcp_tenancy::rbac_denial_beats_a_tenants_own_registration`.
                 let access_policy = &snap.access_policy;
                 if access_policy.is_enforcing() {
                     if !access_policy.allows_mcp_tool(&meta.ctx, &meta.tenant, &meta.server, &tool)
