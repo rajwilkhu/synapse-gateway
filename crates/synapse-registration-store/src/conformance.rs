@@ -161,7 +161,13 @@ pub async fn upsert_is_idempotent_on_the_same_scope_and_name(store: Arc<dyn Regi
 
 /// `get` returns exactly the row registered at the queried scope — never an
 /// ancestor's, a descendant's, or a sibling tenant's row of the same name,
-/// even though all of them are registered simultaneously here.
+/// even though all of them are registered simultaneously here. Also proves
+/// the fleet scope itself (`tenant: None, workspace: None`) is actually
+/// readable through `get` — not just absent from everyone else's result — so
+/// a backend that binds the fleet's `NULL` tenant as an equality predicate
+/// (`tenant = ?`, never true against `NULL`) rather than an
+/// `IS NOT DISTINCT FROM`-style comparison cannot pass by making fleet rows
+/// write-only.
 pub async fn get_is_scope_exact_and_never_returns_a_neighbours_row(
     store: Arc<dyn RegistrationStore>,
 ) {
@@ -199,6 +205,29 @@ pub async fn get_is_scope_exact_and_never_returns_a_neighbours_row(
         .await
         .expect("upsert workspace");
 
+    let fetched_fleet = store
+        .get(&fleet, name)
+        .await
+        .expect("get")
+        .expect("the fleet's own row must exist");
+    assert_eq!(
+        fetched_fleet.url, "https://fleet.internal/mcp",
+        "get at the fleet scope must return the fleet's own row — a NULL-unaware equality \
+         predicate on tenant/workspace would make this row unreadable"
+    );
+
+    let fleet_listing = store
+        .list_for_scope(&fleet, 100, None)
+        .await
+        .expect("list_for_scope at the fleet scope");
+    assert!(
+        fleet_listing
+            .iter()
+            .any(|r| r.name == name && r.url == "https://fleet.internal/mcp"),
+        "list_for_scope at the fleet scope must also surface the fleet's own row: \
+         {fleet_listing:?}"
+    );
+
     let fetched_tenant_a = store
         .get(&tenant_a, name)
         .await
@@ -226,21 +255,64 @@ pub async fn get_is_scope_exact_and_never_returns_a_neighbours_row(
     );
 }
 
-// --- `delete`: an absent row is an ordinary outcome, not an error. ---
+// --- `delete`: actually deletes, and an absent row is an ordinary outcome,
+// not an error. ---
 
 /// Deleting a `(scope, name)` that was never registered reports `Ok(false)`,
-/// not an error.
+/// not an error. Also proves `delete` actually removes a row it is asked to
+/// remove — a backend whose `delete` is a stub, or whose scope predicate is
+/// mis-bound and matches zero rows, would still pass the absent-row half of
+/// this case alone, which is exactly why both halves live in one case.
+///
+/// Uses a row with `expires_at: None` so this case cannot be mistaken by
+/// `delete_expired_removes_only_rows_past_now` (which runs later against
+/// the same shared store) for a row it was supposed to clean up itself.
 pub async fn delete_returns_false_for_an_absent_row_and_is_not_an_error(
     store: Arc<dyn RegistrationStore>,
 ) {
     let scope = McpScope::tenant("conformance-delete-absent-tenant");
-    let deleted = store
+
+    let deleted_absent = store
         .delete(&scope, "never-registered")
         .await
         .expect("delete on an absent row must not error");
     assert!(
-        !deleted,
+        !deleted_absent,
         "deleting a row that was never registered must report false"
+    );
+
+    let name = "delete-then-gone-server";
+    store
+        .upsert(&sample_registration(
+            scope.clone(),
+            name,
+            "https://delete-me.internal/mcp",
+        ))
+        .await
+        .expect("upsert before delete");
+
+    let deleted = store
+        .delete(&scope, name)
+        .await
+        .expect("delete of an existing row must not error");
+    assert!(
+        deleted,
+        "deleting a row that does exist must report true, not false"
+    );
+
+    assert!(
+        store.get(&scope, name).await.expect("get").is_none(),
+        "after delete reports true, the row must actually be gone — a governance product \
+         cannot tolerate a revoked registration that stays resolvable"
+    );
+
+    let deleted_again = store
+        .delete(&scope, name)
+        .await
+        .expect("a second delete of the same key must not error");
+    assert!(
+        !deleted_again,
+        "deleting a row that was already deleted must report false, not true"
     );
 }
 
@@ -318,6 +390,10 @@ pub async fn list_for_scope_is_keyset_paginated_and_exclusive_of_after(
 /// `list_for_scope` returns rows registered at exactly that scope — never a
 /// sibling tenant's, a descendant workspace's, or the fleet's — even though
 /// all of them share names with rows that must not leak into the result.
+/// Also proves the opposite leak direction: listing at the *workspace*
+/// scope must not pick up its parent tenant's rows, which a scope predicate
+/// shaped like `tenant = ? AND (workspace = ? OR workspace IS NULL)` would
+/// let through.
 pub async fn list_for_scope_returns_rows_for_that_scope_only(store: Arc<dyn RegistrationStore>) {
     let tenant_a = McpScope::tenant("conformance-list-scope-only-tenant-a");
     let tenant_b = McpScope::tenant("conformance-list-scope-only-tenant-b");
@@ -379,6 +455,19 @@ pub async fn list_for_scope_returns_rows_for_that_scope_only(store: Arc<dyn Regi
         "list_for_scope must return exactly that scope's own rows, never a sibling tenant's, \
          a descendant workspace's, or the fleet's: {names:?}"
     );
+
+    let workspace_rows = store
+        .list_for_scope(&workspace, 100, None)
+        .await
+        .expect("list workspace");
+    let workspace_names: Vec<&str> = workspace_rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        workspace_names,
+        vec!["delta"],
+        "list_for_scope at the workspace scope must return only its own row, never the \
+         parent tenant's alpha/beta leaking down through an OR-based scope predicate: \
+         {workspace_names:?}"
+    );
 }
 
 // --- `delete_expired`: only rows whose expiry is in the past, never a row
@@ -386,7 +475,10 @@ pub async fn list_for_scope_returns_rows_for_that_scope_only(store: Arc<dyn Regi
 
 /// `delete_expired(now)` removes only rows whose `expires_at` is `Some(t)`
 /// with `t <= now`; a row expiring in the future and a row with no expiry
-/// at all both survive.
+/// at all both survive. Also pins the `<=` boundary exactly: a row whose
+/// `expires_at` equals `now` precisely must be removed too — matching both
+/// the trait doc and `synapse_mcp::registry::McpRegistry`'s own `now >=
+/// expires_at` — so a backend using strict `<` instead cannot pass.
 pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn RegistrationStore>) {
     let scope = McpScope::tenant("conformance-delete-expired-tenant");
     let now = Utc::now();
@@ -398,6 +490,17 @@ pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn Registrati
     );
     expired.expires_at = Some(now - chrono::Duration::seconds(10));
     store.upsert(&expired).await.expect("upsert expired");
+
+    let mut exactly_now = sample_registration(
+        scope.clone(),
+        "exactly-now-server",
+        "https://exactly-now.internal/mcp",
+    );
+    exactly_now.expires_at = Some(now);
+    store
+        .upsert(&exactly_now)
+        .await
+        .expect("upsert exactly-now");
 
     let mut live = sample_registration(scope.clone(), "live-server", "https://live.internal/mcp");
     live.expires_at = Some(now + chrono::Duration::seconds(3600));
@@ -416,8 +519,10 @@ pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn Registrati
         .await
         .expect("delete_expired must succeed");
     assert_eq!(
-        removed, 1,
-        "exactly the one row whose expiry is at or before now must be removed"
+        removed, 2,
+        "exactly the two rows whose expiry is at or before now — including the boundary row \
+         expiring at exactly `now` — must be removed; a backend using strict `<` would miss \
+         the boundary row and report 1"
     );
 
     assert!(
@@ -427,6 +532,15 @@ pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn Registrati
             .expect("get")
             .is_none(),
         "an expired row must be gone after delete_expired"
+    );
+    assert!(
+        store
+            .get(&scope, "exactly-now-server")
+            .await
+            .expect("get")
+            .is_none(),
+        "a row expiring at exactly `now` must be gone after delete_expired(now) — the \
+         boundary is inclusive"
     );
     assert!(
         store
@@ -448,10 +562,32 @@ pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn Registrati
 
 // --- Concurrency: upsert is atomic under contention. ---
 
+/// A registration for racer `i`, with `url`, `policy`, and a header value
+/// all independently derived from `i` — so a winner can be checked for
+/// internal consistency across all three, not just inspected for `url`
+/// alone.
+fn racer_registration(scope: McpScope, name: &str, i: usize) -> ScopedRegistration {
+    let mut headers = HashMap::new();
+    headers.insert("x-racer".to_string(), format!("racer-{i}"));
+    ScopedRegistration {
+        scope,
+        name: name.to_string(),
+        url: format!("https://racer-{i}.internal/mcp"),
+        policy: Some(format!("racer-{i}-policy")),
+        headers,
+        visibility: Visibility::Visible,
+        source: RegistrationSource::Runtime,
+        expires_at: None,
+    }
+}
+
 /// 16 callers upsert the *same* `(scope, name)` concurrently with distinct
 /// content, all released from a barrier at once. Exactly one row must
-/// survive, holding one whole racer's content — not a duplicate, and not a
-/// corrupted mix of two racers' writes.
+/// survive, and its `url`, `policy`, and header must all agree on the same
+/// racer — not a duplicate, and not a corrupted mix of two racers' writes
+/// (for example `url` from racer 3 beside `policy` from racer 9, which a
+/// backend doing a non-atomic multi-column `UPDATE` under contention could
+/// produce).
 pub async fn concurrent_upserts_of_one_scope_yield_one_row_and_one_winner(
     store: Arc<dyn RegistrationStore>,
 ) {
@@ -466,8 +602,7 @@ pub async fn concurrent_upserts_of_one_scope_yield_one_row_and_one_winner(
             let barrier = Arc::clone(&barrier);
             let scope = scope.clone();
             tokio::spawn(async move {
-                let reg =
-                    sample_registration(scope, name, &format!("https://racer-{i}.internal/mcp"));
+                let reg = racer_registration(scope, name, i);
                 barrier.wait().await;
                 store.upsert(&reg).await.expect("concurrent upsert");
             })
@@ -494,9 +629,22 @@ pub async fn concurrent_upserts_of_one_scope_yield_one_row_and_one_winner(
         .await
         .expect("get")
         .expect("the surviving row must exist");
-    assert!(
-        (0..concurrency).any(|i| winner.url == format!("https://racer-{i}.internal/mcp")),
-        "the surviving row must be one whole racer's write, not a corrupted mix: {winner:?}"
+    let winner_index = (0..concurrency)
+        .find(|i| winner.url == format!("https://racer-{i}.internal/mcp"))
+        .unwrap_or_else(|| {
+            panic!("the surviving row's url must match exactly one racer's write: {winner:?}")
+        });
+    assert_eq!(
+        winner.policy,
+        Some(format!("racer-{winner_index}-policy")),
+        "the surviving row's policy must come from the same racer as its url, not a \
+         corrupted mix of two different racers' writes: {winner:?}"
+    );
+    assert_eq!(
+        winner.headers.get("x-racer"),
+        Some(&format!("racer-{winner_index}")),
+        "the surviving row's headers must come from the same racer as its url, not a \
+         corrupted mix of two different racers' writes: {winner:?}"
     );
 }
 
@@ -506,7 +654,13 @@ pub async fn concurrent_upserts_of_one_scope_yield_one_row_and_one_winner(
 /// `url`/`headers`, the same way the registry stores one (see
 /// `synapse_mcp::registry::McpRegistry::register_scoped`) — round-trips as
 /// `Some(registration)` with `visibility == Visibility::Shadowed`, distinct
-/// from the `None` a genuinely unregistered `(scope, name)` returns.
+/// from the `None` a genuinely unregistered `(scope, name)` returns. Also
+/// proves the tombstone survives `list_for_scope`: a backend that filters
+/// its list query to `WHERE visibility = 'visible'` — a very natural thing
+/// to write when "shadowed" reads like "hidden" — would pass `get` alone
+/// while silently dropping every shadow from any admin or replica path that
+/// enumerates a scope, resurrecting exactly the registrations a tombstone
+/// exists to suppress.
 pub async fn a_shadowed_visibility_round_trips_distinctly_from_an_absent_row(
     store: Arc<dyn RegistrationStore>,
 ) {
@@ -535,6 +689,18 @@ pub async fn a_shadowed_visibility_round_trips_distinctly_from_an_absent_row(
         fetched.visibility,
         Visibility::Shadowed,
         "the tombstone's visibility must round-trip"
+    );
+
+    let listing = store
+        .list_for_scope(&scope, 100, None)
+        .await
+        .expect("list_for_scope must succeed with a tombstone present");
+    assert!(
+        listing
+            .iter()
+            .any(|r| r.name == tombstoned_name && r.visibility == Visibility::Shadowed),
+        "list_for_scope must surface a Shadowed tombstone, not filter it out of the result: \
+         {listing:?}"
     );
 
     let absent = store
