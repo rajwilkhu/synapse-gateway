@@ -541,6 +541,133 @@ async fn a_tenant_delete_tombstones_rather_than_unmasking_a_fleet_row() {
     );
 }
 
+/// The whole register-then-delete sequence, end to end over HTTP, because
+/// its security-relevant consequence is only visible in the composition.
+///
+/// `DELETE` on its own cannot mask a fleet seed — a caller that never
+/// registered the name gets a `404` (`DeregisterOutcome::NotRegistered`) and
+/// nothing is written. But `POST` then `DELETE` *can*: the `POST` creates a
+/// row at the tenant's own scope, and the `DELETE` converts that row into a
+/// `Visibility::Shadowed` tombstone, which terminates the ancestor walk
+/// (workspace → tenant → fleet) instead of falling through. The tenant
+/// therefore ends up seeing **no** `github` at all, with the fleet row still
+/// sitting there untouched.
+///
+/// That is the intended behaviour, not a leak: restoring the fleet seed when
+/// a tenant removes its own row would silently route that tenant's traffic
+/// to a differently credentialed upstream — the exact failure
+/// `deregister_scoped`'s tombstone exists to prevent. What it is not is
+/// obvious, and until now it was pinned only by *composing* two separate
+/// tests ("DELETE writes a `Shadowed` row" and "a `Shadowed` row masks a
+/// fleet row"), which is precisely the coverage shape that has failed
+/// repeatedly on this branch. This test drives all four steps through the
+/// HTTP surface a tenant actually uses.
+#[tokio::test]
+async fn a_tenants_delete_of_its_own_row_blocks_inheritance_rather_than_restoring_the_fleet_seed() {
+    let registry = Arc::new(McpRegistry::new());
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://github.fleet.internal/mcp",
+    )
+    .await;
+    let app = build_app(registry);
+    let tenant_a = [("x-synapse-tenant", "tenant-a")];
+    let tenant_b = [("x-synapse-tenant", "tenant-b")];
+
+    // 1. The fleet seed is inherited by the tenant.
+    let (status, bytes) = get_server(&app, &tenant_a, "github").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        json_body(&bytes)["url"],
+        json!("https://github.fleet.internal/mcp"),
+        "step 1: the tenant starts out inheriting the fleet seed"
+    );
+
+    // 2. The tenant registers its own `github`, which shadows the seed.
+    let (status, bytes) = post_server(
+        &app,
+        &tenant_a,
+        &json!({ "name": "github", "url": "https://github.a.internal/mcp" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let (status, bytes) = get_server(&app, &tenant_a, "github").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        json_body(&bytes)["url"],
+        json!("https://github.a.internal/mcp"),
+        "step 2: the tenant's own row must win over the fleet seed"
+    );
+
+    // 3. The tenant deletes its own row.
+    let (status, bytes) = delete_server(&app, &tenant_a, "github").await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    // 4a. Inheritance is blocked, not restored: the tenant now sees no
+    // `github` at all — neither through the singular GET nor the catalog.
+    let (status, bytes) = get_server(&app, &tenant_a, "github").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "step 4a: the fleet seed must NOT reappear once the tenant's own row \
+         is tombstoned; got {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains("github.fleet.internal"),
+        "step 4a: nor may the masked seed leak through the 404 body"
+    );
+    let (status, bytes) = request(&app, "GET", "/mcp/servers", &tenant_a, None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        json_body(&bytes)["servers"],
+        json!([]),
+        "step 4a: the catalog must agree with the singular GET"
+    );
+
+    // 4b. The block is scoped to the one tenant: a second tenant, which
+    // never registered or deleted anything, still inherits the fleet seed.
+    let (status, bytes) = get_server(&app, &tenant_b, "github").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        json_body(&bytes)["url"],
+        json!("https://github.fleet.internal/mcp"),
+        "step 4b: tenant-a's tombstone must not blind tenant-b"
+    );
+}
+
 /// RBAC and scope compose on this surface the same way Task 9 documented
 /// them composing on the catalog: a server the caller's `AccessPolicy`
 /// denies is not merely unusable, it is invisible — and invisible through
