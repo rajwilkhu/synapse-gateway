@@ -31,15 +31,13 @@
 //! `lease_expires_at <= ?` trick, applied here on the Postgres side instead
 //! of only the SQLite one.
 //!
-//! The conversion helpers below (`scope_part_to_col`, `col_to_scope_part`,
+//! The conversion helpers (`scope_part_to_col`, `col_to_scope_part`,
 //! `to_text`, `parse_ts`, `visibility_to_str`/`_from_str`,
-//! `source_to_str`/`_from_str`, `db_err`) duplicate `sqlite.rs`'s
-//! byte-for-byte rather than being hoisted into this module's parent: this
-//! task's brief does not list `sqlite.rs` as a file to modify, and that
-//! backend is already reviewed and proven by the conformance suite exactly
-//! as it stands. The duplication is the same shape `tasks/sqlite.rs` and
-//! `tasks/postgres.rs` avoid by sharing helpers through `tasks/mod.rs` — a
-//! refactor available here too, just out of this task's scope.
+//! `source_to_str`/`_from_str`, `db_err`) that this backend shares
+//! byte-for-byte with `sqlite.rs` now live in `super` (`registry/mod.rs`),
+//! the same way `tasks/mod.rs` shares `tasks/sqlite.rs`'s and
+//! `tasks/postgres.rs`'s helpers — hoisted by Task 7, which also gave
+//! `list_all` (below) to both backends.
 //!
 //! `upsert` is a single `INSERT ... ON CONFLICT (tenant, workspace, name) DO
 //! UPDATE` statement, the same reasoning as the SQLite backend's: the
@@ -51,12 +49,12 @@
 //! `tasks::postgres::PostgresTaskStore`) means that proof actually exercises
 //! cross-connection contention, not just cooperative interleaving.
 //!
-//! `get`/`list_for_scope` carry no `visibility` predicate, and there is no
-//! secondary index beyond the schema's own primary key — both decisions are
-//! inherited unchanged from the shared schema; see the migration file's own
-//! comment for the reasoning (SQLite's totality argument applies to Postgres
-//! even more directly, since Postgres implies `NOT NULL` on every
-//! `PRIMARY KEY` column).
+//! `get`/`list_for_scope`/`list_all` carry no `visibility` predicate, and
+//! there is no secondary index beyond the schema's own primary key — both
+//! decisions are inherited unchanged from the shared schema; see the
+//! migration file's own comment for the reasoning (SQLite's totality
+//! argument applies to Postgres even more directly, since Postgres implies
+//! `NOT NULL` on every `PRIMARY KEY` column).
 //!
 //! Unproven by CI: the conformance run below is `#[ignore]`-gated on
 //! `SYNAPSE_TEST_POSTGRES_DSN`, exactly like `tasks-postgres`'s, because CI
@@ -64,77 +62,18 @@
 //! against a live database locally.
 
 use async_trait::async_trait;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 
 use synapse_registration_store::{
-    McpScope, RegistrationSource, RegistrationStore, RegistrationStoreError, ScopedRegistration,
-    Visibility,
+    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration,
 };
 
-fn db_err(e: sqlx::Error) -> RegistrationStoreError {
-    RegistrationStoreError::Backend(e.to_string())
-}
-
-fn to_text(ts: DateTime<Utc>) -> String {
-    ts.to_rfc3339_opts(SecondsFormat::Nanos, true)
-}
-
-fn parse_ts(s: &str) -> Result<DateTime<Utc>, RegistrationStoreError> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| RegistrationStoreError::Backend(format!("invalid timestamp {s:?}: {e}")))
-}
-
-/// Maps an absent scope component (`None`) to the `''` sentinel the shared
-/// schema stores, and a present one to its own borrowed content. See the
-/// migration file's comment for why `''`, not SQL `NULL` — doubly so here,
-/// since Postgres implies `NOT NULL` on every `PRIMARY KEY` column, so a
-/// nullable scope component could not even participate in this table's key.
-fn scope_part_to_col(part: &Option<String>) -> &str {
-    part.as_deref().unwrap_or("")
-}
-
-/// The inverse of [`scope_part_to_col`]: collapses the stored `''` sentinel
-/// back to `None`.
-fn col_to_scope_part(col: String) -> Option<String> {
-    Some(col).filter(|c| !c.is_empty())
-}
-
-fn visibility_to_str(visibility: &Visibility) -> &'static str {
-    match visibility {
-        Visibility::Visible => "visible",
-        Visibility::Shadowed => "shadowed",
-    }
-}
-
-fn visibility_from_str(s: &str) -> Result<Visibility, RegistrationStoreError> {
-    match s {
-        "visible" => Ok(Visibility::Visible),
-        "shadowed" => Ok(Visibility::Shadowed),
-        other => Err(RegistrationStoreError::Backend(format!(
-            "unknown visibility {other:?}"
-        ))),
-    }
-}
-
-fn source_to_str(source: &RegistrationSource) -> &'static str {
-    match source {
-        RegistrationSource::Runtime => "runtime",
-        RegistrationSource::Declarative => "declarative",
-    }
-}
-
-fn source_from_str(s: &str) -> Result<RegistrationSource, RegistrationStoreError> {
-    match s {
-        "runtime" => Ok(RegistrationSource::Runtime),
-        "declarative" => Ok(RegistrationSource::Declarative),
-        other => Err(RegistrationStoreError::Backend(format!(
-            "unknown registration source {other:?}"
-        ))),
-    }
-}
+use super::{
+    col_to_scope_part, db_err, parse_ts, scope_part_to_col, source_from_str, source_to_str,
+    to_text, visibility_from_str, visibility_to_str,
+};
 
 fn row_to_registration(row: &PgRow) -> Result<ScopedRegistration, RegistrationStoreError> {
     let tenant_col: String = row.try_get("tenant").map_err(db_err)?;
@@ -326,5 +265,13 @@ impl RegistrationStore for PostgresRegistrationStore {
         .await
         .map_err(db_err)?;
         Ok(result.rows_affected())
+    }
+
+    async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+        let rows = sqlx::query("SELECT * FROM mcp_registrations ORDER BY tenant, workspace, name")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(row_to_registration).collect()
     }
 }

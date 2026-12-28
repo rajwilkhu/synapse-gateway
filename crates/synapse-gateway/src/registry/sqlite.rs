@@ -28,85 +28,34 @@
 //!   comment for why one index on `(tenant, workspace, name)` already
 //!   serves both `get` and `list_for_scope`.
 //!
-//! `get`/`list_for_scope` both read with a bare `SELECT *` and no
+//! `get`/`list_for_scope`/`list_all` all read with a bare `SELECT *` and no
 //! `visibility` filter: a `Visibility::Shadowed` tombstone is a present row
-//! like any other, and filtering it out of either query would resurrect
-//! exactly what the tombstone exists to suppress.
+//! like any other, and filtering it out of any of them would resurrect
+//! exactly what the tombstone exists to suppress. `list_all` orders by the
+//! primary key's own columns (`tenant, workspace, name`), so it is served by
+//! that same index without a separate sort pass, same as `list_for_scope`.
+//!
+//! The conversion helpers this backend shares byte-for-byte with
+//! `postgres.rs` (`scope_part_to_col`, `col_to_scope_part`, `to_text`,
+//! `parse_ts`, `visibility_to_str`/`_from_str`, `source_to_str`/`_from_str`,
+//! `db_err`) live in `super` (`registry/mod.rs`), not duplicated here — see
+//! that module's own doc for why.
 
 use std::str::FromStr;
 
 use async_trait::async_trait;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
 use synapse_registration_store::{
-    McpScope, RegistrationSource, RegistrationStore, RegistrationStoreError, ScopedRegistration,
-    Visibility,
+    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration,
 };
 
-fn db_err(e: sqlx::Error) -> RegistrationStoreError {
-    RegistrationStoreError::Backend(e.to_string())
-}
-
-fn to_text(ts: DateTime<Utc>) -> String {
-    ts.to_rfc3339_opts(SecondsFormat::Nanos, true)
-}
-
-fn parse_ts(s: &str) -> Result<DateTime<Utc>, RegistrationStoreError> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|e| RegistrationStoreError::Backend(format!("invalid timestamp {s:?}: {e}")))
-}
-
-/// Maps an absent scope component (`None`) to the `''` sentinel the schema
-/// stores, and a present one to its own borrowed content. See the migration
-/// file's comment for why `''`, not SQL `NULL`.
-fn scope_part_to_col(part: &Option<String>) -> &str {
-    part.as_deref().unwrap_or("")
-}
-
-/// The inverse of [`scope_part_to_col`]: collapses the stored `''` sentinel
-/// back to `None`. `Some(String::new())` and `None` are therefore
-/// indistinguishable after a round trip through this backend — a decision
-/// documented in the migration file, not an oversight.
-fn col_to_scope_part(col: String) -> Option<String> {
-    Some(col).filter(|c| !c.is_empty())
-}
-
-fn visibility_to_str(visibility: &Visibility) -> &'static str {
-    match visibility {
-        Visibility::Visible => "visible",
-        Visibility::Shadowed => "shadowed",
-    }
-}
-
-fn visibility_from_str(s: &str) -> Result<Visibility, RegistrationStoreError> {
-    match s {
-        "visible" => Ok(Visibility::Visible),
-        "shadowed" => Ok(Visibility::Shadowed),
-        other => Err(RegistrationStoreError::Backend(format!(
-            "unknown visibility {other:?}"
-        ))),
-    }
-}
-
-fn source_to_str(source: &RegistrationSource) -> &'static str {
-    match source {
-        RegistrationSource::Runtime => "runtime",
-        RegistrationSource::Declarative => "declarative",
-    }
-}
-
-fn source_from_str(s: &str) -> Result<RegistrationSource, RegistrationStoreError> {
-    match s {
-        "runtime" => Ok(RegistrationSource::Runtime),
-        "declarative" => Ok(RegistrationSource::Declarative),
-        other => Err(RegistrationStoreError::Backend(format!(
-            "unknown registration source {other:?}"
-        ))),
-    }
-}
+use super::{
+    col_to_scope_part, db_err, parse_ts, scope_part_to_col, source_from_str, source_to_str,
+    to_text, visibility_from_str, visibility_to_str,
+};
 
 fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, RegistrationStoreError> {
     let tenant_col: String = row.try_get("tenant").map_err(db_err)?;
@@ -301,5 +250,13 @@ impl RegistrationStore for SqliteRegistrationStore {
         .await
         .map_err(db_err)?;
         Ok(result.rows_affected())
+    }
+
+    async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+        let rows = sqlx::query("SELECT * FROM mcp_registrations ORDER BY tenant, workspace, name")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        rows.iter().map(row_to_registration).collect()
     }
 }

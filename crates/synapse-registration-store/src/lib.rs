@@ -125,4 +125,20 @@ pub trait RegistrationStore: Send + Sync {
     ///
     /// Returns the number of rows removed.
     async fn delete_expired(&self, now: DateTime<Utc>) -> Result<u64, RegistrationStoreError>;
+
+    /// List every row in the store, at every scope — the one deliberately
+    /// unscoped *read*, mirroring [`RegistrationStore::delete_expired`]'s
+    /// own unscoped *write*. Every other read on this trait is scope-exact
+    /// by design (see this trait's own doc); this method exists only
+    /// because `synapse_mcp::registry::McpRegistry::hydrate` must load
+    /// every persisted row back into memory at boot, across every tenant
+    /// and workspace a fresh process — or a second replica — has never
+    /// seen before, not just a scope a caller already knows to ask about.
+    ///
+    /// Ordering is unspecified beyond being stable for a given backend
+    /// (the in-tree backends sort ascending by `(tenant, workspace,
+    /// name)`). There is no keyset cursor: hydration reads the whole table
+    /// once at boot rather than paging through it the way an
+    /// admin-facing listing (`list_for_scope`) must.
+    async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError>;
 }

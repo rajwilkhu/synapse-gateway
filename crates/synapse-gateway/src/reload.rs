@@ -239,17 +239,27 @@ impl ReloadCoordinator {
             overlay,
             uhp_runner,
             None,
+            None,
         )
         .await
     }
 
     /// Like [`Self::bootstrap_with_uhp_runner`], attaching an OpenTelemetry
-    /// [`crate::trace_ctx::GatewayTracer`] and an optional A2A durable task
-    /// broker (spec §5.2). `task_broker` is connected once, at boot, and
-    /// lives on the one persistent [`Gateway`] this constructs — `reload()`
-    /// only ever swaps that `Gateway`'s [`GatewaySnapshot`], never rebuilds
-    /// the `Gateway` itself, so the broker (and the store connection behind
-    /// it) survives every config reload untouched.
+    /// [`crate::trace_ctx::GatewayTracer`], an optional A2A durable task
+    /// broker (spec §5.2), and an optional MCP `RegistrationStore` (Task
+    /// 7). `task_broker` is connected once, at boot, and lives on the one
+    /// persistent [`Gateway`] this constructs — `reload()` only ever swaps
+    /// that `Gateway`'s [`GatewaySnapshot`], never rebuilds the `Gateway`
+    /// itself, so the broker (and the store connection behind it) survives
+    /// every config reload untouched. `registry_store`, when `Some`, is
+    /// attached to the one persistent [`synapse_mcp::McpRegistry`] the same
+    /// way — via [`synapse_mcp::McpRegistry::with_store`] — so that registry
+    /// write-throughs every registration made through it for the life of
+    /// the process; `main.rs` still owns calling
+    /// [`synapse_mcp::McpRegistry::hydrate`] once this constructor returns,
+    /// since hydration failing is a boot-time decision the caller makes,
+    /// not this constructor's to make silently.
+    #[allow(clippy::too_many_arguments)]
     pub async fn bootstrap_with_tracer(
         config: Config,
         ledger: LedgerHandle,
@@ -258,6 +268,7 @@ impl ReloadCoordinator {
         overlay: Option<Arc<dyn OverlaySource>>,
         uhp_runner: Option<Arc<dyn crate::harness_planner::UhpRunner>>,
         task_broker: Option<Arc<crate::tasks::machine::TaskBroker>>,
+        registry_store: Option<Arc<dyn synapse_registration_store::RegistrationStore>>,
     ) -> anyhow::Result<Arc<Self>> {
         let seed_http_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -359,7 +370,10 @@ impl ReloadCoordinator {
         let a2a_registry = Arc::new(synapse_a2a::A2aRegistry::new());
         a2a_registry.reconcile_declarative(a2a_registrations);
 
-        let mcp_registry = Arc::new(synapse_mcp::McpRegistry::new());
+        let mcp_registry = Arc::new(match registry_store {
+            Some(store) => synapse_mcp::McpRegistry::with_store(store),
+            None => synapse_mcp::McpRegistry::new(),
+        });
         mcp_registry.reconcile_declarative(mcp_registrations);
 
         let snap = gateway.snapshot();

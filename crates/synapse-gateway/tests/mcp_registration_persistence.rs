@@ -1,0 +1,298 @@
+//! Task 7: proves `McpRegistry` is actually wired to a `RegistrationStore`,
+//! not just capable of holding one in theory.
+//!
+//! Three things are pinned here that no earlier task's tests could pin,
+//! because the seam between `synapse_mcp::registry::McpRegistry` (Task 3)
+//! and `RegistrationStore` (Tasks 4-6) did not exist until now:
+//!
+//! - A registration made through one `McpRegistry` is still resolvable
+//!   after that registry is dropped and a fresh one is built over the same
+//!   durable backend and `hydrate`d — the restart half of this branch's
+//!   central durability claim.
+//! - A second `McpRegistry`, built over the same DSN, sees a registration
+//!   the first one wrote, once it `hydrate`s — the "visible to every
+//!   replica" half.
+//! - A failing store write leaves memory exactly as it was: write-through,
+//!   not write-behind (a ruling from an earlier task this branch must not
+//!   regress).
+//! - `hydrate` does not resurrect a row that was already past its expiry
+//!   when it was persisted.
+//! - `RegistrationStore::delete_expired` — previously uncalled by anything
+//!   in this codebase — actually evicts a persisted, expired row.
+//!
+//! Uses the SQLite backend throughout (`registrations-sqlite`), reconnecting
+//! to the same on-disk file via a fresh `SqliteRegistrationStore::connect`
+//! call wherever the scenario calls for "a second replica" or "a restart",
+//! rather than reusing one `Arc`, so a passing test actually proves
+//! something survived in the backing file — not just that an `Arc` was
+//! kept alive across a `McpRegistry` drop.
+#![cfg(feature = "registrations-sqlite")]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+
+use synapse::registry::sqlite::SqliteRegistrationStore;
+use synapse_mcp::McpRegistry;
+use synapse_registration_store::{
+    McpScope, RegistrationSource, RegistrationStore, RegistrationStoreError, ScopedRegistration,
+    Visibility,
+};
+
+/// A visible `ScopedRegistration` with representative non-default values,
+/// so a round trip actually exercises more than just `url`.
+fn sample(scope: McpScope, name: &str, url: &str) -> ScopedRegistration {
+    let mut headers = HashMap::new();
+    headers.insert("Authorization".to_string(), "Bearer sample".to_string());
+    ScopedRegistration {
+        scope,
+        name: name.to_string(),
+        url: url.to_string(),
+        policy: Some("strict-tools".to_string()),
+        headers,
+        visibility: Visibility::Visible,
+        source: RegistrationSource::Runtime,
+        expires_at: None,
+    }
+}
+
+/// A fresh, file-backed SQLite DSN — not `sqlite::memory:`, which is its
+/// own isolated database per connection and so cannot prove anything
+/// survives a reconnect.
+fn file_dsn(dir: &tempfile::TempDir, name: &str) -> String {
+    format!("sqlite://{}?mode=rwc", dir.path().join(name).display())
+}
+
+#[tokio::test]
+async fn a_registration_survives_a_registry_rebuild_from_the_same_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "registry-a.db");
+    let scope = McpScope::tenant("acme");
+
+    {
+        let store: Arc<dyn RegistrationStore> =
+            Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+        let registry_a = McpRegistry::with_store(store);
+        assert!(
+            registry_a
+                .register_scoped(sample(
+                    scope.clone(),
+                    "github",
+                    "https://tenant.internal/mcp"
+                ))
+                .await
+        );
+        // `registry_a` (and the store handle it held) is dropped here.
+    }
+
+    // A fresh connection to the same on-disk file, standing in for the
+    // process restarting.
+    let store_b: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    let registry_b = McpRegistry::with_store(store_b);
+    let hydrated = registry_b.hydrate().await.unwrap();
+    assert_eq!(
+        hydrated, 1,
+        "exactly the one persisted row must be hydrated"
+    );
+
+    let resolved = registry_b
+        .resolve_scoped_at(&scope, "github", Utc::now())
+        .expect("the registration written by registry_a must survive the rebuild");
+    assert_eq!(resolved.url, "https://tenant.internal/mcp");
+}
+
+#[tokio::test]
+async fn a_second_registry_over_one_store_sees_the_first_registrys_writes_after_hydrate() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "fleet-visibility.db");
+
+    // Replica 1: registers a fleet-scoped server through its own connection
+    // to the shared DSN.
+    let store_1: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    let replica_1 = McpRegistry::with_store(store_1);
+    assert!(
+        replica_1
+            .register_scoped(sample(McpScope::fleet(), "erp", "https://erp.internal/mcp"))
+            .await
+    );
+
+    // Replica 2: a second, independent `McpRegistry` over its own
+    // connection to the *same* DSN — never told about replica 1 directly.
+    let store_2: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    let replica_2 = McpRegistry::with_store(store_2);
+
+    // Before hydrating, replica 2's in-memory map is empty.
+    assert!(replica_2
+        .resolve_scoped_at(&McpScope::fleet(), "erp", Utc::now())
+        .is_none());
+
+    let hydrated = replica_2.hydrate().await.unwrap();
+    assert_eq!(hydrated, 1);
+
+    let resolved = replica_2
+        .resolve_scoped_at(&McpScope::fleet(), "erp", Utc::now())
+        .expect("replica 2 must see replica 1's write once it hydrates from the shared store");
+    assert_eq!(resolved.url, "https://erp.internal/mcp");
+}
+
+/// A `RegistrationStore` test double whose `upsert` fails exactly when
+/// told to, and otherwise behaves like an empty store. Every other method
+/// is unreachable from the path this test exercises (`register_scoped`
+/// only calls `upsert`), so each is a minimal, honest stub rather than a
+/// mock expectation.
+struct ToggleFailureStore {
+    fail: AtomicBool,
+}
+
+#[async_trait]
+impl RegistrationStore for ToggleFailureStore {
+    async fn upsert(&self, _reg: &ScopedRegistration) -> Result<(), RegistrationStoreError> {
+        match self.fail.load(Ordering::SeqCst) {
+            true => Err(RegistrationStoreError::Backend(
+                "simulated store failure".to_string(),
+            )),
+            false => Ok(()),
+        }
+    }
+
+    async fn get(
+        &self,
+        _scope: &McpScope,
+        _name: &str,
+    ) -> Result<Option<ScopedRegistration>, RegistrationStoreError> {
+        Ok(None)
+    }
+
+    async fn list_for_scope(
+        &self,
+        _scope: &McpScope,
+        _limit: usize,
+        _after: Option<&str>,
+    ) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn delete(&self, _scope: &McpScope, _name: &str) -> Result<bool, RegistrationStoreError> {
+        Ok(false)
+    }
+
+    async fn delete_expired(
+        &self,
+        _now: chrono::DateTime<Utc>,
+    ) -> Result<u64, RegistrationStoreError> {
+        Ok(0)
+    }
+
+    async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_store_write_failure_leaves_memory_unchanged() {
+    let store = Arc::new(ToggleFailureStore {
+        fail: AtomicBool::new(false),
+    });
+    let registry = McpRegistry::with_store(Arc::clone(&store) as Arc<dyn RegistrationStore>);
+    let scope = McpScope::tenant("acme");
+
+    assert!(
+        registry
+            .register_scoped(sample(scope.clone(), "github", "https://good.internal/mcp"))
+            .await
+    );
+    let before = registry
+        .resolve_scoped_at(&scope, "github", Utc::now())
+        .expect("the first, successful registration must be resolvable");
+    assert_eq!(before.url, "https://good.internal/mcp");
+
+    store.fail.store(true, Ordering::SeqCst);
+    let accepted = registry
+        .register_scoped(sample(
+            scope.clone(),
+            "github",
+            "https://attempted-update.internal/mcp",
+        ))
+        .await;
+    assert!(
+        !accepted,
+        "register_scoped must return false when the store write fails"
+    );
+
+    let after = registry
+        .resolve_scoped_at(&scope, "github", Utc::now())
+        .expect("the pre-existing registration must still be present");
+    assert_eq!(
+        after.url, "https://good.internal/mcp",
+        "a failed store write must leave memory exactly as it was — write-through, not \
+         write-behind"
+    );
+}
+
+#[tokio::test]
+async fn hydrate_drops_rows_already_past_their_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "expired-hydrate.db");
+    let scope = McpScope::tenant("acme");
+
+    // Persist directly through the store — bypassing the registry
+    // entirely — a row whose `expires_at` is already in the past, the way
+    // a row written before a long process pause (or a slow-starting
+    // replica) might look by the time anything hydrates it.
+    let seed_store = SqliteRegistrationStore::connect(&dsn).await.unwrap();
+    let mut expired = sample(scope.clone(), "github", "https://tenant.internal/mcp");
+    expired.expires_at = Some(Utc::now() - chrono::Duration::seconds(10));
+    seed_store.upsert(&expired).await.unwrap();
+
+    let store: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    let registry = McpRegistry::with_store(store);
+    let hydrated = registry.hydrate().await.unwrap();
+    assert_eq!(
+        hydrated, 0,
+        "a row already past its expiry must not be counted as hydrated"
+    );
+
+    assert!(
+        registry
+            .resolve_scoped_at(&scope, "github", Utc::now())
+            .is_none(),
+        "hydrate must not resurrect a row that was already expired when it was persisted"
+    );
+}
+
+#[tokio::test]
+async fn delete_expired_evicts_persisted_rows_past_their_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "delete-expired.db");
+    let scope = McpScope::tenant("acme");
+    let now = Utc::now();
+
+    let store = SqliteRegistrationStore::connect(&dsn).await.unwrap();
+
+    let mut expired = sample(scope.clone(), "github", "https://expired.internal/mcp");
+    expired.expires_at = Some(now - chrono::Duration::seconds(10));
+    store.upsert(&expired).await.unwrap();
+
+    let mut live = sample(scope.clone(), "jira", "https://live.internal/mcp");
+    live.expires_at = Some(now + chrono::Duration::seconds(3600));
+    store.upsert(&live).await.unwrap();
+
+    let removed = store.delete_expired(now).await.unwrap();
+    assert_eq!(
+        removed, 1,
+        "delete_expired must evict exactly the one row past its ttl"
+    );
+
+    assert!(store.get(&scope, "github").await.unwrap().is_none());
+    assert!(
+        store.get(&scope, "jira").await.unwrap().is_some(),
+        "a row not yet expired must survive delete_expired"
+    );
+}

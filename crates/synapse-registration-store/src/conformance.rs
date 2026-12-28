@@ -28,6 +28,14 @@
 //! ever reach. A backend that skipped this check would pass all nine pinned cases
 //! and still be wrong.
 //!
+//! A twelfth case, `list_all_returns_every_row_at_every_scope`, was added for
+//! Task 7 (`synapse_mcp::registry::McpRegistry::hydrate`), which needs to
+//! load every persisted row back into memory at boot without being told in
+//! advance which tenants or workspaces exist — something no other method on
+//! this trait can answer, since every other read is deliberately
+//! scope-exact. `list_all` is this trait's one unscoped read, added
+//! alongside the already-unscoped `delete_expired`.
+//!
 //! An eleventh case, `upsert_rejects_an_empty_string_tenant_or_workspace_component`,
 //! was added after review of Task 5's SQLite backend found it passing all ten
 //! cases above while still letting an empty-string `tenant`/`workspace` through
@@ -728,6 +736,85 @@ pub async fn a_shadowed_visibility_round_trips_distinctly_from_an_absent_row(
     );
 }
 
+// --- `list_all`: the one unscoped read, across every scope. ---
+
+/// `list_all` returns every row in the store regardless of scope —
+/// fleet, tenant, and workspace rows all in one result — including a
+/// `Visibility::Shadowed` tombstone, the same way `list_for_scope` must
+/// never filter one out. A scope this case never queries directly (no
+/// `get`/`list_for_scope` call names it) still must come back, since
+/// `list_all`'s entire reason to exist is answering for scopes the caller
+/// does not already know about.
+pub async fn list_all_returns_every_row_at_every_scope(store: Arc<dyn RegistrationStore>) {
+    let fleet = McpScope::fleet();
+    let tenant = McpScope::tenant("conformance-list-all-tenant");
+    let workspace = McpScope::workspace(
+        "conformance-list-all-tenant",
+        "conformance-list-all-workspace",
+    );
+
+    store
+        .upsert(&sample_registration(
+            fleet.clone(),
+            "list-all-fleet",
+            "https://list-all-fleet.internal/mcp",
+        ))
+        .await
+        .expect("upsert fleet");
+    store
+        .upsert(&sample_registration(
+            tenant.clone(),
+            "list-all-tenant",
+            "https://list-all-tenant.internal/mcp",
+        ))
+        .await
+        .expect("upsert tenant");
+    store
+        .upsert(&sample_registration(
+            workspace.clone(),
+            "list-all-workspace",
+            "https://list-all-workspace.internal/mcp",
+        ))
+        .await
+        .expect("upsert workspace");
+
+    let tombstone = ScopedRegistration {
+        scope: tenant.clone(),
+        name: "list-all-tombstone".to_string(),
+        url: String::new(),
+        policy: None,
+        headers: HashMap::new(),
+        visibility: Visibility::Shadowed,
+        source: RegistrationSource::Runtime,
+        expires_at: None,
+    };
+    store.upsert(&tombstone).await.expect("upsert tombstone");
+
+    let rows = store.list_all().await.expect("list_all");
+    let found =
+        |scope: &McpScope, name: &str| rows.iter().any(|r| r.scope == *scope && r.name == name);
+
+    assert!(
+        found(&fleet, "list-all-fleet"),
+        "list_all must surface the fleet's own row: {rows:?}"
+    );
+    assert!(
+        found(&tenant, "list-all-tenant"),
+        "list_all must surface a tenant-scoped row the caller never asked about by name: \
+         {rows:?}"
+    );
+    assert!(
+        found(&workspace, "list-all-workspace"),
+        "list_all must surface a workspace-scoped row too: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.scope == tenant
+            && r.name == "list-all-tombstone"
+            && r.visibility == Visibility::Shadowed),
+        "list_all must surface a Shadowed tombstone, not filter it out: {rows:?}"
+    );
+}
+
 // --- `upsert`: the invalid scope is rejected, not persisted. ---
 
 /// `upsert` refuses a scope with a workspace but no tenant —
@@ -908,5 +995,6 @@ pub async fn run_conformance_suite(store: Arc<dyn RegistrationStore>) {
     concurrent_upserts_of_one_scope_yield_one_row_and_one_winner(Arc::clone(&store)).await;
     a_shadowed_visibility_round_trips_distinctly_from_an_absent_row(Arc::clone(&store)).await;
     upsert_rejects_a_scope_with_workspace_but_no_tenant(Arc::clone(&store)).await;
-    upsert_rejects_an_empty_string_tenant_or_workspace_component(store).await;
+    upsert_rejects_an_empty_string_tenant_or_workspace_component(Arc::clone(&store)).await;
+    list_all_returns_every_row_at_every_scope(store).await;
 }

@@ -111,4 +111,17 @@ impl RegistrationStore for MemoryRegistrationStore {
         registrations.retain(|_, reg| !reg.expires_at.is_some_and(|expires_at| expires_at <= now));
         Ok((before - registrations.len()) as u64)
     }
+
+    async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+        let mut rows: Vec<ScopedRegistration> =
+            self.registrations.read().values().cloned().collect();
+        rows.sort_by(|a, b| {
+            (&a.scope.tenant, &a.scope.workspace, &a.name).cmp(&(
+                &b.scope.tenant,
+                &b.scope.workspace,
+                &b.name,
+            ))
+        });
+        Ok(rows)
+    }
 }

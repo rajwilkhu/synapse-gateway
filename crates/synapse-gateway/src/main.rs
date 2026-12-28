@@ -116,6 +116,18 @@ async fn main() -> Result<()> {
             "A2A task store connected"
         );
     }
+    // Task 7: an optional durable MCP registration store. Read directly
+    // from the process environment (`SYNAPSE_REGISTRY_BACKEND`/
+    // `SYNAPSE_REGISTRY_DSN`), not through `Config` — see
+    // `synapse::registry`'s module doc for why a `Config` field is left to
+    // a later task. Unset (the default): `registry_store` is `None`,
+    // `ReloadCoordinator::bootstrap_with_tracer` builds `McpRegistry::new()`
+    // exactly as before, and `hydrate` below is a no-op — zero behavioural
+    // change, the same guarantee `TasksMode::Disabled` gives the task store.
+    let registry_store = synapse::registry::connect_store_from_env(&env)
+        .await
+        .context("initializing MCP registration store")?;
+
     // Task 9: wire push-notification delivery into the one choke point every
     // transition path goes through (`TaskBroker::apply`), so any later
     // dispatch worker inherits this for free. Delivery needs the STS signer
@@ -187,9 +199,32 @@ async fn main() -> Result<()> {
         overlay,
         None,
         task_broker,
+        registry_store.clone(),
     )
     .await
     .context("bootstrapping gateway configuration")?;
+
+    // Task 7: load every row `registry_store` already holds into the
+    // now-constructed `McpRegistry` before this process serves a single
+    // request — the restart half of "registrations survive a restart and
+    // are visible to every replica". A no-op (`Ok(0)`) when
+    // `registry_store` is `None`. Hydration failing (a reachable store that
+    // errors mid-read) fails boot outright, the same treatment
+    // `tasks::connect_store`'s own connect failure gets: a process that
+    // claims a durable registry but silently started with a cold,
+    // disagreeing-with-the-store cache is worse than a process that never
+    // starts.
+    let hydrated = coordinator
+        .mcp_registry()
+        .hydrate()
+        .await
+        .context("hydrating MCP registrations from the registration store")?;
+    if registry_store.is_some() {
+        tracing::info!(
+            hydrated,
+            "MCP registrations hydrated from registration store"
+        );
+    }
 
     tracing::info!(
         guardrails = ?config.guardrails_mode,
@@ -356,6 +391,22 @@ async fn main() -> Result<()> {
                 shutdown_rx.clone(),
             ));
         }
+    }
+    // Task 7: give `RegistrationStore::delete_expired` a real caller —
+    // only when a store is actually attached (`registry_store` is `None`
+    // by default, the zero-change case). `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`
+    // is read directly from the environment, same as `registry_store`
+    // itself above; defaults to 60s.
+    if let Some(store) = registry_store {
+        let sweep_interval = non_empty("SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::from_secs(60));
+        watcher_handles.push(synapse::registry::spawn_expiry_sweep(
+            store,
+            sweep_interval,
+            shutdown_rx.clone(),
+        ));
     }
 
     tracing::info!(
