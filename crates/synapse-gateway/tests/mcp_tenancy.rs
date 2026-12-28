@@ -47,6 +47,7 @@ use synapse::gateway::Gateway;
 use synapse::ledger::{InMemoryLedger, LedgerHandle, LedgerStore};
 use synapse::pricing::PricingTable;
 use synapse::providers::Catalog;
+use synapse::rbac::AccessPolicy;
 use synapse::routing::table::RouteTable;
 use synapse::server::apps_with_registries;
 use synapse_a2a::A2aRegistry;
@@ -112,6 +113,14 @@ async fn spawn_header_capturing_upstream(
 }
 
 fn build_app(mcp_registry: Arc<McpRegistry>) -> Router {
+    build_app_with_policy(mcp_registry, AccessPolicy::permissive())
+}
+
+/// Like [`build_app`], but with an explicit [`AccessPolicy`] rather than the
+/// permissive (non-enforcing) default -- used to pin how registry scope
+/// (existence) and RBAC (access) compose: both must pass, and deny wins,
+/// regardless of which gate is responsible for the denial.
+fn build_app_with_policy(mcp_registry: Arc<McpRegistry>, access_policy: AccessPolicy) -> Router {
     let routes = RouteTable::from_toml_str("[routes.\"d\"]\nlegs = []").unwrap();
     let catalog = Catalog::build(
         &HashMap::new(),
@@ -128,6 +137,7 @@ fn build_app(mcp_registry: Arc<McpRegistry>) -> Router {
             .pricing(PricingTable::default())
             .ledger(ledger)
             .default_tenant("unattributed")
+            .access_policy(access_policy)
             .build()
             .unwrap(),
     );
@@ -598,5 +608,86 @@ async fn injected_upstream_headers_follow_the_resolved_scope_not_a_sibling_scope
             .and_then(|v| v.to_str().ok()),
         Some("fleet-secret"),
         "tenant beta must fall back to the fleet row's upstream credential, never acme's"
+    );
+}
+
+/// Task 9: registry scope decides *existence*; RBAC decides *access*; both
+/// must pass; deny wins. Tenant acme registers "github" in its own scope --
+/// scope resolution would happily find it -- but RBAC denies "github"
+/// outright, and that denial wins regardless. The reverse direction is
+/// pinned by `a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it`
+/// below: neither gate is sufficient alone.
+///
+/// This hits the HTTP-boundary gate (`mcp_gateway.rs`'s
+/// `handle_mcp_http_request`, around line 453) directly with a bare
+/// `tools/list`, rather than first calling `mcp_initialize_session`: that
+/// gate runs `allows_mcp_server` unconditionally, for every method on
+/// `/mcp/{server}` including `initialize`, specifically so a denied caller
+/// cannot even allocate a session -- so a session could never be
+/// established here in the first place.
+#[tokio::test]
+async fn rbac_denial_beats_a_tenants_own_registration() {
+    let upstream = spawn_upstream().await;
+    let registry = Arc::new(McpRegistry::new());
+    assert!(
+        registry
+            .register_scoped(visible(McpScope::tenant("acme"), "github", &upstream))
+            .await
+    );
+    let policy = AccessPolicy::from_toml_str(
+        r#"
+        [[rules]]
+        name = "deny-github-everywhere"
+        effect = "deny"
+        mcp = [{ server = "github", tools = ["*"] }]
+        "#,
+    )
+    .unwrap();
+    let app = build_app_with_policy(registry, policy);
+
+    let acme_headers = [("x-synapse-tenant", "acme")];
+    let (status, resp_headers, body) = mcp_post(
+        &app,
+        "github",
+        &acme_headers,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let rpc = parse_mcp_http_payload(&resp_headers, &body);
+    assert_eq!(
+        rpc["error"]["code"], -32003,
+        "RBAC denial must win even though the tenant's own registration resolves: {rpc}"
+    );
+}
+
+/// Task 9, reverse direction: RBAC explicitly allows "github" for every
+/// caller, but tenant acme never registered it in its own scope (and no
+/// fleet-wide row exists either). RBAC's allow must not rescue a server
+/// absent from the caller's scope -- scope resolution's "not found" wins.
+#[tokio::test]
+async fn a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it() {
+    let registry = Arc::new(McpRegistry::new());
+    let policy = AccessPolicy::from_toml_str(
+        r#"
+        [[rules]]
+        name = "allow-github-everywhere"
+        effect = "allow"
+        mcp = [{ server = "github", tools = ["*"] }]
+        "#,
+    )
+    .unwrap();
+    let app = build_app_with_policy(registry, policy);
+
+    let acme_headers = [("x-synapse-tenant", "acme")];
+    let sid = mcp_initialize_session(&app, "github", &acme_headers).await;
+    let rpc = tools_list(&app, "github", &acme_headers, &sid).await;
+    assert_eq!(
+        rpc["error"]["code"], -32004,
+        "an RBAC allow must not rescue a server absent from the caller's scope: {rpc}"
     );
 }

@@ -450,6 +450,10 @@ async fn handle_mcp_http_request(
 
     // Gate server-level RBAC BEFORE touching `StreamableHttpService` / `LocalSessionManager`
     // so unauthorized callers cannot allocate sessions, open SSE streams, or enumerate servers.
+    // This is the *access* gate; scope resolution (*existence*) happens later, lazily, inside
+    // `list_tools_scoped`/`call_tool_scoped` at `tools/list`/`tools/call` time. Both gates must
+    // pass and deny wins: see `mcp_tenancy::rbac_denial_beats_a_tenants_own_registration` and
+    // `mcp_tenancy::a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it`.
     let snap = state.gateway.snapshot();
     let access_policy = &snap.access_policy;
     if access_policy.is_enforcing() && !access_policy.allows_mcp_server(&ctx, &tenant, &server) {
@@ -1216,6 +1220,14 @@ impl GatewayMcpHandler {
 
         let outcome_res: Result<ListToolsResult, (&'static str, McpError)> =
             crate::trace_ctx::with_trace_scope(mcp_scope, async {
+                // Step 1 — RBAC decides *access*, before scope resolution decides
+                // *existence* (Step 2 below, at `scope_from_ctx`/`resolve_scoped_at`).
+                // Evaluated first and unconditionally — it reads no registry state —
+                // so a caller RBAC denies gets the identical answer whether
+                // `meta.server` exists anywhere in or out of their scope: existence
+                // is never leaked to a denied caller. Both gates must pass; either
+                // failing denies. Pinned by
+                // `mcp_tenancy::rbac_denial_beats_a_tenants_own_registration`.
                 if access_policy.is_enforcing() {
                     if !access_policy.allows_mcp_server(&meta.ctx, &meta.tenant, &meta.server) {
                         self.gateway.metrics.rbac_decision("mcp", "deny");
@@ -1297,6 +1309,11 @@ impl GatewayMcpHandler {
                     }
                 }
 
+                // Step 2 — Scope resolution decides *existence*, only reached once
+                // RBAC's access check above has already passed. An RBAC allow never
+                // rescues a name absent from the caller's own scope: not-found here
+                // denies exactly as RBAC's own denial does above. Pinned by
+                // `mcp_tenancy::a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it`.
                 let scope = scope_from_ctx(&meta.ctx);
                 let Some(upstream) =
                     self.registry
@@ -1494,8 +1511,12 @@ impl GatewayMcpHandler {
 
         let outcome_res: Result<(CallToolResult, &'static str), (&'static str, McpError)> =
             crate::trace_ctx::with_trace_scope(mcp_scope, async {
-                // Step 1 — RBAC check (before `registry.get` when enforcing so unauthorized
-                // callers cannot enumerate registered vs unregistered MCP servers).
+                // Step 1 — RBAC decides *access*, before scope resolution decides
+                // *existence* (Step 2 below). Evaluated first and unconditionally —
+                // it reads no registry state — so unauthorized callers cannot
+                // enumerate registered vs unregistered MCP servers/tools. Both gates
+                // must pass; either failing denies. Pinned by
+                // `mcp_tenancy::rbac_denial_beats_a_tenants_own_registration`.
                 let access_policy = &snap.access_policy;
                 if access_policy.is_enforcing() {
                     if !access_policy.allows_mcp_tool(&meta.ctx, &meta.tenant, &meta.server, &tool)
@@ -1613,7 +1634,12 @@ impl GatewayMcpHandler {
                     }
                 }
 
-                // Step 2 — Resolve server, enforce quotas, & run Input Guardrails (`GuardLane::Mcp`).
+                // Step 2 — Scope resolution decides *existence*, only reached once
+                // RBAC's access check above has already passed. An RBAC allow never
+                // rescues a name absent from the caller's own scope: not-found here
+                // denies exactly as RBAC's own denial does above. Pinned by
+                // `mcp_tenancy::a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it`.
+                // Also enforces quotas & runs Input Guardrails (`GuardLane::Mcp`).
                 let scope = scope_from_ctx(&meta.ctx);
                 let Some(upstream) =
                     self.registry
