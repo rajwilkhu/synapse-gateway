@@ -824,21 +824,32 @@ async fn a_tool_level_rbac_denial_beats_a_resolvable_registration_on_call_tool()
         &json!({}),
     )
     .await;
+    // Assertion 1: this is what actually catches the gate at `:1545` being
+    // wrongly widened from `allows_mcp_tool` to `allows_mcp_server`. A
+    // *partial* deny leaves `allows_mcp_server("github")` true (the entire
+    // lever this fix is built on -- `rbac.rs:911-914`), so a widened gate
+    // would let `delete_repo` sail straight through RBAC and fail some
+    // other way upstream instead. Verified locally by making that
+    // substitution at the call site: the response becomes `-32601`
+    // ("tools/call", from `EchoMcpServer`'s unimplemented `call_tool`), not
+    // `-32003`, so this assertion is what fails, not assertion 2 below.
     assert_eq!(
         denied["error"]["code"], -32003,
         "a tool-level RBAC deny must win even though the registration resolves: {denied}"
     );
 
-    // Load-bearing: a *different*, non-denied tool on the same server must
-    // not return the RBAC-denial code. `EchoMcpServer` implements no
-    // `call_tool`, so this fails some other way upstream once it clears
-    // RBAC and scope resolution -- assert only that the code is not
-    // `-32003`. Without this assertion the test cannot distinguish a
-    // tool-level deny from a server-level one: it would still pass if the
-    // gate were (wrongly) widened back to `allows_mcp_server`, which denies
-    // every tool on "github", including this one. Verified locally that
-    // widening the policy's deny rule to `tools = ["*"]` makes this
-    // assertion fail (the response becomes `-32003` too), then restored.
+    // Assertion 2: a *different*, narrower mutation than the one above --
+    // an `allows_mcp_tool` whose per-tool deny incorrectly poisons sibling
+    // tools on the same server, denying "read_repo" too. `EchoMcpServer`
+    // implements no `call_tool`, so a correctly-scoped allow still fails
+    // some other way upstream once it clears RBAC and scope resolution --
+    // assert only that the code is not `-32003`.
+    //
+    // Neither assertion is reachable by widening the *policy* itself
+    // (`deny-delete-repo-tool`'s `tools` list) to `["*"]`: that also makes
+    // `allows_mcp_server` false, which denies at the HTTP boundary gate
+    // before a session even exists, so `mcp_initialize_session` above never
+    // returns and this whole test body never runs -- verified locally.
     let allowed = tools_call(&app, "github", &acme_headers, &sid, "read_repo", &json!({})).await;
     assert_ne!(
         allowed["error"]["code"],
