@@ -24,6 +24,38 @@
 //! whatever a backend's own `upsert` checks: a storeless registry has only
 //! this guard, and it must not regress just because a store now usually
 //! sits in front.
+//!
+//! The legacy, fleet-only API ([`McpRegistry::register`],
+//! [`McpRegistry::register_with_options`], [`McpRegistry::deregister`]) is
+//! implemented *in terms of* [`McpRegistry::register_scoped`]/
+//! [`McpRegistry::deregister_scoped`] at [`McpScope::fleet`], so it gets the
+//! same write-through behaviour for free — this matters in practice, not
+//! just in theory: `synapse-mcp`'s own admin router
+//! (`POST /internal/mcp/servers` → `register_with_options`,
+//! `DELETE /internal/mcp/servers/{name}` → `deregister`) is a live mutation
+//! path, and a store attached to the registry those routes share must see
+//! every write they make, or a row they delete would come back on the next
+//! `hydrate`. [`McpRegistry::reconcile_declarative`] is the one exception,
+//! deliberately: it is driven by GitOps config (a CRD or `config/mcp.toml`,
+//! re-read and re-applied on every boot and every reload), which is already
+//! its own durable source of truth — persisting its output into the
+//! registration store would just be a second, redundant copy that could
+//! drift from the first. See [`McpRegistry::reconcile_declarative`]'s own
+//! doc for how boot ordering (`hydrate` before the first
+//! `reconcile_declarative`) keeps a declarative row deterministically
+//! winning over a stale persisted one, rather than flip-flopping between
+//! them.
+//!
+//! **A known cross-replica gap, not fixed here.** [`McpRegistry::deregister_scoped`]
+//! decides whether there is anything to tombstone by reading **this
+//! replica's own memory**, not the store. If replica B writes a row after
+//! replica A last hydrated, and an operator then deregisters that
+//! `(scope, name)` through replica A, A finds nothing in its memory, no-ops,
+//! and reports success — while the store still holds B's `Visible` row,
+//! which A's (or a third replica's) next `hydrate` resurrects. Closing this
+//! needs either a design decision to make `deregister_scoped` store-exact
+//! (an extra read per call) or some other cross-replica invalidation
+//! mechanism; it is out of this task's scope.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -286,57 +318,48 @@ impl McpRegistry {
     }
 
     /// Register (or hot-swap replace) a fleet-scoped upstream. `ttl` of
-    /// `None` means no expiry.
-    pub fn register(&self, name: String, url: String, ttl: Option<Duration>) {
-        let key = scope_key(&McpScope::fleet(), &name);
-        let entry = ScopedEntry {
-            upstream: RegisteredUpstream {
+    /// `None` means no expiry. A thin wrapper over
+    /// [`McpRegistry::register_scoped`] at [`McpScope::fleet`] — see this
+    /// module's own doc for why the legacy fleet API is implemented this
+    /// way rather than bypassing write-through. Any validation failure
+    /// (only reachable here via an already-invalid `url`, since `name` and
+    /// `headers` are caller-controlled defaults) is silently dropped,
+    /// matching this method's original no-return-value contract; use
+    /// [`McpRegistry::register_with_options`] when the caller needs to know
+    /// whether the registration actually took.
+    pub async fn register(&self, name: String, url: String, ttl: Option<Duration>) {
+        let _ = self
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::fleet(),
                 name,
                 url,
                 policy: None,
                 headers: HashMap::new(),
+                visibility: Visibility::Visible,
                 source: RegistrationSource::Runtime,
                 expires_at: expiry_from_ttl(ttl),
-            },
-            visibility: Visibility::Visible,
-        };
-        self.servers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, entry);
+            })
+            .await;
     }
 
     /// Register (or hot-swap replace) a fleet-scoped upstream with optional
     /// guardrail `policy` and outbound `headers`. Returns `false` without
-    /// inserting when `reg.name`, `reg.url`, or `reg.headers` fail
-    /// validation.
-    pub fn register_with_options(&self, reg: McpRegistration) -> bool {
-        match (
-            is_valid_server_name(&reg.name),
-            validate_upstream_url(&reg.url),
-            validate_outbound_headers(&reg.headers),
-        ) {
-            (true, Ok(normalized_url), Ok(())) => {
-                let key = scope_key(&McpScope::fleet(), &reg.name);
-                let entry = ScopedEntry {
-                    upstream: RegisteredUpstream {
-                        name: reg.name,
-                        url: normalized_url,
-                        policy: normalize_policy(reg.policy),
-                        headers: reg.headers,
-                        source: RegistrationSource::Runtime,
-                        expires_at: expiry_from_ttl(reg.ttl),
-                    },
-                    visibility: Visibility::Visible,
-                };
-                self.servers
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key, entry);
-                true
-            }
-            _ => false,
-        }
+    /// inserting (or writing through) when `reg.name`, `reg.url`, or
+    /// `reg.headers` fail validation, or when a store is attached and its
+    /// write fails. A thin wrapper over [`McpRegistry::register_scoped`] at
+    /// [`McpScope::fleet`] — see this module's own doc.
+    pub async fn register_with_options(&self, reg: McpRegistration) -> bool {
+        self.register_scoped(ScopedRegistration {
+            scope: McpScope::fleet(),
+            name: reg.name,
+            url: reg.url,
+            policy: reg.policy,
+            headers: reg.headers,
+            visibility: Visibility::Visible,
+            source: RegistrationSource::Runtime,
+            expires_at: expiry_from_ttl(reg.ttl),
+        })
+        .await
     }
 
     /// Register (or hot-swap replace) a scoped upstream. Returns `false`
@@ -406,6 +429,11 @@ impl McpRegistry {
     /// memory; with no store attached, mutates memory unconditionally. The
     /// store call happens entirely before any lock on `self.servers` is
     /// taken, so that lock is never held across the `.await`.
+    ///
+    /// A store failure is logged (`tracing::warn!`) before returning
+    /// `false`: without this, an operator sees the same `false` a merely
+    /// malformed URL produces, with nothing in the logs to tell a database
+    /// outage apart from a bad request.
     async fn write_through_scoped(&self, reg: ScopedRegistration) -> bool {
         match &self.store {
             Some(store) => match store.upsert(&reg).await {
@@ -413,7 +441,15 @@ impl McpRegistry {
                     self.insert_scoped(reg);
                     true
                 }
-                Err(_) => false,
+                Err(error) => {
+                    tracing::warn!(
+                        scope = ?reg.scope,
+                        name = %reg.name,
+                        %error,
+                        "registration store write failed; registration not applied"
+                    );
+                    false
+                }
             },
             None => {
                 self.insert_scoped(reg);
@@ -452,9 +488,16 @@ impl McpRegistry {
     /// process wrote, not just the ones made since this process started.
     ///
     /// A row already past its `expires_at` as of now is skipped rather than
-    /// hydrated and immediately re-expired on the next read. `now` is
-    /// sampled once up front so this method's own pass over the result
-    /// cannot race against itself.
+    /// hydrated and immediately re-expired on the next read — **except** a
+    /// `Visibility::Shadowed` tombstone, which is always hydrated regardless
+    /// of its `expires_at`. A tombstone is never read back out by
+    /// resolution (see [`McpRegistry::deregister_scoped`]'s own doc), so its
+    /// `expires_at` has no consumer and must never be treated as a reason
+    /// to drop it — doing so would let a restart (or a later replica's
+    /// hydrate) see no row at all where a tombstone used to be and fall
+    /// through to the parent scope, exactly what the tombstone exists to
+    /// prevent. `now` is sampled once up front so this method's own pass
+    /// over the result cannot race against itself.
     ///
     /// Returns `Ok(0)` without touching the store when `self` was built via
     /// [`McpRegistry::new`] (no store attached) — hydrating a storeless
@@ -467,7 +510,9 @@ impl McpRegistry {
                 let rows = store.list_all().await?;
                 Ok(rows
                     .into_iter()
-                    .filter(|reg| !is_registration_expired(reg, now))
+                    .filter(|reg| {
+                        reg.visibility == Visibility::Shadowed || !is_registration_expired(reg, now)
+                    })
                     .fold(0usize, |hydrated, reg| {
                         self.insert_scoped(reg);
                         hydrated + 1
@@ -484,6 +529,18 @@ impl McpRegistry {
     /// - Leaves all other `RegistrationSource::Runtime` entries, and every tenant- or
     ///   workspace-scoped entry, untouched — a CRD reconcile cannot delete a tenant's
     ///   registrations.
+    ///
+    /// **Deliberately memory-only — never writes through to a store.** Unlike every
+    /// other mutator on this type, this one's input (`desired`) is re-derived from
+    /// GitOps config on every boot and every reload; that config *is* the durable
+    /// source of truth already, so persisting its output a second time into the
+    /// registration store would just be a second copy that could drift from the
+    /// first. The caller (`ReloadCoordinator::bootstrap_with_tracer`) is responsible
+    /// for calling [`McpRegistry::hydrate`] **before** the first call to this method,
+    /// not after: hydrating first and reconciling declaratives second means a
+    /// declarative fleet row deterministically overrides whatever a prior process
+    /// (or another replica) persisted for the same name, every time, rather than the
+    /// two flip-flopping depending on call order.
     pub fn reconcile_declarative(&self, desired: Vec<McpRegistration>) {
         let valid: Vec<(ScopeKey, ScopedEntry)> = desired
             .into_iter()
@@ -523,12 +580,15 @@ impl McpRegistry {
         }
     }
 
-    /// Remove a fleet-scoped upstream by name. No-op if absent.
-    pub fn deregister(&self, name: &str) {
-        self.servers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&scope_key(&McpScope::fleet(), name));
+    /// Remove a fleet-scoped upstream by name. No-op if absent. A thin
+    /// wrapper over [`McpRegistry::deregister_scoped`] at
+    /// [`McpScope::fleet`] — see this module's own doc for why. Note that
+    /// this tombstones rather than truly erases the row (same as
+    /// `deregister_scoped`); since the fleet scope has no parent to fall
+    /// through to, a tombstoned fleet row is indistinguishable from an
+    /// absent one through every read method on this type.
+    pub async fn deregister(&self, name: &str) {
+        self.deregister_scoped(&McpScope::fleet(), name).await;
     }
 
     /// Remove a scoped registration by turning it into a tombstone
@@ -559,8 +619,29 @@ impl McpRegistry {
     /// process restarting, or a second replica) would then see no row at
     /// all and fall through to the parent scope, exactly the permanent
     /// block this method exists to prevent. If the store write fails,
-    /// memory is left unchanged — the tombstone is not applied — so memory
-    /// can never run ahead of the store.
+    /// memory is left unchanged — the tombstone is not applied, and the
+    /// failure is logged (`tracing::warn!`) — so memory can never run ahead
+    /// of the store, and a database outage is distinguishable in the logs
+    /// from "nothing to deregister."
+    ///
+    /// The persisted tombstone's `expires_at` is always `None`, regardless
+    /// of whatever `expires_at` the entry being replaced carried — **not**
+    /// copied forward the way the entry's `url`/`policy`/`headers`/`source`
+    /// are. A tombstone is never read back out by resolution (its only
+    /// effect is to make [`McpRegistry::lookup_scope_level`] stop and
+    /// return `None` before it ever inspects expiry), so an `expires_at` on
+    /// one has no consumer in memory — but it is far from harmless once
+    /// persisted: this trait's `delete_expired` and `hydrate`'s own expiry
+    /// filter are blind to `Visibility` (by design — see their own docs),
+    /// so a tombstone persisted with a real `expires_at` would eventually
+    /// be deleted or skipped by one of them, and a restart or a later
+    /// replica's `hydrate` would then see no row at all where the
+    /// tombstone used to be and fall through to a differently-credentialed
+    /// parent scope — silently undoing the very isolation this method
+    /// exists to guarantee. Clearing it here, at the one place a tombstone
+    /// is ever created from a live entry, is what keeps that failure mode
+    /// from being reachable at all, rather than relying solely on every
+    /// expiry path downstream remembering to special-case `Shadowed`.
     pub async fn deregister_scoped(&self, scope: &McpScope, name: &str) {
         let key = scope_key(scope, name);
         let existing = self
@@ -581,12 +662,27 @@ impl McpRegistry {
                     headers: entry.upstream.headers,
                     visibility: Visibility::Shadowed,
                     source: entry.upstream.source,
-                    expires_at: entry.upstream.expires_at,
+                    // Never carried forward from `entry` — see the doc above.
+                    expires_at: None,
                 };
                 let persisted = match &self.store {
-                    Some(store) => store.upsert(&tombstone).await.is_ok(),
+                    Some(store) => match store.upsert(&tombstone).await {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::warn!(
+                                ?scope,
+                                %name,
+                                %error,
+                                "registration store tombstone write failed; deregistration not applied"
+                            );
+                            false
+                        }
+                    },
                     None => true,
                 };
+                // Plain `if`, not `match persisted { true => ..., false => {} }`:
+                // clippy's own `single_match` lint flags the latter as the
+                // worse style for a boolean with no `else` arm.
                 if persisted {
                     self.servers
                         .write()
@@ -729,63 +825,77 @@ fn expiry_from_ttl(ttl: Option<Duration>) -> Option<DateTime<Utc>> {
     })
 }
 
-fn is_expired(entry: &RegisteredUpstream, now: DateTime<Utc>) -> bool {
-    entry.expires_at.is_some_and(|e| now >= e)
+/// The one expiry boundary (`now >= expires_at`) [`is_expired`] and
+/// [`is_registration_expired`] both defer to, so the two can never drift
+/// apart — `hydrate`'s skip-if-expired check and `lookup_scope_level`'s
+/// lazy-prune check must agree on exactly the same boundary, or a row
+/// hydrate kept could be one a live lookup would have pruned, or vice versa.
+fn is_expiry_past(expires_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    expires_at.is_some_and(|e| now >= e)
 }
 
-/// Same boundary as [`is_expired`] (`now >= expires_at`), for a
-/// [`ScopedRegistration`] fresh out of the store rather than an
-/// already-constructed [`RegisteredUpstream`] — used by
-/// [`McpRegistry::hydrate`] to skip a persisted row that is already past
-/// its expiry instead of loading it only to immediately re-expire it.
+fn is_expired(entry: &RegisteredUpstream, now: DateTime<Utc>) -> bool {
+    is_expiry_past(entry.expires_at, now)
+}
+
+/// Same boundary as [`is_expired`], for a [`ScopedRegistration`] fresh out
+/// of the store rather than an already-constructed [`RegisteredUpstream`]
+/// — used by [`McpRegistry::hydrate`] to skip a persisted row that is
+/// already past its expiry instead of loading it only to immediately
+/// re-expire it.
 fn is_registration_expired(reg: &ScopedRegistration, now: DateTime<Utc>) -> bool {
-    reg.expires_at.is_some_and(|e| now >= e)
+    is_expiry_past(reg.expires_at, now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn register_then_resolve_returns_url() {
+    #[tokio::test]
+    async fn register_then_resolve_returns_url() {
         let r = McpRegistry::new();
-        r.register("alpha".to_string(), "http://alpha.local".to_string(), None);
+        r.register("alpha".to_string(), "http://alpha.local".to_string(), None)
+            .await;
         assert_eq!(r.resolve("alpha"), Some("http://alpha.local".to_string()));
     }
 
-    #[test]
-    fn re_register_same_name_replaces_url_hot_swap() {
+    #[tokio::test]
+    async fn re_register_same_name_replaces_url_hot_swap() {
         let r = McpRegistry::new();
-        r.register("alpha".to_string(), "http://old.local".to_string(), None);
-        r.register("alpha".to_string(), "http://new.local".to_string(), None);
+        r.register("alpha".to_string(), "http://old.local".to_string(), None)
+            .await;
+        r.register("alpha".to_string(), "http://new.local".to_string(), None)
+            .await;
         assert_eq!(r.resolve("alpha"), Some("http://new.local".to_string()));
         // still only one entry under the name — hot-swap, not a duplicate.
         assert_eq!(r.servers.read().unwrap().len(), 1);
     }
 
-    #[test]
-    fn deregister_then_resolve_returns_none() {
+    #[tokio::test]
+    async fn deregister_then_resolve_returns_none() {
         let r = McpRegistry::new();
-        r.register("alpha".to_string(), "http://alpha.local".to_string(), None);
-        r.deregister("alpha");
+        r.register("alpha".to_string(), "http://alpha.local".to_string(), None)
+            .await;
+        r.deregister("alpha").await;
         assert_eq!(r.resolve("alpha"), None);
     }
 
-    #[test]
-    fn resolve_unknown_name_returns_none() {
+    #[tokio::test]
+    async fn resolve_unknown_name_returns_none() {
         let r = McpRegistry::new();
         assert_eq!(r.resolve("missing"), None);
     }
 
-    #[test]
-    fn ttl_expiry_via_resolve_at() {
+    #[tokio::test]
+    async fn ttl_expiry_via_resolve_at() {
         let r = McpRegistry::new();
         let now = Utc::now();
         r.register(
             "alpha".to_string(),
             "http://alpha.local".to_string(),
             Some(Duration::from_secs(10)),
-        );
+        )
+        .await;
 
         // Before expiry: resolves.
         assert_eq!(
@@ -805,8 +915,8 @@ mod tests {
             .contains_key(&scope_key(&McpScope::fleet(), "alpha")));
     }
 
-    #[test]
-    fn server_name_validation_accepts_safe_names_and_rejects_unsafe() {
+    #[tokio::test]
+    async fn server_name_validation_accepts_safe_names_and_rejects_unsafe() {
         for good in ["github", "erp_v1.prod-2", "a", &"x".repeat(128)] {
             assert!(
                 is_valid_server_name(good),
@@ -832,8 +942,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validate_upstream_url_accepts_http_https_with_paths_and_queries() {
+    #[tokio::test]
+    async fn validate_upstream_url_accepts_http_https_with_paths_and_queries() {
         assert_eq!(
             validate_upstream_url("  https://mcp.github.internal/mcp?version=1  ").unwrap(),
             "https://mcp.github.internal/mcp?version=1"
@@ -874,8 +984,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn validate_outbound_headers_checks_names_and_values() {
+    #[tokio::test]
+    async fn validate_outbound_headers_checks_names_and_values() {
         let valid = HashMap::from([
             (
                 "Authorization".to_string(),
@@ -902,18 +1012,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn register_with_options_normalizes_policy_redacts_debug_and_supports_get_and_list() {
+    #[tokio::test]
+    async fn register_with_options_normalizes_policy_redacts_debug_and_supports_get_and_list() {
         let r = McpRegistry::new();
         let now = Utc::now();
 
-        assert!(!r.register_with_options(McpRegistration {
-            name: "../bad".to_string(),
-            url: "http://bad.local/mcp".to_string(),
-            ttl: None,
-            policy: None,
-            headers: HashMap::new(),
-        }));
+        assert!(
+            !r.register_with_options(McpRegistration {
+                name: "../bad".to_string(),
+                url: "http://bad.local/mcp".to_string(),
+                ttl: None,
+                policy: None,
+                headers: HashMap::new(),
+            })
+            .await
+        );
 
         let secret = "super-secret-erp-bearer-token";
         let reg = McpRegistration {
@@ -927,14 +1040,17 @@ mod tests {
         assert!(!reg_debug.contains(secret));
         assert!(reg_debug.contains("[REDACTED]"));
 
-        assert!(r.register_with_options(reg));
-        assert!(r.register_with_options(McpRegistration {
-            name: "alpha".to_string(),
-            url: "https://alpha.internal/mcp".to_string(),
-            ttl: None,
-            policy: Some("   \t  ".to_string()),
-            headers: HashMap::new(),
-        }));
+        assert!(r.register_with_options(reg).await);
+        assert!(
+            r.register_with_options(McpRegistration {
+                name: "alpha".to_string(),
+                url: "https://alpha.internal/mcp".to_string(),
+                ttl: None,
+                policy: Some("   \t  ".to_string()),
+                headers: HashMap::new(),
+            })
+            .await
+        );
 
         let zeta = r
             .get_at("zeta", now + chrono::Duration::seconds(5))
@@ -960,13 +1076,16 @@ mod tests {
         );
 
         // Hot-swap replaces existing registration.
-        assert!(r.register_with_options(McpRegistration {
-            name: "alpha".to_string(),
-            url: "https://alpha-v2.internal/mcp".to_string(),
-            ttl: None,
-            policy: Some("audit-only".to_string()),
-            headers: HashMap::new(),
-        }));
+        assert!(
+            r.register_with_options(McpRegistration {
+                name: "alpha".to_string(),
+                url: "https://alpha-v2.internal/mcp".to_string(),
+                ttl: None,
+                policy: Some("audit-only".to_string()),
+                headers: HashMap::new(),
+            })
+            .await
+        );
         assert_eq!(r.get("alpha").unwrap().url, "https://alpha-v2.internal/mcp");
         assert_eq!(
             r.get("alpha").and_then(|e| e.policy),
@@ -987,57 +1106,68 @@ mod tests {
             .is_none());
     }
 
-    #[test]
-    fn register_with_options_rejects_bad_url_or_headers_and_handles_max_ttl_without_panic() {
+    #[tokio::test]
+    async fn register_with_options_rejects_bad_url_or_headers_and_handles_max_ttl_without_panic() {
         let r = McpRegistry::new();
 
         // Invalid URL is rejected without inserting.
-        assert!(!r.register_with_options(McpRegistration {
-            name: "bad-url".to_string(),
-            url: "ftp://bad.local/mcp".to_string(),
-            ttl: None,
-            policy: None,
-            headers: HashMap::new(),
-        }));
+        assert!(
+            !r.register_with_options(McpRegistration {
+                name: "bad-url".to_string(),
+                url: "ftp://bad.local/mcp".to_string(),
+                ttl: None,
+                policy: None,
+                headers: HashMap::new(),
+            })
+            .await
+        );
 
         // Invalid outbound header is rejected without inserting.
-        assert!(!r.register_with_options(McpRegistration {
-            name: "bad-hdr".to_string(),
-            url: "https://good.local/mcp".to_string(),
-            ttl: None,
-            policy: None,
-            headers: HashMap::from([(
-                "Authorization".to_string(),
-                "Bearer bad\r\ninjected: 1".to_string(),
-            )]),
-        }));
+        assert!(
+            !r.register_with_options(McpRegistration {
+                name: "bad-hdr".to_string(),
+                url: "https://good.local/mcp".to_string(),
+                ttl: None,
+                policy: None,
+                headers: HashMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer bad\r\ninjected: 1".to_string(),
+                )]),
+            })
+            .await
+        );
         assert!(r.list().is_empty());
 
         // Huge TTL saturates safely to no-expiry without panicking, and URL is normalized.
-        assert!(r.register_with_options(McpRegistration {
-            name: "max-ttl".to_string(),
-            url: "  HTTPS://good.local/mcp  ".to_string(),
-            ttl: Some(Duration::from_secs(u64::MAX)),
-            policy: None,
-            headers: HashMap::new(),
-        }));
+        assert!(
+            r.register_with_options(McpRegistration {
+                name: "max-ttl".to_string(),
+                url: "  HTTPS://good.local/mcp  ".to_string(),
+                ttl: Some(Duration::from_secs(u64::MAX)),
+                policy: None,
+                headers: HashMap::new(),
+            })
+            .await
+        );
         let entry = r.get("max-ttl").unwrap();
         assert_eq!(entry.url, "https://good.local/mcp");
     }
 
-    #[test]
-    fn reconcile_declarative_preserves_runtime_replaces_declared_and_prunes_stale() {
+    #[tokio::test]
+    async fn reconcile_declarative_preserves_runtime_replaces_declared_and_prunes_stale() {
         let r = McpRegistry::new();
         r.register(
             "runtime-keep".into(),
             "http://runtime.local/mcp".into(),
             None,
-        );
+        )
+        .await;
         r.register(
             "shared-srv".into(),
             "http://runtime-old.local/mcp".into(),
             None,
-        );
+        )
+        .await;
         assert_eq!(
             r.get("runtime-keep").unwrap().source,
             RegistrationSource::Runtime
@@ -1095,8 +1225,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_ttl_is_honoured_from_a_wall_clock_instant_not_a_process_instant() {
+    #[tokio::test]
+    async fn a_ttl_is_honoured_from_a_wall_clock_instant_not_a_process_instant() {
         let r = McpRegistry::new();
 
         // Register with 60s TTL
@@ -1104,7 +1234,8 @@ mod tests {
             "test-server".to_string(),
             "http://test.local".to_string(),
             Some(Duration::from_secs(60)),
-        );
+        )
+        .await;
 
         // Capture the actual expiry time from the registered entry
         let entry = r.get("test-server").unwrap();
@@ -1124,8 +1255,8 @@ mod tests {
         assert!(entry_after.is_none());
     }
 
-    #[test]
-    fn huge_ttl_in_problematic_range_does_not_panic_and_disables_expiry() {
+    #[tokio::test]
+    async fn huge_ttl_in_problematic_range_does_not_panic_and_disables_expiry() {
         let r = McpRegistry::new();
 
         // 9e12 seconds (~285k years) is in the range where chrono::Duration::from_std
@@ -1134,13 +1265,15 @@ mod tests {
         let huge_ttl = Duration::from_secs(9_000_000_000_000u64);
 
         // This should not panic.
-        let success = r.register_with_options(McpRegistration {
-            name: "huge-ttl-server".to_string(),
-            url: "https://huge.local/mcp".to_string(),
-            ttl: Some(huge_ttl),
-            policy: None,
-            headers: HashMap::new(),
-        });
+        let success = r
+            .register_with_options(McpRegistration {
+                name: "huge-ttl-server".to_string(),
+                url: "https://huge.local/mcp".to_string(),
+                ttl: Some(huge_ttl),
+                policy: None,
+                headers: HashMap::new(),
+            })
+            .await;
         assert!(success);
 
         // Entry exists and has no expiry (overflow was caught and resulted in no-expiry).
@@ -1205,7 +1338,8 @@ mod tests {
             "github".to_string(),
             "https://fleet.internal/mcp".to_string(),
             None,
-        );
+        )
+        .await;
         assert!(
             r.register_scoped(scoped(
                 McpScope::tenant("acme"),
@@ -1260,7 +1394,8 @@ mod tests {
             "github".to_string(),
             "https://fleet.internal/mcp".to_string(),
             None,
-        );
+        )
+        .await;
         assert!(
             r.register_scoped(scoped(
                 McpScope::tenant("acme"),
@@ -1285,7 +1420,8 @@ mod tests {
             "github".to_string(),
             "https://fleet.internal/mcp".to_string(),
             None,
-        );
+        )
+        .await;
         assert!(
             r.register_scoped(scoped(
                 McpScope::tenant("acme"),
@@ -1322,12 +1458,14 @@ mod tests {
             "github".to_string(),
             "https://fleet.internal/mcp".to_string(),
             None,
-        );
+        )
+        .await;
         r.register(
             "jira".to_string(),
             "https://fleet-jira.internal/mcp".to_string(),
             None,
-        );
+        )
+        .await;
         assert!(
             r.register_scoped(scoped(
                 McpScope::tenant("acme"),
@@ -1381,9 +1519,13 @@ mod tests {
             "github".to_string(),
             "https://fleet.internal/mcp".to_string(),
             None,
-        );
-        // Register with a TTL, so the tombstone created by deregister_scoped
-        // below inherits a real `expires_at` rather than `None`.
+        )
+        .await;
+        // Registered with a TTL — but `deregister_scoped` must persist the
+        // tombstone it creates with `expires_at: None` regardless (the
+        // CRITICAL fix: a tombstone's `expires_at` has no consumer, and
+        // carrying one forward would let `delete_expired`/`hydrate` treat
+        // it as cleanup due once it crossed that boundary).
         assert!(
             r.register_scoped(ScopedRegistration {
                 scope: McpScope::tenant("acme"),
@@ -1401,7 +1543,7 @@ mod tests {
         r.deregister_scoped(&McpScope::tenant("acme"), "github")
             .await;
 
-        // Sanity: the tombstone blocks resolution before its retained TTL elapses.
+        // Blocks resolution immediately...
         assert!(r
             .resolve_scoped_at(
                 &McpScope::tenant("acme"),
@@ -1410,10 +1552,9 @@ mod tests {
             )
             .is_none());
 
-        // Critical: once the retained TTL has elapsed, the tombstone must
-        // still block inheritance rather than being lazily pruned and
-        // letting resolution fall through to the fleet's
-        // differently-credentialed "github" registration.
+        // ...and keeps blocking it arbitrarily far in the future — there is
+        // no TTL left to expire, because `deregister_scoped` never carried
+        // one forward onto the tombstone in the first place.
         assert!(r
             .resolve_scoped_at(
                 &McpScope::tenant("acme"),
@@ -1421,6 +1562,47 @@ mod tests {
                 now + chrono::Duration::seconds(20)
             )
             .is_none());
+    }
+
+    /// Belt-and-braces half of the CRITICAL fix: even a tombstone that
+    /// *does* carry a real, already-past `expires_at` — the shape an older
+    /// build (pre-fix) or a third-party caller might still produce, since
+    /// `register_scoped` itself stores whatever `expires_at` a `Shadowed`
+    /// registration is given, unlike `deregister_scoped` — must still block
+    /// inheritance rather than being lazily pruned by
+    /// `lookup_scope_level`'s own expiry check, which runs *after* the
+    /// `Shadowed` check, not before it.
+    #[tokio::test]
+    async fn a_tombstone_with_a_real_past_expiry_still_blocks_inheritance() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        )
+        .await;
+
+        assert!(
+            r.register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("acme"),
+                name: "github".to_string(),
+                url: String::new(),
+                policy: None,
+                headers: HashMap::new(),
+                visibility: Visibility::Shadowed,
+                source: RegistrationSource::Runtime,
+                expires_at: Some(now - chrono::Duration::seconds(10)),
+            })
+            .await
+        );
+
+        assert!(
+            r.resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+                .is_none(),
+            "a Shadowed tombstone must block inheritance even once its own \
+             (otherwise meaningless) expires_at is already in the past"
+        );
     }
 
     #[tokio::test]
@@ -1587,7 +1769,8 @@ mod tests {
             "github".to_string(),
             "https://fleet.internal/mcp".to_string(),
             None,
-        );
+        )
+        .await;
         assert!(r
             .resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
             .is_none());

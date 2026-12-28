@@ -374,6 +374,30 @@ impl ReloadCoordinator {
             Some(store) => synapse_mcp::McpRegistry::with_store(store),
             None => synapse_mcp::McpRegistry::new(),
         });
+        // Task 7, Important 4: hydrate *before* reconciling declaratives, not
+        // after — so a declarative fleet row (from a CRD or `config/mcp.toml`)
+        // deterministically overrides whatever a prior process or another
+        // replica persisted for the same name, rather than the two
+        // flip-flopping depending on call order. Hydrating only ever happens
+        // here, once, at boot — `reload()` below calls `reconcile_declarative`
+        // again on every reload, but never re-hydrates, so a declarative row
+        // that wins here keeps winning on every subsequent reload too. See
+        // `McpRegistry::reconcile_declarative`'s own doc for the full
+        // reasoning. A reachable store that errors mid-hydrate fails boot
+        // outright, the same treatment `tasks::connect_store`'s own connect
+        // failure gets: a process that claims a durable registry but silently
+        // started with a cold, disagreeing-with-the-store cache is worse than
+        // a process that never starts.
+        let hydrated = mcp_registry
+            .hydrate()
+            .await
+            .context("hydrating MCP registrations from the registration store")?;
+        if hydrated > 0 {
+            tracing::info!(
+                hydrated,
+                "MCP registrations hydrated from registration store"
+            );
+        }
         mcp_registry.reconcile_declarative(mcp_registrations);
 
         let snap = gateway.snapshot();
@@ -1520,11 +1544,14 @@ card_url = "{}/stale/card.json"
         assert!(qwen_arc_v1.breaker.guard().is_err());
 
         // Register runtime MCP and A2A entries that must survive declarative reload.
-        coordinator.mcp_registry().register(
-            "runtime-mcp".into(),
-            "http://runtime-mcp.internal/mcp".into(),
-            None,
-        );
+        coordinator
+            .mcp_registry()
+            .register(
+                "runtime-mcp".into(),
+                "http://runtime-mcp.internal/mcp".into(),
+                None,
+            )
+            .await;
         assert!(coordinator
             .a2a_registry()
             .try_register(synapse_a2a::A2aRegistration {
@@ -1777,6 +1804,100 @@ policy = "ma_pol"
         assert!(
             metrics_text.contains("synapse_config_revision 2"),
             "{metrics_text}"
+        );
+    }
+
+    /// Task 7, Important 4: declarative MCP config must deterministically
+    /// win over whatever a prior process (or another replica) persisted
+    /// for the same fleet-scoped name — not merely at this one boot, but
+    /// by construction, because `bootstrap_with_tracer` hydrates *before*
+    /// its first `reconcile_declarative` and never re-hydrates on a later
+    /// `reload()`. A store seeded with a `Runtime`-sourced "erp" row (as
+    /// if an operator had registered it through the admin API before this
+    /// `mcp.toml` existed, or before it was last changed) must not survive
+    /// the declarative reconcile that immediately follows hydration.
+    #[cfg(feature = "registrations-sqlite")]
+    #[tokio::test]
+    async fn declarative_mcp_config_overrides_a_persisted_runtime_row_at_boot() {
+        use synapse_registration_store::{
+            RegistrationSource as StoreSource, RegistrationStore as _, ScopedRegistration,
+            Visibility as StoreVisibility,
+        };
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("routes.toml"),
+            r#"
+[routes."fast"]
+policy = "default"
+legs = [{ provider = "qwen", model = "qwen-max" }]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pricing.toml"),
+            r#"
+["qwen:qwen-max"]
+input = 1.0
+output = 2.0
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("mcp.toml"),
+            r#"
+[[mcp_servers]]
+name = "erp"
+url = "https://declarative-erp.internal/mcp"
+"#,
+        )
+        .unwrap();
+
+        let db_path = dir.path().join("registrations.db");
+        let dsn = format!("sqlite://{}?mode=rwc", db_path.display());
+        let store = crate::registry::sqlite::SqliteRegistrationStore::connect(&dsn)
+            .await
+            .unwrap();
+        store
+            .upsert(&ScopedRegistration {
+                scope: synapse_registration_store::McpScope::fleet(),
+                name: "erp".to_string(),
+                url: "https://persisted-runtime-erp.internal/mcp".to_string(),
+                policy: None,
+                headers: HashMap::new(),
+                visibility: StoreVisibility::Visible,
+                source: StoreSource::Runtime,
+                expires_at: None,
+            })
+            .await
+            .unwrap();
+        let registry_store: Arc<dyn synapse_registration_store::RegistrationStore> =
+            Arc::new(store);
+
+        let config = base_config(dir.path(), &[("SYNAPSE_GUARDRAILS", "optional")]);
+        let coordinator = ReloadCoordinator::bootstrap_with_tracer(
+            config,
+            test_ledger(),
+            GatewayMetrics::noop(),
+            crate::trace_ctx::GatewayTracer::noop(),
+            None,
+            None,
+            None,
+            Some(registry_store),
+        )
+        .await
+        .unwrap();
+
+        let erp = coordinator.mcp_registry().get("erp").unwrap();
+        assert_eq!(
+            erp.url, "https://declarative-erp.internal/mcp",
+            "the declarative mcp.toml entry must override the persisted Runtime row, not the \
+             other way around"
+        );
+        assert_eq!(
+            erp.source,
+            synapse_mcp::RegistrationSource::Declarative,
+            "the surviving row must be Declarative-sourced"
         );
     }
 

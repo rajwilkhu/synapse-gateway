@@ -123,6 +123,21 @@ pub trait RegistrationStore: Send + Sync {
     /// `t <= now`. A row with `expires_at: None` never expires and is
     /// never touched by this method.
     ///
+    /// **A `Visibility::Shadowed` row is never deleted by this method,
+    /// regardless of its `expires_at`.** A tombstone is never read back out
+    /// by resolution — only its presence (not its content or expiry)
+    /// matters to a caller walking a scope's ancestor chain — so an expired
+    /// tombstone is not "cleanup due," the way an expired `Visible` row is.
+    /// Deleting one anyway would let a restart, or a later replica's
+    /// hydrate, see no row at all where the tombstone used to be and fall
+    /// through to a differently-credentialed parent scope — exactly what a
+    /// tombstone exists to prevent. Every in-tree caller that creates a
+    /// tombstone (`synapse_mcp::registry::McpRegistry::deregister_scoped`)
+    /// already persists it with `expires_at: None`, so this exclusion is a
+    /// second, independent guard against the same failure mode — belt and
+    /// braces for a tombstone written by a caller or an older build that
+    /// did not.
+    ///
     /// Returns the number of rows removed.
     async fn delete_expired(&self, now: DateTime<Utc>) -> Result<u64, RegistrationStoreError>;
 

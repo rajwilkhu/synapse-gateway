@@ -296,3 +296,156 @@ async fn delete_expired_evicts_persisted_rows_past_their_ttl() {
         "a row not yet expired must survive delete_expired"
     );
 }
+
+/// The CRITICAL fix, proven across the actual restart boundary this task
+/// exists to close. Before the fix, `deregister_scoped` copied the
+/// replaced entry's `expires_at` onto the tombstone it persisted; neither
+/// `delete_expired`'s SQL nor `hydrate`'s own expiry filter special-cased
+/// `Visibility::Shadowed`, so a TTL'd registration's tombstone would be
+/// swept or skipped once that TTL elapsed, and a restart (or a later
+/// hydrate) would then see no row at all and fall through to the fleet's
+/// differently-credentialed registration of the same name — silently
+/// undoing the isolation `deregister_scoped` exists to guarantee.
+#[tokio::test]
+async fn a_deregistered_tenant_tombstone_survives_a_restart_and_still_blocks_the_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "tombstone-restart.db");
+    let tenant = McpScope::tenant("acme");
+
+    {
+        let store: Arc<dyn RegistrationStore> =
+            Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+        let registry_a = McpRegistry::with_store(store);
+
+        // A fleet seed the tenant must never fall through to once its own
+        // registration is deregistered.
+        registry_a
+            .register(
+                "github".to_string(),
+                "https://fleet.internal/mcp".to_string(),
+                None,
+            )
+            .await;
+
+        // The tenant's own registration, itself TTL'd — the shape that
+        // triggered the bug: a real `expires_at` on the row being
+        // tombstoned.
+        assert!(
+            registry_a
+                .register_scoped(ScopedRegistration {
+                    scope: tenant.clone(),
+                    name: "github".to_string(),
+                    url: "https://tenant.internal/mcp".to_string(),
+                    policy: None,
+                    headers: HashMap::new(),
+                    visibility: Visibility::Visible,
+                    source: RegistrationSource::Runtime,
+                    expires_at: Some(Utc::now() + chrono::Duration::seconds(3600)),
+                })
+                .await
+        );
+
+        registry_a.deregister_scoped(&tenant, "github").await;
+
+        // Sanity, pre-restart: the tombstone already blocks resolution.
+        assert!(registry_a
+            .resolve_scoped_at(&tenant, "github", Utc::now())
+            .is_none());
+
+        // Simulate an expiry sweep running a long time later, still before
+        // the restart — proving the belt-and-braces `delete_expired`
+        // exclusion holds too, not just the primary `expires_at: None` fix.
+        let far_future = Utc::now() + chrono::Duration::days(365);
+        let sweep_store: Arc<dyn RegistrationStore> =
+            Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+        sweep_store.delete_expired(far_future).await.unwrap();
+
+        // `registry_a` is dropped here.
+    }
+
+    // The restart: a fresh registry over a fresh connection to the same
+    // on-disk file, hydrated from scratch.
+    let store_b: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    let registry_b = McpRegistry::with_store(store_b);
+    registry_b.hydrate().await.unwrap();
+
+    assert!(
+        registry_b
+            .resolve_scoped_at(&tenant, "github", Utc::now())
+            .is_none(),
+        "after a restart, the tenant's tombstone must still block resolution — it must not \
+         fall through to the fleet's differently-credentialed registration of the same name"
+    );
+}
+
+/// IMPORTANT 5: `deregister_scoped`'s own headline claim — a tombstone is
+/// `upsert`ed into the store, never `delete`d.
+#[tokio::test]
+async fn deregister_scoped_upserts_a_tombstone_rather_than_deleting_the_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "tombstone-upsert.db");
+    let scope = McpScope::tenant("acme");
+
+    let store: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    let registry = McpRegistry::with_store(Arc::clone(&store));
+
+    assert!(
+        registry
+            .register_scoped(sample(
+                scope.clone(),
+                "github",
+                "https://tenant.internal/mcp"
+            ))
+            .await
+    );
+    registry.deregister_scoped(&scope, "github").await;
+
+    let row = store
+        .get(&scope, "github")
+        .await
+        .unwrap()
+        .expect("the row must still exist in the store — deregister must upsert, not delete");
+    assert_eq!(
+        row.visibility,
+        Visibility::Shadowed,
+        "the surviving row must be a tombstone"
+    );
+    assert_eq!(
+        row.expires_at, None,
+        "the persisted tombstone's expires_at must always be None"
+    );
+}
+
+/// IMPORTANT 5: the other half of write-through for `deregister_scoped` —
+/// a failing store write must leave memory exactly as it was (the
+/// registration must still resolve), mirroring
+/// `a_store_write_failure_leaves_memory_unchanged`'s coverage of
+/// `register_scoped`.
+#[tokio::test]
+async fn a_failed_tombstone_write_leaves_memory_unchanged() {
+    let store = Arc::new(ToggleFailureStore {
+        fail: AtomicBool::new(false),
+    });
+    let registry = McpRegistry::with_store(Arc::clone(&store) as Arc<dyn RegistrationStore>);
+    let scope = McpScope::tenant("acme");
+
+    assert!(
+        registry
+            .register_scoped(sample(
+                scope.clone(),
+                "github",
+                "https://tenant.internal/mcp"
+            ))
+            .await
+    );
+
+    store.fail.store(true, Ordering::SeqCst);
+    registry.deregister_scoped(&scope, "github").await;
+
+    let resolved = registry
+        .resolve_scoped_at(&scope, "github", Utc::now())
+        .expect("a failed tombstone write must leave the pre-existing registration resolvable");
+    assert_eq!(resolved.url, "https://tenant.internal/mcp");
+}

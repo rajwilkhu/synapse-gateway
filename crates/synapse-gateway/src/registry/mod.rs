@@ -243,12 +243,16 @@ pub async fn connect_store_from_env(
 /// nowhere in this binary before Task 7 (see this crate's task-7 report for
 /// why an uncalled trait method was treated as a defect, not just
 /// unreachable code). Ticks every `interval`; a `delete_expired` failure is
-/// logged and the sweep continues on the next tick rather than aborting.
-/// Stops as soon as `shutdown_rx` reports `true`, mirroring
+/// logged *and* recorded on `metrics` (`registry_expiry_sweep("ok"|"error")`,
+/// mirroring [`crate::telemetry::GatewayMetrics::quota_sync`] exactly — a
+/// store outage must be visible in metrics, not just discoverable by
+/// grepping logs), and the sweep continues on the next tick rather than
+/// aborting. Stops as soon as `shutdown_rx` reports `true`, mirroring
 /// [`crate::quotas::spawn_quota_sync`]'s own shutdown shape exactly.
 pub fn spawn_expiry_sweep(
     store: Arc<dyn RegistrationStore>,
     interval: std::time::Duration,
+    metrics: Arc<crate::telemetry::GatewayMetrics>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -268,11 +272,13 @@ pub fn spawn_expiry_sweep(
                 }
                 _ = ticker.tick() => {
                     match store.delete_expired(chrono::Utc::now()).await {
-                        Ok(0) => {}
+                        Ok(0) => metrics.registry_expiry_sweep("ok"),
                         Ok(removed) => {
+                            metrics.registry_expiry_sweep("ok");
                             tracing::info!(removed, "evicted expired MCP registrations");
                         }
                         Err(error) => {
+                            metrics.registry_expiry_sweep("error");
                             tracing::warn!(%error, "MCP registration expiry sweep failed");
                         }
                     }
@@ -377,6 +383,7 @@ mod tests {
         let handle = spawn_expiry_sweep(
             Arc::clone(&store),
             std::time::Duration::from_millis(10),
+            crate::telemetry::GatewayMetrics::noop(),
             shutdown_rx,
         );
 

@@ -2023,23 +2023,26 @@ mod tests {
         )
     }
 
-    #[test]
-    fn pool_key_debug_redacts_secret_header_values_and_strips_spoofed_synapse_headers() {
+    #[tokio::test]
+    async fn pool_key_debug_redacts_secret_header_values_and_strips_spoofed_synapse_headers() {
         let reg = McpRegistry::new();
-        assert!(reg.register_with_options(McpRegistration {
-            name: "erp".into(),
-            url: "https://erp.internal/mcp".into(),
-            ttl: None,
-            policy: None,
-            headers: HashMap::from([
-                (
-                    "Authorization".into(),
-                    "Bearer super-secret-erp-token".into(),
-                ),
-                ("X-Synapse-Tenant".into(), "spoofed-tenant".into()),
-                ("X-Request-Id".into(), "spoofed-req-id".into()),
-            ]),
-        }));
+        assert!(
+            reg.register_with_options(McpRegistration {
+                name: "erp".into(),
+                url: "https://erp.internal/mcp".into(),
+                ttl: None,
+                policy: None,
+                headers: HashMap::from([
+                    (
+                        "Authorization".into(),
+                        "Bearer super-secret-erp-token".into(),
+                    ),
+                    ("X-Synapse-Tenant".into(), "spoofed-tenant".into()),
+                    ("X-Request-Id".into(), "spoofed-req-id".into()),
+                ]),
+            })
+            .await
+        );
         let upstream = reg.get("erp").unwrap();
         let ctx = RequestCtx {
             workspace: Some("ws-1".into()),
@@ -2109,8 +2112,12 @@ mod tests {
         });
 
         let registry = McpRegistry::new();
-        registry.register("s1".into(), format!("http://{addr}/mcp"), None);
-        registry.register("s2".into(), format!("http://{addr}/mcp"), None);
+        registry
+            .register("s1".into(), format!("http://{addr}/mcp"), None)
+            .await;
+        registry
+            .register("s2".into(), format!("http://{addr}/mcp"), None)
+            .await;
         let u1 = registry.get("s1").unwrap();
         let u2 = registry.get("s2").unwrap();
 
@@ -2152,7 +2159,7 @@ mod tests {
         assert!(pool.lookup_cached(&registry, &key_b).is_none());
 
         // Deregistering s2 sweeps its pooled entry on next lookup.
-        registry.deregister("s2");
+        registry.deregister("s2").await;
         assert!(pool.lookup_cached(&registry, &key_a).is_some());
         assert_eq!(pool.len(), 1);
     }
@@ -2199,7 +2206,9 @@ mod tests {
 
         let gw = test_gateway_with_timeout(Duration::from_millis(400));
         let registry = Arc::new(McpRegistry::new());
-        registry.register("slow".into(), format!("http://{addr}/mcp"), None);
+        registry
+            .register("slow".into(), format!("http://{addr}/mcp"), None)
+            .await;
         let pool = Arc::new(McpClientPool::new(8));
         let handler = GatewayMcpHandler {
             gateway: gw,
@@ -2350,7 +2359,8 @@ mod tests {
     async fn catalog_url_resolution_handles_fallback_public_base_and_bad_hosts() {
         let gw = test_gateway_with_timeout(Duration::from_secs(2));
         let reg = Arc::new(McpRegistry::new());
-        reg.register("erp".into(), "http://127.0.0.1:9999/mcp".into(), None);
+        reg.register("erp".into(), "http://127.0.0.1:9999/mcp".into(), None)
+            .await;
 
         // 1. Missing Host and authority falls back to http://localhost
         let app = mcp_public_and_proxy_router(gw.clone(), reg.clone(), None);
@@ -2559,7 +2569,8 @@ mod tests {
                 .unwrap(),
         );
         let reg = Arc::new(McpRegistry::new());
-        reg.register("erp".into(), format!("http://{upstream_addr}/mcp"), None);
+        reg.register("erp".into(), format!("http://{upstream_addr}/mcp"), None)
+            .await;
 
         let app = mcp_public_and_proxy_router(gw.clone(), reg, None);
 
@@ -2790,7 +2801,9 @@ mod tests {
                 .unwrap(),
         );
         let mcp_reg = Arc::new(McpRegistry::new());
-        mcp_reg.register("erp".into(), format!("http://{upstream_addr}/mcp"), None);
+        mcp_reg
+            .register("erp".into(), format!("http://{upstream_addr}/mcp"), None)
+            .await;
         let a2a_reg = Arc::new(synapse_a2a::A2aRegistry::new());
 
         let (app, _) = crate::server::apps_with_registries(

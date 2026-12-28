@@ -536,15 +536,34 @@ pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn Registrati
     no_expiry.expires_at = None;
     store.upsert(&no_expiry).await.expect("upsert no-expiry");
 
+    // A `Shadowed` tombstone persisted with a real, already-past
+    // `expires_at` (not the shape `McpRegistry::deregister_scoped` itself
+    // produces today, which always persists `None` — but a prior build, or
+    // a third-party caller, might). `delete_expired` must never remove it:
+    // doing so would let a restart or a later replica's hydrate fall
+    // through to a differently-credentialed parent scope.
+    let mut expired_tombstone = sample_registration(
+        scope.clone(),
+        "expired-tombstone-server",
+        "https://expired-tombstone.internal/mcp",
+    );
+    expired_tombstone.visibility = Visibility::Shadowed;
+    expired_tombstone.expires_at = Some(now - chrono::Duration::seconds(10));
+    store
+        .upsert(&expired_tombstone)
+        .await
+        .expect("upsert expired tombstone");
+
     let removed = store
         .delete_expired(now)
         .await
         .expect("delete_expired must succeed");
     assert_eq!(
         removed, 2,
-        "exactly the two rows whose expiry is at or before now — including the boundary row \
-         expiring at exactly `now` — must be removed; a backend using strict `<` would miss \
-         the boundary row and report 1"
+        "exactly the two Visible rows whose expiry is at or before now — including the \
+         boundary row expiring at exactly `now` — must be removed; a backend using strict `<` \
+         would miss the boundary row and report 1; a Shadowed tombstone must never be counted \
+         here regardless of its own expiry"
     );
 
     assert!(
@@ -579,6 +598,16 @@ pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn Registrati
             .expect("get")
             .is_some(),
         "a row with no expiry at all must never be removed by delete_expired"
+    );
+    let surviving_tombstone = store
+        .get(&scope, "expired-tombstone-server")
+        .await
+        .expect("get")
+        .expect("a Shadowed tombstone must survive delete_expired even past its own expires_at");
+    assert_eq!(
+        surviving_tombstone.visibility,
+        Visibility::Shadowed,
+        "the surviving row must still be the tombstone, not some other row"
     );
 }
 

@@ -704,13 +704,17 @@ async fn envoy_http_extension_gates_mcp_discovery_and_tools_and_stamps_tenant_ov
     let (mcp_addr, mcp_state) = spawn_upstream_mcp_server().await;
 
     let mcp_registry = Arc::new(McpRegistry::new());
-    assert!(mcp_registry.register_with_options(McpRegistration {
-        name: "erp".into(),
-        url: format!("http://{mcp_addr}/mcp"),
-        ttl: None,
-        policy: None,
-        headers: HashMap::new(),
-    }));
+    assert!(
+        mcp_registry
+            .register_with_options(McpRegistration {
+                name: "erp".into(),
+                url: format!("http://{mcp_addr}/mcp"),
+                ttl: None,
+                policy: None,
+                headers: HashMap::new(),
+            })
+            .await
+    );
 
     Mock::given(method("POST"))
         .and(path("/ext-authz"))
@@ -1531,13 +1535,17 @@ async fn model_armor_mcp_tools_call_masks_input_output_blocks_and_fails_closed()
     let (mcp_addr, mcp_state) = spawn_upstream_mcp_server().await;
 
     let mcp_registry = Arc::new(McpRegistry::new());
-    assert!(mcp_registry.register_with_options(McpRegistration {
-        name: "erp".into(),
-        url: format!("http://{mcp_addr}/mcp"),
-        ttl: None,
-        policy: Some("mcp-armor".into()),
-        headers: HashMap::new(),
-    }));
+    assert!(
+        mcp_registry
+            .register_with_options(McpRegistration {
+                name: "erp".into(),
+                url: format!("http://{mcp_addr}/mcp"),
+                ttl: None,
+                policy: Some("mcp-armor".into()),
+                headers: HashMap::new(),
+            })
+            .await
+    );
 
     let prompt_path =
         "/v1/projects/proj-test/locations/us-central1/templates/tpl-mcp:sanitizeUserPrompt";

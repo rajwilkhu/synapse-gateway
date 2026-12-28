@@ -63,13 +63,16 @@ async fn register_server(
     if validate_outbound_headers(&req.headers).is_err() {
         return StatusCode::BAD_REQUEST;
     }
-    if !registry.register_with_options(McpRegistration {
-        name: req.name,
-        url,
-        ttl: req.ttl_seconds.map(Duration::from_secs),
-        policy: req.policy,
-        headers: req.headers,
-    }) {
+    if !registry
+        .register_with_options(McpRegistration {
+            name: req.name,
+            url,
+            ttl: req.ttl_seconds.map(Duration::from_secs),
+            policy: req.policy,
+            headers: req.headers,
+        })
+        .await
+    {
         return StatusCode::BAD_REQUEST;
     }
     StatusCode::NO_CONTENT
@@ -79,7 +82,7 @@ async fn deregister_server(
     State(registry): State<Arc<McpRegistry>>,
     Path(name): Path<String>,
 ) -> StatusCode {
-    registry.deregister(&name);
+    registry.deregister(&name).await;
     StatusCode::NO_CONTENT
 }
 

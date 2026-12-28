@@ -49,7 +49,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
 use synapse_registration_store::{
-    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration,
+    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration, Visibility,
 };
 
 use super::{
@@ -242,10 +242,17 @@ impl RegistrationStore for SqliteRegistrationStore {
         // UTC-suffixed representation (`to_text`), so lexicographic ordering
         // agrees with chronological ordering — the same trick
         // `tasks/sqlite.rs`'s `lease_expires_at <= ?` relies on.
+        //
+        // `visibility <> ?` excludes a `Shadowed` tombstone regardless of
+        // its own `expires_at` — see the trait doc on `delete_expired` for
+        // why deleting one here would let a restart or a later replica's
+        // hydrate fall through to a differently-credentialed parent scope.
         let result = sqlx::query(
-            "DELETE FROM mcp_registrations WHERE expires_at IS NOT NULL AND expires_at <= ?",
+            "DELETE FROM mcp_registrations \
+             WHERE expires_at IS NOT NULL AND expires_at <= ? AND visibility <> ?",
         )
         .bind(to_text(now))
+        .bind(visibility_to_str(&Visibility::Shadowed))
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

@@ -203,28 +203,14 @@ async fn main() -> Result<()> {
     )
     .await
     .context("bootstrapping gateway configuration")?;
-
-    // Task 7: load every row `registry_store` already holds into the
-    // now-constructed `McpRegistry` before this process serves a single
-    // request — the restart half of "registrations survive a restart and
-    // are visible to every replica". A no-op (`Ok(0)`) when
-    // `registry_store` is `None`. Hydration failing (a reachable store that
-    // errors mid-read) fails boot outright, the same treatment
-    // `tasks::connect_store`'s own connect failure gets: a process that
-    // claims a durable registry but silently started with a cold,
-    // disagreeing-with-the-store cache is worse than a process that never
-    // starts.
-    let hydrated = coordinator
-        .mcp_registry()
-        .hydrate()
-        .await
-        .context("hydrating MCP registrations from the registration store")?;
-    if registry_store.is_some() {
-        tracing::info!(
-            hydrated,
-            "MCP registrations hydrated from registration store"
-        );
-    }
+    // Task 7: `bootstrap_with_tracer` itself hydrates `coordinator.mcp_registry()`
+    // from `registry_store` — *before* reconciling declarative MCP config, so a
+    // declarative fleet row deterministically overrides a persisted one rather
+    // than the two flip-flopping by call order (see
+    // `synapse_mcp::registry::McpRegistry::reconcile_declarative`'s own doc).
+    // Nothing left for `main.rs` to do here: hydrating a second, disconnected
+    // registry from this function would populate memory no live request ever
+    // reads from.
 
     tracing::info!(
         guardrails = ?config.guardrails_mode,
@@ -397,17 +383,18 @@ async fn main() -> Result<()> {
     // by default, the zero-change case). `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`
     // is read directly from the environment, same as `registry_store`
     // itself above; defaults to 60s.
-    if let Some(store) = registry_store {
+    watcher_handles.extend(registry_store.map(|store| {
         let sweep_interval = non_empty("SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS")
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(60));
-        watcher_handles.push(synapse::registry::spawn_expiry_sweep(
+        synapse::registry::spawn_expiry_sweep(
             store,
             sweep_interval,
+            metrics.clone(),
             shutdown_rx.clone(),
-        ));
-    }
+        )
+    }));
 
     tracing::info!(
         addr = %config.addr,

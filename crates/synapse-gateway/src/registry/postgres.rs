@@ -67,7 +67,7 @@ use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 
 use synapse_registration_store::{
-    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration,
+    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration, Visibility,
 };
 
 use super::{
@@ -257,10 +257,16 @@ impl RegistrationStore for PostgresRegistrationStore {
         // native timestamp one — see the module docs above for why both
         // sides agree lexicographically and chronologically, and
         // `sqlite.rs`'s identical comment for the inclusivity rationale.
+        //
+        // `visibility <> $2` excludes a `Shadowed` tombstone regardless of
+        // its own `expires_at` — see the trait doc on `delete_expired` and
+        // `sqlite.rs`'s identical predicate for why.
         let result = sqlx::query(
-            "DELETE FROM mcp_registrations WHERE expires_at IS NOT NULL AND expires_at <= $1",
+            "DELETE FROM mcp_registrations \
+             WHERE expires_at IS NOT NULL AND expires_at <= $1 AND visibility <> $2",
         )
         .bind(to_text(now))
+        .bind(visibility_to_str(&Visibility::Shadowed))
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
