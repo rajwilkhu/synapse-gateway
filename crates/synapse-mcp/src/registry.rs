@@ -280,6 +280,20 @@ fn ancestor_chain(scope: &McpScope) -> Option<Vec<McpScope>> {
     }
 }
 
+/// A resolved registration plus the scope level it was actually found at.
+///
+/// `origin` is a level of the ancestor chain that
+/// [`McpRegistry::resolve_scoped_detailed_at`] walked — equal to the
+/// caller's own scope when the caller registered the entry itself, and an
+/// ancestor of it (its tenant, or the fleet) when the entry is inherited.
+/// `Debug` delegates to [`RegisteredUpstream`]'s, which redacts header
+/// values.
+#[derive(Clone, Debug)]
+pub struct ResolvedRegistration {
+    pub origin: McpScope,
+    pub upstream: RegisteredUpstream,
+}
+
 /// What [`McpRegistry::deregister_scoped`] actually did.
 ///
 /// Three states, not a `bool`, because a caller answering a client has to
@@ -792,17 +806,54 @@ impl McpRegistry {
     /// entry (a tombstone) terminates it with `None` rather than continuing
     /// on to the parent scope. Returns `None` immediately, without walking
     /// anything, when `scope` itself is invalid.
+    ///
+    /// Discards which level of the chain actually matched; use
+    /// [`McpRegistry::resolve_scoped_detailed_at`] when the caller has to
+    /// treat its own registration differently from one it merely inherits.
     pub fn resolve_scoped_at(
         &self,
         scope: &McpScope,
         name: &str,
         now: DateTime<Utc>,
     ) -> Option<RegisteredUpstream> {
+        self.resolve_scoped_detailed_at(scope, name, now)
+            .map(|resolved| resolved.upstream)
+    }
+
+    /// Like [`McpRegistry::resolve_scoped_at`], but also reports **which
+    /// scope in the ancestor chain the entry was found at**
+    /// ([`ResolvedRegistration::origin`]).
+    ///
+    /// The walk already knows this — it is the level it stopped at — so
+    /// reporting it here costs nothing, whereas a caller re-deriving it
+    /// afterwards cannot: a second lookup at a single level is not
+    /// expressible through this type's public API, and one that compared
+    /// resolved URLs instead would be wrong the moment two scopes register
+    /// the same upstream. This mirrors
+    /// [`McpRegistry::deregister_scoped`]'s [`DeregisterOutcome`]: the one
+    /// place that knows what happened is the one place that should say so.
+    ///
+    /// Callers that answer a tenant need this because "a row at my own
+    /// scope" and "a row I inherit from an ancestor" carry different
+    /// disclosure rules — a tenant's own registration is its own business,
+    /// while a fleet seed's upstream URL is operator-private. Comparing
+    /// `origin` against the caller's own scope is the supported way to tell
+    /// them apart.
+    pub fn resolve_scoped_detailed_at(
+        &self,
+        scope: &McpScope,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ResolvedRegistration> {
         let chain = ancestor_chain(scope)?;
         chain
             .iter()
-            .find_map(|level| self.lookup_scope_level(level, name, now))
+            .find_map(|level| {
+                self.lookup_scope_level(level, name, now)
+                    .map(|found| found.map(|upstream| (level.clone(), upstream)))
+            })
             .flatten()
+            .map(|(origin, upstream)| ResolvedRegistration { origin, upstream })
     }
 
     /// List the resolved set of upstreams visible to `scope` as of `now`:

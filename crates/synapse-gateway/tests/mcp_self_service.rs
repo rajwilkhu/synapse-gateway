@@ -36,6 +36,16 @@
 //!   nothing in the body, not even an error message, confirms that a name
 //!   is taken somewhere else in the fleet.
 //!
+//! - **A caller sees the details of its own row, and only the existence of
+//!   an inherited one.** `GET` resolves fleet-ward, but a row owned by an
+//!   ancestor scope comes back as its name plus `inherited: true` — no
+//!   `url`, `policy` or `source`, since those describe a registration the
+//!   caller did not make and an upstream hostname in particular is
+//!   operator-private. The catalog on this same surface has always taken
+//!   that position (every entry rewritten to `{gateway}/mcp/{name}`, no
+//!   upstream URL at all), and two shapes on one API must not disagree
+//!   about whether upstreams are tenant-visible.
+//!
 //! Auth mode is `GatewayAuth::disabled()` throughout, matching
 //! `mcp_tenancy.rs`: it runs every request through `auth::legacy_request_ctx`,
 //! the one path where `x-synapse-tenant` / `x-synapse-workspace` are read
@@ -331,6 +341,133 @@ async fn a_tenant_can_read_back_the_registration_it_just_created() {
         json!("strict-tools"),
         "the policy must be normalized exactly as `register_scoped` normalizes it"
     );
+    assert_eq!(
+        body["inherited"],
+        json!(false),
+        "a row at the caller's own scope is not inherited"
+    );
+}
+
+/// The one credential-bearing field on this surface, and the only
+/// task-specific constraint on it: outbound `headers` go **in** and never
+/// come back out.
+///
+/// This needs its own test because every other header test on this surface
+/// registers headers that are *rejected* (a `400` body obviously contains no
+/// credential), so nothing exercised a successfully stored credential being
+/// read back. `RegisteredUpstream` having no `Serialize` only prevents
+/// whole-struct serialization; it does nothing about a hand-added field in
+/// `found()`'s `json!`, which is how the body is actually built.
+#[tokio::test]
+async fn the_get_body_never_returns_the_stored_outbound_credentials() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry);
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    let (status, bytes) = post_server(
+        &app,
+        &headers,
+        &json!({
+            "name": "crm",
+            "url": "https://crm.internal/mcp",
+            "headers": {
+                "authorization": "Bearer hunter2",
+                "x-api-key": "sk-live-do-not-echo"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a valid credential-bearing registration must be accepted: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let created = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(
+        !created.contains("hunter2") && !created.contains("sk-live-do-not-echo"),
+        "the 201 body must not echo the credentials either: {created}"
+    );
+
+    let (status, bytes) = get_server(&app, &headers, "crm").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    // Both the values and the header names: a response listing
+    // `authorization` as a configured header name still tells a reader
+    // which credential the upstream expects.
+    assert!(!body.contains("hunter2"), "credential value leaked: {body}");
+    assert!(
+        !body.contains("sk-live-do-not-echo"),
+        "credential value leaked: {body}"
+    );
+    assert!(
+        !body.contains("authorization"),
+        "credential header name leaked: {body}"
+    );
+    assert!(
+        !body.contains("x-api-key"),
+        "credential header name leaked: {body}"
+    );
+    assert!(
+        !body.contains("headers"),
+        "the body must carry no `headers` field at all: {body}"
+    );
+    // Still a working read, so the assertions above are not passing merely
+    // because nothing was returned.
+    assert_eq!(
+        json_body(&bytes)["url"],
+        json!("https://crm.internal/mcp"),
+        "the registration must still be readable"
+    );
+}
+
+/// `servers` is a valid `is_valid_server_name` but unreachable through
+/// `ANY /mcp/{server}`, which axum resolves after the static `/mcp/servers`
+/// this module itself mounts. Registering it would hand a tenant a row it
+/// could read and delete but never call.
+#[tokio::test]
+async fn registration_rejects_the_reserved_name_that_would_shadow_the_proxy() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    let (status, bytes) = post_server(
+        &app,
+        &headers,
+        &json!({ "name": "servers", "url": "https://crm.internal/mcp" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "servers"),
+        None,
+        "the reserved name must not have been registered"
+    );
+
+    // Neighbouring names that collide with nothing stay registrable, so the
+    // guard is a reserved *name* and not a prefix ban.
+    let (status, bytes) = post_server(
+        &app,
+        &headers,
+        &json!({ "name": "server", "url": "https://crm.internal/mcp" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -415,10 +552,17 @@ async fn a_caller_without_a_verified_tenant_cannot_tombstone_a_fleet_registratio
 }
 
 /// The read half of the same rule: `GET` carries no fleet guard, because a
-/// tenant reading an operator-seeded fleet row is exactly what the ancestor
-/// chain exists for.
+/// tenant learning that an operator-seeded fleet row *exists* is exactly
+/// what the ancestor chain exists for.
+///
+/// What the tenant may learn about it stops there. The row's `url` is an
+/// operator-private internal hostname, and its `policy`/`source` describe a
+/// registration the tenant did not make, so an inherited row comes back as
+/// its name plus `inherited: true` and nothing else — the same position the
+/// catalog on this surface has always taken, where every entry is rewritten
+/// to `{gateway}/mcp/{name}` and no upstream URL is returned at all.
 #[tokio::test]
-async fn a_tenant_can_read_a_fleet_seeded_registration_through_the_ancestor_chain() {
+async fn a_tenant_sees_that_a_fleet_seed_exists_but_not_the_operators_upstream() {
     let registry = Arc::new(McpRegistry::new());
     seed(
         &registry,
@@ -436,7 +580,71 @@ async fn a_tenant_can_read_a_fleet_seeded_registration_through_the_ancestor_chai
         "{}",
         String::from_utf8_lossy(&bytes)
     );
-    assert_eq!(json_body(&bytes)["url"], json!("https://seed.internal/mcp"));
+    let body = json_body(&bytes);
+    assert_eq!(body["name"], json!("seeded"), "the name is disclosed");
+    assert_eq!(
+        body["inherited"],
+        json!(true),
+        "and that the row belongs to an ancestor scope"
+    );
+    assert_eq!(body["url"], Value::Null, "but never the upstream URL");
+    assert_eq!(body["source"], Value::Null);
+    assert_eq!(body["policy"], Value::Null);
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains("seed.internal"),
+        "the operator's hostname must appear nowhere in the body: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+/// The boundary is the caller's **own scope**, not its tenant: a workspace
+/// caller inherits its tenant's row the same way it inherits a fleet seed,
+/// and sees it the same way. Pinned separately because it is the one case
+/// where "inherited" covers a row the caller's own organisation made — the
+/// conservative reading of the disclosure rule, and a deliberate choice
+/// rather than an accident of the comparison.
+#[tokio::test]
+async fn a_workspace_caller_inherits_its_own_tenants_row_without_seeing_its_url() {
+    let registry = Arc::new(McpRegistry::new());
+    seed(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "crm",
+        "https://crm.internal/mcp",
+    )
+    .await;
+    let app = build_app(registry);
+
+    let (status, bytes) = get_server(
+        &app,
+        &[
+            ("x-synapse-tenant", "tenant-a"),
+            ("x-synapse-workspace", "finance"),
+        ],
+        "crm",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body = json_body(&bytes);
+    assert_eq!(body["inherited"], json!(true));
+    assert_eq!(body["url"], Value::Null);
+
+    // The same row read at the scope that owns it comes back in full.
+    let (status, bytes) = get_server(&app, &[("x-synapse-tenant", "tenant-a")], "crm").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body = json_body(&bytes);
+    assert_eq!(body["inherited"], json!(false));
+    assert_eq!(body["url"], json!("https://crm.internal/mcp"));
 }
 
 // ---------------------------------------------------------------------------
@@ -584,10 +792,16 @@ async fn a_tenants_delete_of_its_own_row_blocks_inheritance_rather_than_restorin
         "{}",
         String::from_utf8_lossy(&bytes)
     );
+    let body = json_body(&bytes);
     assert_eq!(
-        json_body(&bytes)["url"],
-        json!("https://github.fleet.internal/mcp"),
+        body["inherited"],
+        json!(true),
         "step 1: the tenant starts out inheriting the fleet seed"
+    );
+    assert_eq!(
+        body["url"],
+        Value::Null,
+        "step 1: an inherited seed discloses no operator upstream"
     );
 
     // 2. The tenant registers its own `github`, which shadows the seed.
@@ -610,11 +824,14 @@ async fn a_tenants_delete_of_its_own_row_blocks_inheritance_rather_than_restorin
         "{}",
         String::from_utf8_lossy(&bytes)
     );
+    let body = json_body(&bytes);
     assert_eq!(
-        json_body(&bytes)["url"],
+        body["url"],
         json!("https://github.a.internal/mcp"),
-        "step 2: the tenant's own row must win over the fleet seed"
+        "step 2: the tenant's own row must win over the fleet seed, and its \
+         own URL is its own business"
     );
+    assert_eq!(body["inherited"], json!(false));
 
     // 3. The tenant deletes its own row.
     let (status, bytes) = delete_server(&app, &tenant_a, "github").await;
@@ -661,10 +878,21 @@ async fn a_tenants_delete_of_its_own_row_blocks_inheritance_rather_than_restorin
         "{}",
         String::from_utf8_lossy(&bytes)
     );
+    let body = json_body(&bytes);
     assert_eq!(
-        json_body(&bytes)["url"],
-        json!("https://github.fleet.internal/mcp"),
+        body["inherited"],
+        json!(true),
         "step 4b: tenant-a's tombstone must not blind tenant-b"
+    );
+    assert_eq!(
+        body["name"],
+        json!("github"),
+        "step 4b: tenant-b still resolves the seed by name"
+    );
+    assert_eq!(
+        body["url"],
+        Value::Null,
+        "step 4b: still without the operator's upstream"
     );
 }
 
@@ -673,6 +901,24 @@ async fn a_tenants_delete_of_its_own_row_blocks_inheritance_rather_than_restorin
 /// denies is not merely unusable, it is invisible — and invisible through
 /// the *same* byte-identical 404 an unregistered name returns, so a denial
 /// does not confirm the name exists.
+///
+/// **The policy allows `crm` *and* denies it, deliberately.**
+/// `AccessPolicy::from_toml_str` builds an *enforcing, default-deny* policy
+/// and `allows_mcp_server` starts from `allowed = false`, flipped only by a
+/// matching `Allow` rule. So a policy carrying nothing but a `deny` rule
+/// 404s every server alike — and so does one whose `allow` rule names only
+/// *some other* server: in both cases `crm`'s 404 comes from default-deny
+/// and the rule under test is never consulted. An `allow` that covers `crm`
+/// is what forces the denial to come from the `deny` rule and nowhere else
+/// (`allows_mcp_server`'s `Deny … => return false` beating an `allowed =
+/// true` already set — the "deny wins" composition Task 9 documented).
+/// The second server, allowed and not denied, is the control: it must
+/// return 200 or this test is only observing default-deny again.
+///
+/// Mutation-checked: pointing the `deny` rule at an unrelated server makes
+/// this test fail. An earlier draft that allowed only the control server
+/// did *not* fail that mutation, which is exactly the false-provenance
+/// shape this comment exists to stop coming back.
 #[tokio::test]
 async fn an_rbac_denied_server_is_invisible_to_the_singular_get() {
     let registry = Arc::new(McpRegistry::new());
@@ -683,8 +929,23 @@ async fn an_rbac_denied_server_is_invisible_to_the_singular_get() {
         "https://crm.internal/mcp",
     )
     .await;
+    seed(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "allowed",
+        "https://allowed.internal/mcp",
+    )
+    .await;
     let policy = AccessPolicy::from_toml_str(
         r#"
+        [[rules]]
+        name = "allow-both-servers"
+        effect = "allow"
+        mcp = [
+          { server = "crm", tools = ["*"] },
+          { server = "allowed", tools = ["*"] },
+        ]
+
         [[rules]]
         name = "deny-crm-everywhere"
         effect = "deny"
@@ -695,12 +956,40 @@ async fn an_rbac_denied_server_is_invisible_to_the_singular_get() {
     let app = build_app_with_policy(registry, policy);
 
     let headers = [("x-synapse-tenant", "tenant-a")];
+
+    // The control: an equally well-registered server the same policy allows.
+    // Without this passing, the 404s below prove nothing.
+    let (allowed_status, allowed_bytes) = get_server(&app, &headers, "allowed").await;
+    assert_eq!(
+        allowed_status,
+        StatusCode::OK,
+        "the allowed server must be visible, or this test is only observing \
+         default-deny: {}",
+        String::from_utf8_lossy(&allowed_bytes)
+    );
+    assert_eq!(
+        json_body(&allowed_bytes)["url"],
+        json!("https://allowed.internal/mcp")
+    );
+
     let (denied_status, denied_bytes) = get_server(&app, &headers, "crm").await;
     let (unknown_status, unknown_bytes) = get_server(&app, &headers, "never-registered").await;
 
-    assert_eq!(denied_status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        denied_status,
+        StatusCode::NOT_FOUND,
+        "the denied server must be invisible: {}",
+        String::from_utf8_lossy(&denied_bytes)
+    );
     assert_eq!(unknown_status, StatusCode::NOT_FOUND);
-    assert_eq!(denied_bytes, unknown_bytes);
+    assert_eq!(
+        denied_bytes, unknown_bytes,
+        "a denial must be byte-identical to an unregistered name"
+    );
+    assert!(
+        !String::from_utf8_lossy(&denied_bytes).contains("crm.internal"),
+        "the denial must not leak the denied server's upstream"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -813,24 +1102,40 @@ async fn registration_rejects_a_name_is_valid_server_name_refuses() {
 /// working store and only then take the store away, which is exactly the
 /// shape of the outage being modelled. Mirrors Task 7's
 /// `ToggleFailureStore` in `mcp_registration_persistence.rs`.
+///
+/// It records the last `ScopedRegistration` it was handed, not merely that
+/// an `upsert` happened: "a write was attempted" says nothing about *what*
+/// was written, and the scope a row is persisted under is the whole point
+/// of this task. A handler that inserted into memory at the caller's scope
+/// while persisting at fleet scope would satisfy an attempt-only assertion.
 struct FailingStore {
     fail: AtomicBool,
-    upsert_attempted: AtomicBool,
+    last_upsert: std::sync::Mutex<Option<ScopedRegistration>>,
 }
 
 impl FailingStore {
     fn new(fail: bool) -> Self {
         Self {
             fail: AtomicBool::new(fail),
-            upsert_attempted: AtomicBool::new(false),
+            last_upsert: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The `ScopedRegistration` most recently passed to `upsert`, or `None`
+    /// if `upsert` was never called.
+    fn last_upsert(&self) -> Option<ScopedRegistration> {
+        self.last_upsert.lock().unwrap().clone()
+    }
+
+    fn forget_last_upsert(&self) {
+        *self.last_upsert.lock().unwrap() = None;
     }
 }
 
 #[async_trait]
 impl RegistrationStore for FailingStore {
-    async fn upsert(&self, _reg: &ScopedRegistration) -> Result<(), RegistrationStoreError> {
-        self.upsert_attempted.store(true, Ordering::SeqCst);
+    async fn upsert(&self, reg: &ScopedRegistration) -> Result<(), RegistrationStoreError> {
+        *self.last_upsert.lock().unwrap() = Some(reg.clone());
         match self.fail.load(Ordering::SeqCst) {
             true => Err(RegistrationStoreError::Backend(
                 "simulated store failure".to_string(),
@@ -887,10 +1192,22 @@ async fn a_failed_durable_write_is_not_reported_as_a_successful_registration() {
     )
     .await;
 
-    assert!(
-        store.upsert_attempted.load(Ordering::SeqCst),
-        "the handler must actually have attempted the durable write"
+    let persisted = store
+        .last_upsert()
+        .expect("the handler must actually have attempted the durable write");
+    // What was written, not merely that something was: the row offered to
+    // the store must carry the caller's verified scope, since a durable row
+    // under the wrong scope is the failure this whole task exists to avoid
+    // and no in-memory assertion can see it.
+    assert_eq!(
+        persisted.scope,
+        McpScope::tenant("tenant-a"),
+        "the persisted row must carry the caller's verified scope"
     );
+    assert_eq!(persisted.name, "crm");
+    assert_eq!(persisted.url, "https://crm.internal/mcp");
+    assert_eq!(persisted.visibility, Visibility::Visible);
+
     assert_eq!(
         status,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -902,6 +1219,45 @@ async fn a_failed_durable_write_is_not_reported_as_a_successful_registration() {
         None,
         "write-through, not write-behind: memory must be unchanged"
     );
+}
+
+/// The same scope assertion on the path that **succeeds**, so the
+/// persisted-scope guarantee is not pinned only by a failure case: a
+/// successful `POST` must offer the store a row at the caller's verified
+/// scope, never at fleet.
+#[tokio::test]
+async fn a_successful_registration_persists_a_row_at_the_callers_verified_scope() {
+    let store = Arc::new(FailingStore::new(false));
+    let registry = Arc::new(McpRegistry::with_store(
+        Arc::clone(&store) as Arc<dyn RegistrationStore>
+    ));
+    let app = build_app(registry);
+
+    let (status, bytes) = post_server(
+        &app,
+        &[
+            ("x-synapse-tenant", "tenant-a"),
+            ("x-synapse-workspace", "finance"),
+        ],
+        &json!({ "name": "crm", "url": "https://crm.internal/mcp", "tenant": "tenant-b" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let persisted = store.last_upsert().expect("the row must be persisted");
+    assert_eq!(
+        persisted.scope,
+        McpScope::workspace("tenant-a", "finance"),
+        "the durable row must carry the caller's verified scope, not the \
+         body's claimed tenant and not fleet"
+    );
+    assert_eq!(persisted.source, RegistrationSource::Runtime);
+    assert_eq!(persisted.expires_at, None, "no ttl_seconds means no expiry");
 }
 
 /// The `DELETE` counterpart, and the reason `deregister_scoped` reports a
@@ -924,13 +1280,18 @@ async fn a_failed_durable_tombstone_is_not_reported_as_a_deletion_or_as_not_foun
 
     // The store goes away only now, with a live row already registered.
     store.fail.store(true, Ordering::SeqCst);
-    store.upsert_attempted.store(false, Ordering::SeqCst);
+    store.forget_last_upsert();
 
     let (status, bytes) = delete_server(&app, &headers, "crm").await;
-    assert!(
-        store.upsert_attempted.load(Ordering::SeqCst),
-        "the handler must actually have attempted the durable tombstone write"
-    );
+    let attempted = store
+        .last_upsert()
+        .expect("the handler must actually have attempted the durable tombstone write");
+    // A tombstone is an `upsert`, never a `delete` — a deleted row would be
+    // resurrected by the next `hydrate`, which is what the tombstone exists
+    // to prevent — and it must land at the caller's own scope.
+    assert_eq!(attempted.visibility, Visibility::Shadowed);
+    assert_eq!(attempted.scope, scope);
+    assert_eq!(attempted.name, "crm");
     assert_eq!(
         status,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -956,12 +1317,17 @@ async fn a_failed_durable_tombstone_is_not_reported_as_a_deletion_or_as_not_foun
     assert_eq!(resolves(&registry, &scope, "crm"), None);
 }
 
-/// All three `DeregisterOutcome` variants, side by side on one surface, so
-/// a future change that collapses any two of them into a shared status
-/// fails here. `StoreUnavailable` is covered above; this pins that
-/// `NotRegistered` and `Tombstoned` do not drift into it.
+/// `Tombstoned` and `NotRegistered` side by side, so a change that
+/// collapsed the two into one status would fail here. The third variant,
+/// `StoreUnavailable`, needs an outage to produce and is covered by the
+/// test directly above; this one deliberately does **not** claim to cover
+/// it.
+///
+/// `NotRegistered` is exercised twice — an unregistered name and a name
+/// inherited from an ancestor scope — because those two must answer with
+/// byte-identical bodies, not merely the same status.
 #[tokio::test]
-async fn the_three_deregister_outcomes_map_to_three_distinct_statuses() {
+async fn a_tombstoned_row_and_an_unowned_name_map_to_distinct_delete_statuses() {
     let store = Arc::new(FailingStore::new(false));
     let registry = Arc::new(McpRegistry::with_store(
         Arc::clone(&store) as Arc<dyn RegistrationStore>

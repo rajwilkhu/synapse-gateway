@@ -20,7 +20,9 @@
 //! fleet-scoped result with `403` and write nothing — fleet rows stay
 //! operator-seeded via config and `reload.rs`, and are never self-service.
 //! `GET` carries no such guard: resolving fleet-ward is exactly what the
-//! ancestor chain is for.
+//! ancestor chain is for. What it *discloses* is scoped instead — a row the
+//! caller owns comes back in full, a row it inherits comes back as a name
+//! and nothing else (see [`found`]).
 //!
 //! Validation is `synapse_mcp::registry`'s — `is_valid_server_name`,
 //! `validate_upstream_url`, `validate_outbound_headers` — never a second
@@ -54,7 +56,7 @@ use serde::Deserialize;
 use serde_json::json;
 use synapse_mcp::{
     is_valid_server_name, validate_outbound_headers, validate_upstream_url, DeregisterOutcome,
-    McpRegistry, RegisteredUpstream,
+    McpRegistry, ResolvedRegistration,
 };
 use synapse_registration_store::{McpScope, RegistrationSource, ScopedRegistration, Visibility};
 
@@ -161,6 +163,20 @@ fn expiry_from_ttl_secs(ttl_seconds: Option<u64>) -> Option<DateTime<Utc>> {
         .and_then(|d| Utc::now().checked_add_signed(d))
 }
 
+/// Server names this router cannot serve, however valid
+/// `is_valid_server_name` finds them.
+///
+/// `servers` collides with this module's own `/mcp/servers` route: axum
+/// prefers a static segment over a parameter, so `ANY /mcp/{server}` — the
+/// governed proxy, and the whole point of registering an upstream — would
+/// never match a server by that name. Registering it would hand a tenant a
+/// row it could read and delete but never actually call, so it is refused
+/// at the one place that creates rows on this surface rather than left as a
+/// silent dead end.
+fn is_reserved_server_name(name: &str) -> bool {
+    name == "servers"
+}
+
 /// Validate `req` with `synapse_mcp::registry`'s own validators and return
 /// the canonical upstream URL `validate_upstream_url` produced. The error is
 /// a human-readable reason safe to return to the caller: these validators
@@ -170,6 +186,11 @@ fn validated_upstream_url(req: &RegisterRequest) -> Result<String, String> {
     is_valid_server_name(&req.name)
         .then_some(())
         .ok_or_else(|| "invalid mcp server name".to_string())
+        .and_then(|()| {
+            is_reserved_server_name(&req.name)
+                .then(|| format!("mcp server name {:?} is reserved", req.name))
+                .map_or(Ok(()), Err)
+        })
         .and_then(|()| validate_upstream_url(&req.url).map_err(|e| e.to_string()))
         .and_then(|url| {
             validate_outbound_headers(&req.headers)
@@ -241,9 +262,10 @@ async fn register_mcp_server(
 /// [`not_found`] body an unregistered name does: a distinct `403` would
 /// confirm that the name exists somewhere the caller may not see.
 ///
-/// Outbound `headers` are never included in the response — they are
-/// upstream credentials, and this surface has no reason to read them back
-/// out.
+/// What the `200` body contains depends on whether the entry resolved at
+/// the caller's own scope or at an ancestor's — see [`found`]. Outbound
+/// `headers` are never included either way: they are upstream credentials,
+/// and this surface has no reason to read them back out.
 async fn get_mcp_server(
     State(state): State<SelfServiceState>,
     Path(name): Path<String>,
@@ -253,11 +275,12 @@ async fn get_mcp_server(
     let (ctx, _request_id) =
         stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
     let tenant = rbac_tenant(&ctx, &state.gateway.default_tenant);
+    let scope = scope_from_ctx(&ctx);
     let resolved = is_valid_server_name(&name)
         .then(|| {
             state
                 .registry
-                .resolve_scoped_at(&scope_from_ctx(&ctx), &name, Utc::now())
+                .resolve_scoped_detailed_at(&scope, &name, Utc::now())
         })
         .flatten()
         .filter(|_| {
@@ -269,7 +292,7 @@ async fn get_mcp_server(
         });
     match resolved {
         None => not_found(),
-        Some(upstream) => found(&name, &upstream),
+        Some(resolved) => found(&name, &resolved, &scope),
     }
 }
 
@@ -340,17 +363,50 @@ fn registered(scope: &McpScope, name: &str, url: &str) -> Response {
         .into_response()
 }
 
-fn found(name: &str, upstream: &RegisteredUpstream) -> Response {
-    let source = match upstream.source {
-        RegistrationSource::Runtime => "runtime",
-        RegistrationSource::Declarative => "declarative",
-    };
-    Json(json!({
-        "name": name,
-        "url": upstream.url,
-        "policy": upstream.policy,
-        "source": source,
-    }))
+/// The `200` body, which depends on **where** the entry resolved from.
+///
+/// A row the caller registered at its own scope comes back in full: its
+/// URL is the caller's own and returning it is the route's whole purpose.
+/// A row inherited from an ancestor scope — a tenant seed above a
+/// workspace, or an operator's fleet seed — comes back as its `name` and
+/// nothing more: `url`, `policy` and `source` all describe a registration
+/// somebody else made, and an upstream hostname in particular is
+/// operator-private. The catalog on this same surface has always taken that
+/// position, rewriting every entry to `{gateway}/mcp/{name}` and returning
+/// no upstream URL, policy or source at all (`mcp_gateway.rs`'s
+/// `list_mcp_servers`); two shapes on one API must not disagree about
+/// whether upstreams are tenant-visible.
+///
+/// The comparison is against the caller's **own scope**, not its tenant, so
+/// a workspace caller reading its tenant's row sees the inherited shape.
+/// That is the conservative reading: a workspace is a distinct principal
+/// from the tenant above it everywhere else in this module.
+///
+/// `inherited` is reported explicitly rather than left to be inferred from
+/// a missing field, so a client can tell "this is somebody else's row" from
+/// "this field happened to be null".
+///
+/// Outbound `headers` are omitted in **both** cases — they are upstream
+/// credentials, and no caller of this route has any business reading them
+/// back, not even the registration's owner.
+fn found(name: &str, resolved: &ResolvedRegistration, caller_scope: &McpScope) -> Response {
+    let upstream = &resolved.upstream;
+    match &resolved.origin == caller_scope {
+        true => Json(json!({
+            "name": name,
+            "url": upstream.url,
+            "policy": upstream.policy,
+            "source": match upstream.source {
+                RegistrationSource::Runtime => "runtime",
+                RegistrationSource::Declarative => "declarative",
+            },
+            "inherited": false,
+        })),
+        false => Json(json!({
+            "name": name,
+            "inherited": true,
+        })),
+    }
     .into_response()
 }
 
@@ -501,9 +557,28 @@ mod tests {
         .is_err());
         assert!(validated_upstream_url(&RegisterRequest {
             headers: HashMap::from([("x-evil\r\nx".to_string(), "1".to_string())]),
+            ..base.clone()
+        })
+        .is_err());
+        // Reserved, despite `is_valid_server_name` accepting it — see
+        // `is_reserved_server_name`.
+        assert!(is_valid_server_name("servers"));
+        assert!(validated_upstream_url(&RegisterRequest {
+            name: "servers".to_string(),
             ..base
         })
         .is_err());
+    }
+
+    #[test]
+    fn only_the_route_colliding_name_is_reserved() {
+        assert!(is_reserved_server_name("servers"));
+        // Neighbours that do not collide with a static segment of this
+        // router stay registrable.
+        assert!(!is_reserved_server_name("server"));
+        assert!(!is_reserved_server_name("Servers"));
+        assert!(!is_reserved_server_name("servers2"));
+        assert!(!is_reserved_server_name("github"));
     }
 
     #[test]
