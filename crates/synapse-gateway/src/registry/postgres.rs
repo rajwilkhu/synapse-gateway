@@ -29,7 +29,11 @@
 //! fixed-width, zero-padded, UTC-suffixed formatting, so lexicographic and
 //! chronological order agree — exactly `tasks/sqlite.rs`'s own
 //! `lease_expires_at <= ?` trick, applied here on the Postgres side instead
-//! of only the SQLite one.
+//! of only the SQLite one. `to_text` *enforces* that fixed width by
+//! clamping (`synapse_registration_store::clamp_expiry`); it is only true
+//! for years 0000..=9999, and nothing enforced it until the clamp existed —
+//! see `sqlite.rs`'s `delete_expired` comment for what went wrong above
+//! that range.
 //!
 //! The conversion helpers (`scope_part_to_col`, `col_to_scope_part`,
 //! `to_text`, `parse_ts`, `visibility_to_str`/`_from_str`,
@@ -71,9 +75,21 @@ use synapse_registration_store::{
 };
 
 use super::{
-    col_to_scope_part, db_err, parse_ts, scope_part_to_col, source_from_str, source_to_str,
-    to_text, visibility_from_str, visibility_to_str,
+    col_to_scope_part, db_err, parse_ts, scope_part_to_col, skip_undecodable_row, source_from_str,
+    source_to_str, to_text, visibility_from_str, visibility_to_str, warn_if_list_all_truncated,
+    MAX_LIST_ALL_ROWS,
 };
+
+/// `sqlite.rs`'s `row_identity`, for `PgRow` — see its doc.
+fn row_identity(row: &PgRow) -> String {
+    let col = |name: &str| row.try_get::<String, _>(name).unwrap_or_default();
+    format!(
+        "tenant={:?} workspace={:?} name={:?}",
+        col("tenant"),
+        col("workspace"),
+        col("name")
+    )
+}
 
 fn row_to_registration(row: &PgRow) -> Result<ScopedRegistration, RegistrationStoreError> {
     let tenant_col: String = row.try_get("tenant").map_err(db_err)?;
@@ -273,11 +289,22 @@ impl RegistrationStore for PostgresRegistrationStore {
         Ok(result.rows_affected())
     }
 
+    /// Capped and row-lenient exactly as `sqlite.rs`'s is — see
+    /// [`MAX_LIST_ALL_ROWS`] and [`skip_undecodable_row`] for why an
+    /// unscoped boot-time read must bound its result and must not let one
+    /// undecodable row stop every replica starting.
     async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
-        let rows = sqlx::query("SELECT * FROM mcp_registrations ORDER BY tenant, workspace, name")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
-        rows.iter().map(row_to_registration).collect()
+        let rows = sqlx::query(
+            "SELECT * FROM mcp_registrations ORDER BY tenant, workspace, name LIMIT $1",
+        )
+        .bind(MAX_LIST_ALL_ROWS)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        warn_if_list_all_truncated(rows.len(), MAX_LIST_ALL_ROWS);
+        Ok(rows
+            .iter()
+            .filter_map(|row| skip_undecodable_row(&row_identity(row), row_to_registration(row)))
+            .collect())
     }
 }

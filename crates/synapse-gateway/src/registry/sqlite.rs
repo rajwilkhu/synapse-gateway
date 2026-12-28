@@ -53,9 +53,28 @@ use synapse_registration_store::{
 };
 
 use super::{
-    col_to_scope_part, db_err, parse_ts, scope_part_to_col, source_from_str, source_to_str,
-    to_text, visibility_from_str, visibility_to_str,
+    col_to_scope_part, db_err, parse_ts, scope_part_to_col, skip_undecodable_row, source_from_str,
+    source_to_str, to_text, visibility_from_str, visibility_to_str, warn_if_list_all_truncated,
+    MAX_LIST_ALL_ROWS,
 };
+
+/// A row's `(tenant, workspace, name)` identity, rendered for a log line
+/// about a row that failed to decode — see [`skip_undecodable_row`].
+///
+/// Reads only the three primary-key columns, which are plain `TEXT` and so
+/// still decode when `expires_at`, `headers`, `visibility` or `source` does
+/// not; `unwrap_or_default` covers the case where even those are
+/// unreadable, since a log line about an unidentifiable row still beats no
+/// log line.
+fn row_identity(row: &SqliteRow) -> String {
+    let col = |name: &str| row.try_get::<String, _>(name).unwrap_or_default();
+    format!(
+        "tenant={:?} workspace={:?} name={:?}",
+        col("tenant"),
+        col("workspace"),
+        col("name")
+    )
+}
 
 fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, RegistrationStoreError> {
     let tenant_col: String = row.try_get("tenant").map_err(db_err)?;
@@ -79,6 +98,30 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
         source: source_from_str(&source_col)?,
         expires_at: expires_at_col.map(|s| parse_ts(&s)).transpose()?,
     })
+}
+
+/// [`SqliteRegistrationStore::list_all`]'s body with its row cap as a
+/// parameter.
+///
+/// Split out purely so the cap itself is testable: the public method always
+/// passes [`MAX_LIST_ALL_ROWS`], and a test that had to insert 50_001 rows
+/// to prove the `LIMIT` clause is load-bearing would prove it far too
+/// slowly to be worth running.
+async fn list_all_capped(
+    pool: &SqlitePool,
+    limit: i64,
+) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+    let rows =
+        sqlx::query("SELECT * FROM mcp_registrations ORDER BY tenant, workspace, name LIMIT ?")
+            .bind(limit)
+            .fetch_all(pool)
+            .await
+            .map_err(db_err)?;
+    warn_if_list_all_truncated(rows.len(), limit);
+    Ok(rows
+        .iter()
+        .filter_map(|row| skip_undecodable_row(&row_identity(row), row_to_registration(row)))
+        .collect())
 }
 
 /// A durable, SQLite-backed `RegistrationStore`.
@@ -243,6 +286,16 @@ impl RegistrationStore for SqliteRegistrationStore {
         // agrees with chronological ordering — the same trick
         // `tasks/sqlite.rs`'s `lease_expires_at <= ?` relies on.
         //
+        // That fixed width is now *enforced*, not merely assumed: `to_text`
+        // clamps through `synapse_registration_store::clamp_expiry` before
+        // formatting, because `to_rfc3339_opts` is only fixed-width for
+        // years 0000..=9999 and emits a signed, variable-width year outside
+        // that range. Before the clamp this comment was simply false above
+        // year 9999, and the consequence was concrete: `'+'` is 0x2B and
+        // sorts *below* `'2'`, so a `+11533-…` row compared as older than a
+        // present-day `now` and this very statement deleted a live
+        // registration as though it had expired.
+        //
         // `visibility <> ?` excludes a `Shadowed` tombstone regardless of
         // its own `expires_at` — see the trait doc on `delete_expired` for
         // why deleting one here would let a restart or a later replica's
@@ -259,11 +312,122 @@ impl RegistrationStore for SqliteRegistrationStore {
         Ok(result.rows_affected())
     }
 
+    /// Capped at [`MAX_LIST_ALL_ROWS`] and lenient about a row it cannot
+    /// decode — see [`list_all_capped`], [`MAX_LIST_ALL_ROWS`] and
+    /// [`skip_undecodable_row`]. Both properties belong to this unscoped
+    /// boot-time read only; `get` and `list_for_scope` stay strict and
+    /// uncapped beyond their caller's own `limit`.
     async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
-        let rows = sqlx::query("SELECT * FROM mcp_registrations ORDER BY tenant, workspace, name")
-            .fetch_all(&self.pool)
+        list_all_capped(&self.pool, MAX_LIST_ALL_ROWS).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use synapse_registration_store::RegistrationSource;
+
+    async fn store() -> SqliteRegistrationStore {
+        SqliteRegistrationStore::connect("sqlite::memory:")
             .await
-            .map_err(db_err)?;
-        rows.iter().map(row_to_registration).collect()
+            .expect("connect in-memory sqlite")
+    }
+
+    fn registration(name: &str) -> ScopedRegistration {
+        ScopedRegistration {
+            scope: McpScope::tenant("cap-tenant"),
+            name: name.to_string(),
+            url: "https://cap.internal/mcp".to_string(),
+            policy: None,
+            headers: HashMap::new(),
+            visibility: Visibility::Visible,
+            source: RegistrationSource::Runtime,
+            expires_at: None,
+        }
+    }
+
+    /// The `LIMIT` on the unscoped read is real: with three rows present and
+    /// a cap of two, `list_all` returns two.
+    ///
+    /// Exercised through [`list_all_capped`] with a small cap rather than
+    /// through `list_all` with its production 50_000, which would need
+    /// 50_001 inserts to say the same thing.
+    #[tokio::test]
+    async fn an_unscoped_read_stops_at_its_row_cap() {
+        let store = store().await;
+        for name in ["cap-a", "cap-b", "cap-c"] {
+            store.upsert(&registration(name)).await.expect("upsert");
+        }
+
+        let rows = list_all_capped(&store.pool, 2).await.expect("list_all");
+
+        assert_eq!(
+            rows.len(),
+            2,
+            "the unscoped read must stop at its cap, not return every row: {rows:?}"
+        );
+    }
+
+    /// A row whose `expires_at` this build's own reader rejects — the shape
+    /// a build predating `to_text`'s clamp could persist — is skipped, and
+    /// the rest of the table still hydrates.
+    ///
+    /// `list_all` returning `Err` here is what made one such row able to
+    /// stop every replica booting: `McpRegistry::hydrate` propagates it and
+    /// `ReloadCoordinator::bootstrap_with_tracer` `?`s it. The poison row is
+    /// inserted with raw SQL on purpose — `upsert` can no longer create one.
+    #[tokio::test]
+    async fn an_unscoped_read_skips_an_undecodable_row_instead_of_failing() {
+        let store = store().await;
+        store
+            .upsert(&registration("good-row"))
+            .await
+            .expect("upsert");
+        sqlx::query(
+            "INSERT INTO mcp_registrations \
+             (tenant, workspace, name, url, policy, headers, visibility, source, expires_at) \
+             VALUES ('cap-tenant', '', 'poison-row', 'https://poison.internal/mcp', NULL, '{}', \
+             'visible', 'runtime', '+11533-08-12T20:48:44.910405000Z')",
+        )
+        .execute(&store.pool)
+        .await
+        .expect("insert a row with a year-11533 expires_at directly");
+
+        let rows = store
+            .list_all()
+            .await
+            .expect("one undecodable row must not fail the whole unscoped read");
+
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["good-row"],
+            "the decodable row must still hydrate and the undecodable one must be skipped: \
+             {rows:?}"
+        );
+    }
+
+    /// `to_text` clamps rather than emitting a year its own `parse_ts`
+    /// cannot read back, so a far-future instant survives the round trip as
+    /// the maximum representable one instead of becoming a poison row.
+    #[test]
+    fn to_text_clamps_a_year_past_the_representable_range() {
+        let far_future = chrono::NaiveDate::from_ymd_opt(11533, 8, 12)
+            .and_then(|d| d.and_hms_opt(20, 48, 44))
+            .map(|dt| dt.and_utc())
+            .expect("11533-08-12T20:48:44Z is a valid instant");
+
+        let encoded = to_text(far_future);
+
+        assert_eq!(
+            encoded, "9999-12-31T23:59:59.999999999Z",
+            "a year past 9999 must encode as the maximum representable instant, fixed-width \
+             and with no sign prefix"
+        );
+        assert_eq!(
+            parse_ts(&encoded).expect("the clamped encoding must parse back"),
+            synapse_registration_store::max_representable_expiry(),
+            "and must parse back to exactly that instant"
+        );
     }
 }

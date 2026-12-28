@@ -157,11 +157,25 @@ fn rbac_tenant(ctx: &RequestCtx, default_tenant: &str) -> String {
         .to_string()
 }
 
+/// `now + ttl_seconds`, clamped to the latest instant a registration store
+/// can represent — `synapse_mcp::registry`'s `expiry_from_ttl` does the
+/// same at the fleet-facing computation site, for the reasons
+/// [`synapse_registration_store::clamp_expiry`] documents: `ttl_seconds` is
+/// an unbounded `u64` off the wire, and a value above roughly 2.5e11
+/// produces a year past 9999 that a durable backend can write but not read
+/// back.
+///
+/// Two boundaries are worth stating because callers can reach both:
+/// `ttl_seconds: 0` yields a `201` for a row that is already expired (it is
+/// never resolved, and the next sweep removes it), and a very large
+/// `ttl_seconds` means "expires at the maximum representable instant",
+/// `9999-12-31T23:59:59.999999999Z`, rather than overflowing.
 fn expiry_from_ttl_secs(ttl_seconds: Option<u64>) -> Option<DateTime<Utc>> {
     ttl_seconds
         .map(Duration::from_secs)
         .and_then(|d| chrono::Duration::from_std(d).ok())
         .and_then(|d| Utc::now().checked_add_signed(d))
+        .map(synapse_registration_store::clamp_expiry)
 }
 
 /// Server names this router cannot serve, however valid

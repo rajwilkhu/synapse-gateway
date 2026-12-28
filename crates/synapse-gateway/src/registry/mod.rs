@@ -68,16 +68,53 @@ use synapse_registration_store::RegistrationStore;
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 use chrono::{DateTime, SecondsFormat, Utc};
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
-use synapse_registration_store::{RegistrationSource, RegistrationStoreError, Visibility};
+use synapse_registration_store::{
+    clamp_expiry, RegistrationSource, RegistrationStoreError, ScopedRegistration, Visibility,
+};
+
+/// Most rows [`RegistrationStore::list_all`] will return from either durable
+/// backend before it stops and warns.
+///
+/// `list_all` is an unscoped `SELECT` read in full by **every replica at
+/// every boot**, and the rows behind it are tenant-driven: self-service
+/// registration is not rate-limited or capped per scope, and every
+/// `DELETE` leaves a permanent `Shadowed` tombstone behind (see
+/// `docs/.../mcp/registration.md`'s roadmap note). Without a cap, one
+/// tenant's `POST`/`DELETE` loop decides how much memory every replica
+/// allocates at startup and how long it takes to become ready. A cap plus a
+/// loud warning is not the quota design that problem eventually needs — it
+/// is the bound that keeps the failure legible in the meantime, since
+/// hydrating a truncated registry degrades *resolution* (some rows resolve
+/// fleet-ward) rather than killing the process.
+///
+/// 50_000 is chosen to sit far above any plausible legitimate fleet while
+/// still bounding a single boot's allocation; the warning, not the number,
+/// is the part an operator acts on.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) const MAX_LIST_ALL_ROWS: i64 = 50_000;
 
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 pub(crate) fn db_err(e: sqlx::Error) -> RegistrationStoreError {
     RegistrationStoreError::Backend(e.to_string())
 }
 
+/// Encode `ts` as the fixed-width RFC3339 text both durable backends store.
+///
+/// [`clamp_expiry`] first, always: `to_rfc3339_opts` is only fixed-width and
+/// zero-padded for years `0000..=9999`, and outside that range it emits a
+/// signed, variable-width year that [`parse_ts`] cannot read back. See
+/// `synapse_registration_store::max_representable_expiry` for the two
+/// guarantees that breaks — boot-time hydration, and `delete_expired`'s
+/// text comparison — and why clamping is preferred to rejecting. Clamping
+/// here rather than only at the two TTL-computation sites makes the encoder
+/// total for any `DateTime<Utc>` a caller of the trait supplies, including
+/// one that never went through those sites at all.
+///
+/// A present-day `now` (the only value `delete_expired` passes through
+/// here) is unaffected: the clamp is a no-op everywhere inside the range.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 pub(crate) fn to_text(ts: DateTime<Utc>) -> String {
-    ts.to_rfc3339_opts(SecondsFormat::Nanos, true)
+    clamp_expiry(ts).to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
@@ -85,6 +122,71 @@ pub(crate) fn parse_ts(s: &str) -> Result<DateTime<Utc>, RegistrationStoreError>
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|e| RegistrationStoreError::Backend(format!("invalid timestamp {s:?}: {e}")))
+}
+
+/// Log and drop a row that failed to decode during an **unscoped** read
+/// (`list_all`) instead of failing the whole read.
+///
+/// `list_all` is the boot path:
+/// `synapse_mcp::registry::McpRegistry::hydrate` calls it and
+/// `ReloadCoordinator::bootstrap_with_tracer` propagates its error, so a
+/// single undecodable row returned as `Err` stops **every replica over that
+/// store from starting** — not degraded, dead. A process that starts having
+/// skipped one unreadable row, naming it in a warning, is a strictly better
+/// outcome than a process that never starts.
+///
+/// The distinction this keeps is deliberate and narrow:
+///
+/// - a *query or connection* failure still comes back as `Err` from
+///   `fetch_all` and is still fatal to boot, exactly as before — a replica
+///   that claims a durable registry but silently started with a cold cache
+///   is worse than one that never starts;
+/// - a *row-level decode* failure is recoverable, because the rest of the
+///   table is still good.
+///
+/// `to_text`'s clamp means nothing this build writes can land here. What
+/// can is a row an *older* build persisted before the clamp existed — which
+/// is precisely the situation that needs a replica able to boot and an
+/// operator able to find the row, and `identity` (tenant, workspace, name,
+/// all plain `TEXT` that decodes even when `expires_at` does not) is what
+/// lets them delete it.
+///
+/// Scope-**exact** reads (`get`, `list_for_scope`) are deliberately left
+/// strict: there the caller asked about one row by name, and silently
+/// answering "no such row" would be a worse report than the error.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn skip_undecodable_row(
+    identity: &str,
+    decoded: Result<ScopedRegistration, RegistrationStoreError>,
+) -> Option<ScopedRegistration> {
+    decoded
+        .map_err(|error| {
+            tracing::warn!(
+                row = %identity,
+                %error,
+                "skipping an undecodable MCP registration row; it will not be hydrated, and an \
+                 operator must delete it from the registration store by hand"
+            );
+        })
+        .ok()
+}
+
+/// Warn once when an unscoped read came back at its own row cap, so a
+/// truncated hydration is never silent. See [`MAX_LIST_ALL_ROWS`].
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn warn_if_list_all_truncated(returned: usize, limit: i64) {
+    // A plain guard rather than a `match` on the predicate: clippy's
+    // `match_like_matches_macro` rejects the two-arm form for an equality
+    // check, and there is no second outcome to express.
+    if returned >= limit.max(0) as usize {
+        tracing::warn!(
+            returned,
+            limit,
+            "MCP registration store returned the maximum number of rows an unscoped read will \
+             fetch; registrations beyond this point were NOT hydrated and will resolve at an \
+             ancestor scope or not at all"
+        );
+    }
 }
 
 /// Maps an absent scope component (`None`) to the `''` sentinel the shared

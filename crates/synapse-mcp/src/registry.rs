@@ -628,6 +628,19 @@ impl McpRegistry {
     /// Returns `Ok(0)` without touching the store when `self` was built via
     /// [`McpRegistry::new`] (no store attached) — hydrating a storeless
     /// registry is a no-op, not an error.
+    ///
+    /// **A single unreadable row does not fail this call.** The error it
+    /// returns is a store-level one — a connection or query failure — and
+    /// `ReloadCoordinator::bootstrap_with_tracer` deliberately treats that
+    /// as fatal to boot. A row the backend could not *decode* is a
+    /// different matter: `RegistrationStore::list_all` logs it, naming its
+    /// tenant/workspace/name, and omits it from the result, so this method
+    /// hydrates everything else and the process starts. Failing boot
+    /// instead would mean one tenant having once sent a large
+    /// `ttl_seconds` could stop an entire fleet of replicas from ever
+    /// starting again. See
+    /// `synapse_registration_store::max_representable_expiry` for the
+    /// encoding boundary that produced such rows before it was clamped.
     pub async fn hydrate(&self) -> Result<usize, RegistrationStoreError> {
         match &self.store {
             None => Ok(0),
@@ -998,11 +1011,29 @@ impl Default for McpRegistry {
     }
 }
 
+/// `now + ttl`, clamped to the latest instant a registration store can
+/// represent.
+///
+/// The clamp is load-bearing, not defensive tidying. `ttl` comes from a
+/// caller-supplied `ttl_seconds: u64` with no upper bound, and for a TTL
+/// of roughly 2.5e11 seconds or more `checked_add_signed` happily succeeds
+/// with a year above 9999 — which a durable store then writes as a
+/// `+`-prefixed, variable-width RFC3339 string that its own reader rejects,
+/// stopping every replica from booting and, until then, being swept as
+/// already-expired by a text comparison in which `'+'` sorts below every
+/// digit. See [`synapse_registration_store::clamp_expiry`] for the whole
+/// chain and for why an absurd TTL is clamped to "effectively never" rather
+/// than rejected.
+///
+/// A `ttl` that overflows `chrono::Duration` itself (beyond roughly 8.3e12
+/// seconds) still yields `None` — no expiry — which is the same
+/// "effectively never" answer by a different route.
 fn expiry_from_ttl(ttl: Option<Duration>) -> Option<DateTime<Utc>> {
     ttl.and_then(|d| {
         chrono::Duration::from_std(d)
             .ok()
             .and_then(|cd| Utc::now().checked_add_signed(cd))
+            .map(synapse_registration_store::clamp_expiry)
     })
 }
 

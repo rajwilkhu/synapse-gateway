@@ -25,7 +25,10 @@ pub mod conformance;
 pub mod memory;
 pub mod types;
 
-pub use types::{McpScope, RegistrationSource, ScopedRegistration, Visibility};
+pub use types::{
+    clamp_expiry, max_representable_expiry, min_representable_expiry, McpScope, RegistrationSource,
+    ScopedRegistration, Visibility,
+};
 
 /// Failure modes a `RegistrationStore` backend can report.
 #[derive(Debug, Error)]
@@ -105,6 +108,23 @@ pub trait RegistrationStore: Send + Sync {
     /// only rows with `name > cursor` are returned, so the row named
     /// `cursor` itself never reappears on the next page. `limit` caps the
     /// number of rows returned.
+    ///
+    /// **"Ascending by `name`" means ascending under the backend's own
+    /// string collation, which this trait deliberately does not pin.** The
+    /// cross-backend guarantee is the narrower one that pagination actually
+    /// needs: the ordering is *total and stable* for a given backend, and
+    /// `after`'s `name > cursor` comparison uses that same ordering, so
+    /// successive pages neither skip nor repeat a row. The two in-tree
+    /// backends genuinely differ on inputs where collation shows: SQLite's
+    /// default `BINARY` collation is byte-ordinal (`'B'` `0x42` before
+    /// `'a'` `0x61`), while a Postgres `text` column orders by its
+    /// database's locale collation, which typically interleaves case
+    /// (`'a'`, `'A'`, `'b'`, `'B'`). A caller that needs one specific order
+    /// across backends must sort the result itself; the conformance suite's
+    /// pagination case therefore uses digit-suffixed names
+    /// (`server-00`…`server-04`), which order identically under every
+    /// collation, rather than asserting an order the trait does not
+    /// promise.
     async fn list_for_scope(
         &self,
         scope: &McpScope,
@@ -155,5 +175,26 @@ pub trait RegistrationStore: Send + Sync {
     /// name)`). There is no keyset cursor: hydration reads the whole table
     /// once at boot rather than paging through it the way an
     /// admin-facing listing (`list_for_scope`) must.
+    ///
+    /// **A backend may cap how many rows it returns, and may omit a row it
+    /// could not decode — neither is an error.** Both exist because this is
+    /// the *boot* path and its input is tenant-driven:
+    ///
+    /// - A cap bounds what one tenant's unbounded `POST`/`DELETE` history
+    ///   (self-service registration is not rate-limited or capped per
+    ///   scope, and every `DELETE` leaves a permanent tombstone) can make
+    ///   every replica allocate at startup. The in-tree backends cap at
+    ///   50_000 rows and warn when they hit it.
+    /// - An undecodable row is logged (naming its tenant, workspace and
+    ///   name) and skipped rather than returned as `Err`, because an `Err`
+    ///   here stops a replica booting at all: a process that starts having
+    ///   skipped one unreadable row beats a process that never starts. A
+    ///   *connection or query* failure is still an `Err`, and callers are
+    ///   expected to keep treating that as fatal.
+    ///
+    /// Both are specific to this unscoped read. The scope-exact reads
+    /// ([`RegistrationStore::get`], [`RegistrationStore::list_for_scope`])
+    /// stay strict: there the caller named what it wanted, and reporting
+    /// the failure beats quietly answering "no such row".
     async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError>;
 }

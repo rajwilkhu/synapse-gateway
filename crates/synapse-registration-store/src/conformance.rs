@@ -50,6 +50,18 @@
 //! valid-looking result, for a scope with an empty tenant and a present
 //! workspace).
 //!
+//! A thirteenth and fourteenth case,
+//! `an_absent_policy_and_an_empty_headers_map_round_trip` and
+//! `a_far_future_expires_at_stays_readable_and_survives_the_sweep`, were added
+//! by the whole-branch review, which observed that every case above writes an
+//! `expires_at` of `now ± 3600s`, a `policy` of `Some(..)` and a non-empty
+//! `headers` map — so the suite never exercised a value its own encoding
+//! could not represent, and the far-future case failed on both durable
+//! backends the moment it existed (a `+`-prefixed RFC3339 year the backends'
+//! own reader rejects, and which their text comparison in `delete_expired`
+//! sweeps as already-expired). A suite whose inputs are all comfortably
+//! mid-range proves less than its case count suggests.
+//!
 //! `concurrent_upserts_of_one_scope_yield_one_row_and_one_winner` uses a
 //! `tokio::sync::Barrier` to line every racer up at the same starting line and
 //! `tokio::spawn` to put them on the runtime's task scheduler. It only proves what
@@ -64,7 +76,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use tokio::sync::Barrier;
 
 use crate::types::{McpScope, RegistrationSource, ScopedRegistration, Visibility};
@@ -345,6 +357,15 @@ pub async fn delete_returns_false_for_an_absent_row_and_is_not_an_error(
 /// exclusive cursor: the row named `after` never reappears on the next
 /// page, and successive pages continue exactly where the prior one left
 /// off.
+///
+/// The names are deliberately digit-suffixed and share a prefix
+/// (`server-00`…`server-04`): they order identically under SQLite's
+/// byte-ordinal `BINARY` collation and under a Postgres locale collation,
+/// so this case asserts only the ordering the trait actually promises. A
+/// mixed-case or punctuated name set would order *differently* on the two
+/// in-tree backends and so cannot be asserted here — see
+/// [`RegistrationStore::list_for_scope`]'s own doc on what "ascending by
+/// name" does and does not guarantee across backends.
 pub async fn list_for_scope_is_keyset_paginated_and_exclusive_of_after(
     store: Arc<dyn RegistrationStore>,
 ) {
@@ -558,12 +579,18 @@ pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn Registrati
         .delete_expired(now)
         .await
         .expect("delete_expired must succeed");
-    assert_eq!(
-        removed, 2,
-        "exactly the two Visible rows whose expiry is at or before now — including the \
-         boundary row expiring at exactly `now` — must be removed; a backend using strict `<` \
-         would miss the boundary row and report 1; a Shadowed tombstone must never be counted \
-         here regardless of its own expiry"
+    // `>=`, not `==`: every case in this suite shares one store, so an
+    // exact count here is a claim about rows this case never wrote. It held
+    // only by accident of which cases ran first, and the next case anyone
+    // adds upstream that leaves an expired row behind would break it with no
+    // defect in any backend. The two named-absence assertions below carry
+    // what the count was really pinning — including the `<` vs `<=` boundary
+    // a backend could get wrong — and the tombstone assertion at the end
+    // carries the rest.
+    assert!(
+        removed >= 2,
+        "both Visible rows whose expiry is at or before now — including the boundary row \
+         expiring at exactly `now` — must be removed, so at least 2; got {removed}"
     );
 
     assert!(
@@ -1010,6 +1037,153 @@ pub async fn upsert_rejects_an_empty_string_tenant_or_workspace_component(
     );
 }
 
+// --- Values at the edge of what a backend's own encoding can represent. ---
+
+/// A far-future `expires_at` — past the year a fixed-width textual encoding
+/// of an instant can represent — must leave the row **readable** and must
+/// not be mistaken for an already-expired one.
+///
+/// Every other case in this suite writes `expires_at` as `now ± 3600s`,
+/// which is exactly why a defect sitting above year 9999 passed all of
+/// them. `to_rfc3339_opts` — the encoding both in-tree durable backends use
+/// — is fixed-width and zero-padded only for years `0000..=9999`; above
+/// that it emits a `+`-prefixed, variable-width year
+/// (`+11533-08-12T20:48:44.000000000Z`) that strict RFC3339 parsing then
+/// refuses to read back. Two separate guarantees break at once when that
+/// happens, and this case pins both:
+///
+/// - **The row must still decode.** A backend that writes a value its own
+///   reader rejects has created a row that no `get` and no
+///   [`RegistrationStore::list_all`] can return — and `list_all` is the
+///   boot path (`synapse_mcp::registry::McpRegistry::hydrate`), so one such
+///   row can stop a whole fleet of replicas starting. A backend whose
+///   encoding cannot represent the value must clamp it to the latest
+///   instant it *can* represent (see
+///   [`crate::types::max_representable_expiry`]), never persist something
+///   it can no longer read.
+/// - **The sweep must not take it.** [`RegistrationStore::delete_expired`]
+///   is free to compare `expires_at` in its stored representation, which
+///   only agrees with chronological ordering while every stored value is
+///   the same shape: `'+'` is `0x2B` and sorts *below* `'2'`, so a
+///   `+11533-…` row compares as older than a present-day `now` and gets
+///   deleted as though it had expired — silently destroying a live
+///   registration.
+///
+/// An in-memory backend that holds the instant natively passes this case
+/// unchanged; the point of the case is that a *textual* backend must reach
+/// the same answer.
+pub async fn a_far_future_expires_at_stays_readable_and_survives_the_sweep(
+    store: Arc<dyn RegistrationStore>,
+) {
+    let scope = McpScope::tenant("conformance-far-future-tenant");
+    let now = Utc::now();
+    let far_future = NaiveDate::from_ymd_opt(11533, 8, 12)
+        .and_then(|d| d.and_hms_opt(20, 48, 44))
+        .map(|dt| dt.and_utc())
+        .expect("11533-08-12T20:48:44Z is a valid instant");
+
+    let reg = ScopedRegistration {
+        expires_at: Some(far_future),
+        ..sample_registration(
+            scope.clone(),
+            "far-future-server",
+            "https://far-future.internal/mcp",
+        )
+    };
+    store
+        .upsert(&reg)
+        .await
+        .expect("upsert must accept a far-future expires_at");
+
+    let fetched = store
+        .get(&scope, "far-future-server")
+        .await
+        .expect(
+            "get must not fail on a far-future expires_at — a backend whose encoding cannot \
+             represent the value must clamp it on the way in, never write a row its own reader \
+             rejects",
+        )
+        .expect("the row must still exist after upserting a far-future expires_at");
+    let fetched_expiry = fetched
+        .expires_at
+        .expect("a far-future expires_at must not round-trip as None");
+    assert!(
+        fetched_expiry > now,
+        "a far-future expires_at must still read back as being in the future, not as an \
+         already-expired instant: got {fetched_expiry:?} against a now of {now:?}"
+    );
+
+    let rows = store.list_all().await.expect(
+        "list_all must not fail because one row holds a far-future expires_at — this is the \
+         boot-time hydration path, and failing it stops every replica starting",
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.scope == scope && r.name == "far-future-server"),
+        "list_all must surface the far-future row, not silently omit it: {rows:?}"
+    );
+
+    store
+        .delete_expired(now)
+        .await
+        .expect("delete_expired must succeed");
+    assert!(
+        store
+            .get(&scope, "far-future-server")
+            .await
+            .expect("get after delete_expired")
+            .is_some(),
+        "delete_expired(now) must never remove a row expiring far in the future — a backend \
+         comparing a variable-width encoding as text would sweep it, since '+' sorts below any \
+         digit"
+    );
+}
+
+/// `policy: None` and an **empty** `headers` map round-trip as `None` and
+/// empty — not as `Some("")` and not as a populated map.
+///
+/// Every other case in this suite builds its rows through
+/// `sample_registration`, which always sets `policy: Some("strict-tools")`
+/// and a one-entry `headers` map, so neither absent value was ever
+/// exercised: a backend that encoded a missing policy as `''` (which
+/// `col_to_scope_part`'s own sentinel convention would make a tempting
+/// choice) or that skipped writing an empty `headers` map altogether would
+/// have passed the whole suite.
+pub async fn an_absent_policy_and_an_empty_headers_map_round_trip(
+    store: Arc<dyn RegistrationStore>,
+) {
+    let scope = McpScope::tenant("conformance-empty-optional-fields-tenant");
+    let reg = ScopedRegistration {
+        scope: scope.clone(),
+        name: "empty-optional-fields-server".to_string(),
+        url: "https://empty-optional-fields.internal/mcp".to_string(),
+        policy: None,
+        headers: HashMap::new(),
+        visibility: Visibility::Visible,
+        source: RegistrationSource::Runtime,
+        expires_at: None,
+    };
+    store
+        .upsert(&reg)
+        .await
+        .expect("upsert with no policy and no headers");
+
+    let fetched = store
+        .get(&scope, "empty-optional-fields-server")
+        .await
+        .expect("get")
+        .expect("row must exist after upsert");
+    assert_eq!(
+        fetched.policy, None,
+        "an absent policy must round-trip as None, never as Some(\"\")"
+    );
+    assert!(
+        fetched.headers.is_empty(),
+        "an empty headers map must round-trip empty, not populated: {:?}",
+        fetched.headers
+    );
+}
+
 /// Runs every conformance case against `store` in turn. Requires a
 /// multi-threaded async runtime to call into (see the module doc above) for
 /// the concurrent case to actually prove what it claims.
@@ -1025,5 +1199,11 @@ pub async fn run_conformance_suite(store: Arc<dyn RegistrationStore>) {
     a_shadowed_visibility_round_trips_distinctly_from_an_absent_row(Arc::clone(&store)).await;
     upsert_rejects_a_scope_with_workspace_but_no_tenant(Arc::clone(&store)).await;
     upsert_rejects_an_empty_string_tenant_or_workspace_component(Arc::clone(&store)).await;
-    list_all_returns_every_row_at_every_scope(store).await;
+    list_all_returns_every_row_at_every_scope(Arc::clone(&store)).await;
+    an_absent_policy_and_an_empty_headers_map_round_trip(Arc::clone(&store)).await;
+    // Last, deliberately: this is the only case that calls `delete_expired`
+    // besides `delete_expired_removes_only_rows_past_now`, and the suite
+    // shares one store across every case — running it at the end keeps its
+    // sweep from reaching a row a later case still depends on.
+    a_far_future_expires_at_stays_readable_and_survives_the_sweep(store).await;
 }

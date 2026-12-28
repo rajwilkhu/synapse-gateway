@@ -44,6 +44,30 @@
 -- `RegistrationStore::upsert`), so neither column may carry a CHECK that
 -- would reject an empty value.
 --
+-- CREDENTIALS AT REST. `headers` holds the outbound headers the gateway
+-- attaches when it calls the registered upstream — the field whose whole
+-- purpose is `Authorization: Bearer ...` — serialised to JSON and written
+-- here **verbatim and unencrypted**. Before tenant-scoped registration these
+-- values lived only in process memory, reaching it from `config/mcp.toml`'s
+-- `${ENV_VAR}` indirection precisely so they were never in a file; a
+-- self-service registration persists them. Consequences an operator must
+-- plan for: the registration DSN is a secret store and has to be treated as
+-- one (filesystem permissions, an encrypted volume, or Postgres TDE), and
+-- database backups, snapshots and read replicas now carry every tenant's
+-- upstream credentials. `ScopedRegistration`'s hand-written `Debug` redacts
+-- these values, so they do not reach logs; nothing redacts them here.
+--
+-- `expires_at` is RFC3339 TEXT, not a native timestamp type, so that one
+-- encoding serves both backends and `expires_at <= ?` can compare as text
+-- (see `registry/sqlite.rs`'s `delete_expired`). That comparison is only
+-- chronologically correct while every stored value is fixed-width and
+-- zero-padded, which holds for years 0000..=9999 and not outside them;
+-- `registry/mod.rs`'s `to_text` clamps through
+-- `synapse_registration_store::clamp_expiry` to enforce it. A row written
+-- by a build predating that clamp may hold a `+11533-...`-shaped value: it
+-- is undecodable, `list_all` logs and skips it rather than failing boot, and
+-- an operator must `DELETE` it by hand.
+--
 -- No secondary index: the composite PRIMARY KEY's own implicit unique index
 -- on exactly (tenant, workspace, name) already serves both `get`'s
 -- exact-match lookup and `list_for_scope`'s range scan

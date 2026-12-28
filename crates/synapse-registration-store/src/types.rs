@@ -1,5 +1,69 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use std::collections::HashMap;
+
+/// The latest instant a fixed-width textual encoding of
+/// [`ScopedRegistration::expires_at`] can represent:
+/// `9999-12-31T23:59:59.999999999Z`.
+///
+/// Both in-tree durable backends persist `expires_at` as RFC3339 text
+/// (`synapse::registry::to_text`, built on
+/// `DateTime::to_rfc3339_opts`). That output is fixed-width and zero-padded
+/// only for years `0000..=9999`; above or below that range it gains a `+`
+/// or `-` sign and a variable number of year digits — `+11533-08-12T…` —
+/// which `DateTime::parse_from_rfc3339`, strictly four-digit-year, then
+/// refuses to read back. Two guarantees rest on that fixed width:
+///
+/// - reading is **total** over everything the encoder wrote, so one row can
+///   never make `RegistrationStore::list_all` (and with it every replica's
+///   boot-time `synapse_mcp::registry::McpRegistry::hydrate`) fail; and
+/// - `RegistrationStore::delete_expired`'s comparison of `expires_at`
+///   **as text** agrees with chronological ordering — `'+'` is `0x2B` and
+///   sorts below every digit, so a `+11533-…` row would compare as older
+///   than a present-day `now` and be swept as though it had expired.
+///
+/// [`clamp_expiry`] is what holds that invariant up; before it existed
+/// nothing did, and the invariant was merely asserted in a comment.
+pub fn max_representable_expiry() -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(9999, 12, 31)
+        .and_then(|d| d.and_hms_nano_opt(23, 59, 59, 999_999_999))
+        .map(|dt| dt.and_utc())
+        .expect("9999-12-31T23:59:59.999999999Z is a valid instant")
+}
+
+/// The earliest instant that same encoding can represent:
+/// `0000-01-01T00:00:00Z`. See [`max_representable_expiry`] for why the
+/// bound exists; a year below `0000` acquires a `-` sign and breaks the
+/// identical way a year above `9999` does.
+///
+/// Nothing in-tree can reach this bound — every `expires_at` the gateway
+/// computes is `now` plus a non-negative TTL — but [`clamp_expiry`] covers
+/// it anyway so that the encoder is total for *any* `DateTime<Utc>` a
+/// third-party caller of the trait hands it, rather than only for the
+/// inputs the in-tree callers happen to produce.
+pub fn min_representable_expiry() -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(0, 1, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|dt| dt.and_utc())
+        .expect("0000-01-01T00:00:00Z is a valid instant")
+}
+
+/// Clamp `ts` into the inclusive range [`min_representable_expiry`] ..=
+/// [`max_representable_expiry`].
+///
+/// Called at both ends of the write path — where an `expires_at` is
+/// *computed* from a caller's TTL (`synapse_mcp::registry`'s
+/// `expiry_from_ttl` and the self-service route's `expiry_from_ttl_secs`)
+/// and again where it is *encoded* for storage (`synapse::registry::to_text`)
+/// — so that a value outside the representable range can neither enter the
+/// system nor reach a backend from a caller that bypassed the first.
+///
+/// Clamping rather than rejecting is deliberate: a caller asking for a TTL
+/// of 300 billion seconds means "effectively never", and answering it with
+/// "expires at the maximum representable instant" is a better answer than
+/// either a `400` or an unreadable row.
+pub fn clamp_expiry(ts: DateTime<Utc>) -> DateTime<Utc> {
+    ts.clamp(min_representable_expiry(), max_representable_expiry())
+}
 
 /// Visibility state of a scoped registration.
 #[derive(Clone, PartialEq, Debug)]
