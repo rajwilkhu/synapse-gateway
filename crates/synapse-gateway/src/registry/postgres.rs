@@ -75,9 +75,9 @@ use synapse_registration_store::{
 };
 
 use super::{
-    col_to_scope_part, db_err, parse_ts, scope_part_to_col, skip_undecodable_row, source_from_str,
-    source_to_str, to_text, visibility_from_str, visibility_to_str, warn_if_list_all_truncated,
-    MAX_LIST_ALL_ROWS,
+    col_to_scope_part, db_err, list_all_fetch_limit, parse_ts, scope_part_to_col,
+    skip_undecodable_row, source_from_str, source_to_str, to_text, visibility_from_str,
+    visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
 };
 
 /// `sqlite.rs`'s `row_identity`, for `PgRow` — see its doc.
@@ -294,16 +294,21 @@ impl RegistrationStore for PostgresRegistrationStore {
     /// unscoped boot-time read must bound its result and must not let one
     /// undecodable row stop every replica starting.
     async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+        // `MAX_LIST_ALL_ROWS + 1`: one probe row beyond the cap, so a table
+        // holding exactly the cap can be told apart from one holding more
+        // (see `is_list_all_truncated`). `take` drops it again before any
+        // decode.
         let rows = sqlx::query(
             "SELECT * FROM mcp_registrations ORDER BY tenant, workspace, name LIMIT $1",
         )
-        .bind(MAX_LIST_ALL_ROWS)
+        .bind(list_all_fetch_limit(MAX_LIST_ALL_ROWS))
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
         warn_if_list_all_truncated(rows.len(), MAX_LIST_ALL_ROWS);
         Ok(rows
             .iter()
+            .take(MAX_LIST_ALL_ROWS.max(0) as usize)
             .filter_map(|row| skip_undecodable_row(&row_identity(row), row_to_registration(row)))
             .collect())
     }

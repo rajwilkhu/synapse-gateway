@@ -83,7 +83,7 @@ Both components are ignored when empty, a workspace never substitutes for a miss
 caller with no tenant resolves at **fleet** scope. A scope with a workspace but no tenant is invalid
 and is rejected at registration, as is an empty-string tenant or workspace component.
 
-:::warning Tenant scoping is an isolation boundary only under `SYNAPSE_AUTH_MODE=strict`
+:::warning[Tenant scoping is an isolation boundary only under `SYNAPSE_AUTH_MODE=strict`]
 
 How much of a boundary the owning scope is depends entirely on
 [`SYNAPSE_AUTH_MODE`](security.md), and **the default is the weakest
@@ -264,15 +264,7 @@ Each backend sits behind its own non-default Cargo feature — `registrations-sq
 a message saying which feature is missing. Both backends create their schema on connect from the
 same `migrations/0003_mcp_registrations.sql`, so there is no separate migration runner to invoke.
 
-How the store and memory relate:
-
-- **Write-through, not write-behind.** `POST` and `DELETE` persist first and mutate memory only once
-  the store write succeeded, which is why a store failure is a `503` rather than a success that
-  memory alone believes.
-- **A deregistration is persisted as a tombstone, never as a row deletion.** Deleting the row would
-  let a restart (or another replica's load) see no row at all and fall through to a
-  differently-credentialed parent scope.
-:::danger Credentials at rest
+:::danger[Credentials at rest]
 
 A registration's `headers` — the field whose purpose is `Authorization: Bearer …` — are serialised
 to JSON and written to the store **verbatim and unencrypted**. Before tenant-scoped registration
@@ -290,6 +282,14 @@ they do not reach logs or API responses. Nothing redacts them in the store itsel
 
 :::
 
+How the store and memory relate:
+
+- **Write-through, not write-behind.** `POST` and `DELETE` persist first and mutate memory only once
+  the store write succeeded, which is why a store failure is a `503` rather than a success that
+  memory alone believes.
+- **A deregistration is persisted as a tombstone, never as a row deletion.** Deleting the row would
+  let a restart (or another replica's load) see no row at all and fall through to a
+  differently-credentialed parent scope.
 - **Rows are loaded back into memory once, at boot**, before declarative config is reconciled — so a
   `config/mcp.toml` or CRD entry deterministically overrides a stale persisted row of the same name,
   and keeps overriding it on every subsequent reload. A reload re-reconciles declarative config but

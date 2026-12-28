@@ -1094,6 +1094,50 @@ fn is_registration_expired(reg: &ScopedRegistration, now: DateTime<Utc>) -> bool
 mod tests {
     use super::*;
 
+    /// `register_scoped_detailed` reports [`RegisterOutcome::Invalid`] for an
+    /// input the registration itself rejects, and persists nothing.
+    ///
+    /// This arm is unreachable from the two routes that map it — both
+    /// validate `name`/`url`/`headers` with these same functions before
+    /// calling, so a bad payload never gets this far — which is exactly why
+    /// it had no assertion anywhere and appeared only inside two `match`
+    /// arms. The method is public API returning an exhaustively-matchable
+    /// enum, though, so a direct caller can reach it, and the variant's
+    /// meaning is a promise to that caller rather than to the handlers. A
+    /// name with spaces fails `is_valid_server_name`, which permits only
+    /// ASCII alphanumerics, `.`, `_` and `-`.
+    #[tokio::test]
+    async fn register_scoped_detailed_reports_invalid_for_a_rejected_name() {
+        let registry = McpRegistry::new();
+        let scope = McpScope::tenant("acme");
+
+        let outcome = registry
+            .register_scoped_detailed(ScopedRegistration {
+                scope: scope.clone(),
+                name: "not a valid name".to_string(),
+                url: "https://crm.acme.internal/mcp".to_string(),
+                policy: None,
+                headers: HashMap::new(),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await;
+
+        assert_eq!(
+            outcome,
+            RegisterOutcome::Invalid,
+            "a name the registry's own validator rejects must report Invalid, never \
+             StoreUnavailable — a storeless registry has no store to be unavailable"
+        );
+        assert!(
+            registry
+                .resolve_scoped_at(&scope, "not a valid name", Utc::now())
+                .is_none(),
+            "a rejected registration must not have been applied to memory either"
+        );
+    }
+
     #[tokio::test]
     async fn register_then_resolve_returns_url() {
         let r = McpRegistry::new();

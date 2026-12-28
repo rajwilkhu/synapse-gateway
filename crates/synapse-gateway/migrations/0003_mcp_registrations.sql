@@ -65,8 +65,13 @@
 -- `registry/mod.rs`'s `to_text` clamps through
 -- `synapse_registration_store::clamp_expiry` to enforce it. A row written
 -- by a build predating that clamp may hold a `+11533-...`-shaped value: it
--- is undecodable, `list_all` logs and skips it rather than failing boot, and
--- an operator must `DELETE` it by hand.
+-- is undecodable, and `list_all` logs and skips it rather than failing boot.
+-- Such a row is then normally removed on its own, by the very comparison
+-- that makes it dangerous — `'+'` sorts below every digit, so
+-- `expires_at <= <now>` matches it and the background expiry sweep deletes
+-- it. The exception is `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS=0`, which
+-- disables that sweep: there the row is permanent and an operator must
+-- `DELETE` it by hand, which is what the skipped-row warning names it for.
 --
 -- No secondary index: the composite PRIMARY KEY's own implicit unique index
 -- on exactly (tenant, workspace, name) already serves both `get`'s

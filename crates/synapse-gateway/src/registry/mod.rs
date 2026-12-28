@@ -149,7 +149,15 @@ pub(crate) fn parse_ts(s: &str) -> Result<DateTime<Utc>, RegistrationStoreError>
 /// is precisely the situation that needs a replica able to boot and an
 /// operator able to find the row, and `identity` (tenant, workspace, name,
 /// all plain `TEXT` that decodes even when `expires_at` does not) is what
-/// lets them delete it.
+/// lets them find it.
+///
+/// Such a legacy row is usually not the operator's problem for long: the
+/// background expiry sweep deletes it by the very comparison that makes it
+/// dangerous, since `'+'` sorts below every digit and so
+/// `expires_at <= <now>` matches it. With
+/// `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS=0` that sweep never runs, and then
+/// the row is permanent and only a hand-written `DELETE` removes it — which
+/// is the case the warning below is really written for.
 ///
 /// Scope-**exact** reads (`get`, `list_for_scope`) are deliberately left
 /// strict: there the caller asked about one row by name, and silently
@@ -164,29 +172,53 @@ pub(crate) fn skip_undecodable_row(
             tracing::warn!(
                 row = %identity,
                 %error,
-                "skipping an undecodable MCP registration row; it will not be hydrated, and an \
-                 operator must delete it from the registration store by hand"
+                "skipping an undecodable MCP registration row; it will not be hydrated. The \
+                 expiry sweep normally removes such a row on its own; with \
+                 SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS=0 it is permanent and must be DELETEd by hand"
             );
         })
         .ok()
 }
 
-/// Warn once when an unscoped read came back at its own row cap, so a
-/// truncated hydration is never silent. See [`MAX_LIST_ALL_ROWS`].
+/// Whether an unscoped read that asked for `limit + 1` rows and got
+/// `fetched` of them actually had to truncate.
+///
+/// Strictly `>`, and the extra row is what makes that answerable at all.
+/// Asking for exactly `limit` and warning at `fetched >= limit` cannot tell
+/// a table holding precisely `limit` rows — nothing lost — from one holding
+/// a million, so it cried wolf on the first and told the truth only by
+/// coincidence on the second. Fetching one row beyond the cap and reporting
+/// `fetched > limit` distinguishes them, at the cost of one row's decode
+/// being discarded in the truncating case.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
-pub(crate) fn warn_if_list_all_truncated(returned: usize, limit: i64) {
+pub(crate) fn is_list_all_truncated(fetched: usize, limit: i64) -> bool {
+    fetched > limit.max(0) as usize
+}
+
+/// Warn when an unscoped read had to truncate, so a partial hydration is
+/// never silent. See [`MAX_LIST_ALL_ROWS`] and [`is_list_all_truncated`].
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn warn_if_list_all_truncated(fetched: usize, limit: i64) {
     // A plain guard rather than a `match` on the predicate: clippy's
-    // `match_like_matches_macro` rejects the two-arm form for an equality
-    // check, and there is no second outcome to express.
-    if returned >= limit.max(0) as usize {
+    // `match_like_matches_macro` rejects the two-arm form for a boolean, and
+    // there is no second outcome to express.
+    if is_list_all_truncated(fetched, limit) {
         tracing::warn!(
-            returned,
             limit,
-            "MCP registration store returned the maximum number of rows an unscoped read will \
-             fetch; registrations beyond this point were NOT hydrated and will resolve at an \
-             ancestor scope or not at all"
+            "MCP registration store holds more rows than an unscoped read will fetch; \
+             registrations beyond this cap were NOT hydrated and will resolve at an ancestor \
+             scope or not at all"
         );
     }
+}
+
+/// The cap plus the one probe row an unscoped read fetches to tell a full
+/// table from a truncated one. Saturating so a caller-supplied
+/// `i64::MAX` cap cannot overflow into a negative `LIMIT`, which SQLite
+/// reads as unbounded.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn list_all_fetch_limit(limit: i64) -> i64 {
+    limit.saturating_add(1)
 }
 
 /// Maps an absent scope component (`None`) to the `''` sentinel the shared

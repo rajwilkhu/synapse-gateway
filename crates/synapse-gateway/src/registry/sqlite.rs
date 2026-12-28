@@ -53,9 +53,9 @@ use synapse_registration_store::{
 };
 
 use super::{
-    col_to_scope_part, db_err, parse_ts, scope_part_to_col, skip_undecodable_row, source_from_str,
-    source_to_str, to_text, visibility_from_str, visibility_to_str, warn_if_list_all_truncated,
-    MAX_LIST_ALL_ROWS,
+    col_to_scope_part, db_err, list_all_fetch_limit, parse_ts, scope_part_to_col,
+    skip_undecodable_row, source_from_str, source_to_str, to_text, visibility_from_str,
+    visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
 };
 
 /// A row's `(tenant, workspace, name)` identity, rendered for a log line
@@ -111,15 +111,20 @@ async fn list_all_capped(
     pool: &SqlitePool,
     limit: i64,
 ) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+    // `limit + 1`: one row beyond the cap, purely as a probe, so that a
+    // table holding exactly `limit` rows can be told apart from one holding
+    // more — see `is_list_all_truncated`. The probe row is counted and then
+    // dropped by `take`, never decoded or returned.
     let rows =
         sqlx::query("SELECT * FROM mcp_registrations ORDER BY tenant, workspace, name LIMIT ?")
-            .bind(limit)
+            .bind(list_all_fetch_limit(limit))
             .fetch_all(pool)
             .await
             .map_err(db_err)?;
     warn_if_list_all_truncated(rows.len(), limit);
     Ok(rows
         .iter()
+        .take(limit.max(0) as usize)
         .filter_map(|row| skip_undecodable_row(&row_identity(row), row_to_registration(row)))
         .collect())
 }
@@ -324,6 +329,7 @@ impl RegistrationStore for SqliteRegistrationStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{is_list_all_truncated, list_all_fetch_limit};
     use super::*;
     use std::collections::HashMap;
     use synapse_registration_store::RegistrationSource;
@@ -366,6 +372,46 @@ mod tests {
             rows.len(),
             2,
             "the unscoped read must stop at its cap, not return every row: {rows:?}"
+        );
+
+        // The probe row is counted, not returned: at a cap of three the same
+        // three rows all come back, which is what distinguishes "exactly
+        // full" from "truncated" below.
+        let all = list_all_capped(&store.pool, 3).await.expect("list_all");
+        assert_eq!(
+            all.len(),
+            3,
+            "a table holding exactly the cap must return every row, not cap minus the probe: \
+             {all:?}"
+        );
+    }
+
+    /// Truncation is reported on `fetched > limit`, never `>=`.
+    ///
+    /// The unscoped read asks for `limit + 1` rows precisely so this is
+    /// answerable: a table holding exactly `limit` rows has lost nothing and
+    /// must not warn, and only the extra probe row tells it apart from a
+    /// table holding more. Warning at `>=` cried wolf on the first case.
+    #[test]
+    fn truncation_is_reported_only_when_a_row_was_actually_left_behind() {
+        assert_eq!(
+            list_all_fetch_limit(MAX_LIST_ALL_ROWS),
+            50_001,
+            "the read must ask for one row beyond the cap"
+        );
+        assert!(
+            !is_list_all_truncated(50_000, MAX_LIST_ALL_ROWS),
+            "a table holding exactly the cap has truncated nothing and must not warn"
+        );
+        assert!(
+            is_list_all_truncated(50_001, MAX_LIST_ALL_ROWS),
+            "the probe row coming back means rows were left behind, which must warn"
+        );
+        assert_eq!(
+            list_all_fetch_limit(i64::MAX),
+            i64::MAX,
+            "a saturating increment: wrapping would bind a negative LIMIT, which SQLite reads as \
+             unbounded"
         );
     }
 

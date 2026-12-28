@@ -86,7 +86,7 @@ un tenant ausente, y un cliente sin tenant se resuelve en el alcance de **flota*
 workspace pero sin tenant es inválido y se rechaza al registrar, igual que un componente tenant o
 workspace con cadena vacía.
 
-:::warning El alcance por tenant solo es una frontera de aislamiento con `SYNAPSE_AUTH_MODE=strict`
+:::warning[El alcance por tenant solo es una frontera de aislamiento con `SYNAPSE_AUTH_MODE=strict`]
 
 Cuánta frontera es el alcance propietario depende por completo de
 [`SYNAPSE_AUTH_MODE`](security.md), y **el valor por defecto es el ajuste más débil**:
@@ -277,15 +277,7 @@ arranque con un mensaje que indica qué feature falta. Ambos backends crean su e
 partir del mismo `migrations/0003_mcp_registrations.sql`, así que no hay ningún ejecutor de
 migraciones aparte que invocar.
 
-Cómo se relacionan el almacén y la memoria:
-
-- **Escritura directa (write-through), no diferida.** `POST` y `DELETE` persisten primero y solo
-  mutan la memoria cuando la escritura en el almacén ha tenido éxito; por eso un fallo del almacén
-  es un `503` y no un éxito que solo la memoria cree.
-- **Una baja se persiste como lápida, nunca como borrado de fila.** Borrar la fila haría que un
-  reinicio (o la carga de otra réplica) no viera fila alguna y cayera hacia un alcance padre con
-  credenciales distintas.
-:::danger Credenciales en reposo
+:::danger[Credenciales en reposo]
 
 Los `headers` de un registro —el campo cuyo propósito es `Authorization: Bearer …`— se serializan a
 JSON y se escriben en el almacén **literalmente y sin cifrar**. Antes del registro con alcance por
@@ -304,6 +296,14 @@ así que no llegan a los logs ni a las respuestas de la API. Nada los redacta en
 
 :::
 
+Cómo se relacionan el almacén y la memoria:
+
+- **Escritura directa (write-through), no diferida.** `POST` y `DELETE` persisten primero y solo
+  mutan la memoria cuando la escritura en el almacén ha tenido éxito; por eso un fallo del almacén
+  es un `503` y no un éxito que solo la memoria cree.
+- **Una baja se persiste como lápida, nunca como borrado de fila.** Borrar la fila haría que un
+  reinicio (o la carga de otra réplica) no viera fila alguna y cayera hacia un alcance padre con
+  credenciales distintas.
 - **Las filas se cargan en memoria una sola vez, al arrancar**, antes de reconciliar la
   configuración declarativa, de modo que una entrada de `config/mcp.toml` o de un CRD anula de forma
   determinista una fila persistida obsoleta con el mismo nombre, y la sigue anulando en cada recarga
