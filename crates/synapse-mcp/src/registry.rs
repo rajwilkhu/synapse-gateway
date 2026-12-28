@@ -331,6 +331,39 @@ pub enum DeregisterOutcome {
     StoreUnavailable,
 }
 
+/// What [`McpRegistry::register_with_options_detailed`] actually did.
+///
+/// The registration counterpart of [`DeregisterOutcome`], and it exists for
+/// the same reason. The `bool` the plain registration methods return had one
+/// meaning before this crate grew a durable store — "your input failed
+/// validation" — and now has two, because a write-through store failure also
+/// returns `false`. Those are opposite answers to give a caller: one is the
+/// caller's fault, the other the deployment's. This crate's own admin route
+/// mapped `false` to `400 Bad Request`, which was correct while `false` meant
+/// only validation and became a misattribution once it also meant an outage —
+/// sending an operator to debug a payload that was fine.
+///
+/// Only the registration call itself can make this distinction. A caller that
+/// re-validates its own input beforehand and infers "so `false` must be the
+/// store" is reasoning about this function's body rather than reading an
+/// answer from it, and that inference stops holding the moment a validation
+/// rule is added in one place and not the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterOutcome {
+    /// The row is registered: persisted first when a store is attached, then
+    /// applied to memory.
+    Registered,
+    /// Nothing was written, because the scope, name, URL, or outbound headers
+    /// failed validation — see [`McpRegistry::register_scoped`] for exactly
+    /// which are checked, and for the `Visibility::Shadowed` exemption.
+    Invalid,
+    /// The input was fine, but the attached store's `upsert` failed, so memory
+    /// was deliberately left unchanged (write-through, not write-behind).
+    /// Nothing was registered. Never returned by a storeless registry
+    /// ([`McpRegistry::new`]), whose memory-only mutation cannot fail.
+    StoreUnavailable,
+}
+
 /// A scoped registry row: the resolved upstream plus its tombstone state.
 #[derive(Clone)]
 struct ScopedEntry {
@@ -403,18 +436,27 @@ impl McpRegistry {
     /// `reg.headers` fail validation, or when a store is attached and its
     /// write fails. A thin wrapper over [`McpRegistry::register_scoped`] at
     /// [`McpScope::fleet`] — see this module's own doc.
+    ///
+    /// The `bool` conflates those two cases; use
+    /// [`McpRegistry::register_with_options_detailed`] when the caller has to
+    /// tell a rejected input from a store outage. This signature is kept as
+    /// it is because it is published API.
     pub async fn register_with_options(&self, reg: McpRegistration) -> bool {
-        self.register_scoped(ScopedRegistration {
-            scope: McpScope::fleet(),
-            name: reg.name,
-            url: reg.url,
-            policy: reg.policy,
-            headers: reg.headers,
-            visibility: Visibility::Visible,
-            source: RegistrationSource::Runtime,
-            expires_at: expiry_from_ttl(reg.ttl),
-        })
-        .await
+        self.register_with_options_detailed(reg).await == RegisterOutcome::Registered
+    }
+
+    /// Like [`McpRegistry::register_with_options`], but reports **which of the
+    /// two things** that method's `false` conflates actually happened: see
+    /// [`RegisterOutcome`], whose own doc explains why a caller answering a
+    /// client needs the distinction and why only this call can make it.
+    ///
+    /// Added rather than changing `register_with_options`'s return type
+    /// because that signature is published on `main`; this mirrors
+    /// [`McpRegistry::deregister_scoped`]'s [`DeregisterOutcome`] and
+    /// [`McpRegistry::resolve_scoped_detailed_at`], which took the same
+    /// shape for the same reason.
+    pub async fn register_with_options_detailed(&self, reg: McpRegistration) -> RegisterOutcome {
+        self.register_scoped_detailed(fleet_registration(reg)).await
     }
 
     /// Register (or hot-swap replace) a scoped upstream. Returns `false`
@@ -448,7 +490,24 @@ impl McpRegistry {
     /// `false` and leaves memory exactly as it was, so memory can never run
     /// ahead of the store. With no store attached, this behaves exactly as
     /// it always has: an in-memory-only insert that cannot fail.
+    /// The `bool` conflates a rejected input with a store outage; this
+    /// method's body lives in [`McpRegistry::register_scoped_detailed`],
+    /// which keeps them apart. This signature is unchanged because it is
+    /// published API.
     pub async fn register_scoped(&self, reg: ScopedRegistration) -> bool {
+        self.register_scoped_detailed(reg).await == RegisterOutcome::Registered
+    }
+
+    /// [`McpRegistry::register_scoped`]'s body, reporting a
+    /// [`RegisterOutcome`] instead of collapsing it to a `bool`.
+    ///
+    /// Private rather than `pub`: the one caller that needs the distinction
+    /// today reaches it through
+    /// [`McpRegistry::register_with_options_detailed`], and this crate treats
+    /// a public method with no caller as a defect rather than as
+    /// future-proofing (the same judgement Task 7 applied to an uncalled
+    /// trait method). Promote it if a scope-keyed caller ever needs it.
+    async fn register_scoped_detailed(&self, reg: ScopedRegistration) -> RegisterOutcome {
         match (
             reg.scope.validate().is_ok(),
             is_valid_server_name(&reg.name),
@@ -459,7 +518,7 @@ impl McpRegistry {
                         policy: normalize_policy(reg.policy),
                         ..reg
                     };
-                    self.write_through_scoped(reg).await
+                    self.write_through_outcome(reg).await
                 }
                 Visibility::Visible => match (
                     validate_upstream_url(&reg.url),
@@ -471,12 +530,24 @@ impl McpRegistry {
                             policy: normalize_policy(reg.policy),
                             ..reg
                         };
-                        self.write_through_scoped(reg).await
+                        self.write_through_outcome(reg).await
                     }
-                    _ => false,
+                    _ => RegisterOutcome::Invalid,
                 },
             },
-            _ => false,
+            _ => RegisterOutcome::Invalid,
+        }
+    }
+
+    /// [`McpRegistry::write_through_scoped`] as a [`RegisterOutcome`]. The
+    /// mapping is exact in both directions: that method returns `false` only
+    /// when an attached store's `upsert` failed — every validation rejection
+    /// happens before it is ever called, and a storeless registry's insert
+    /// cannot fail.
+    async fn write_through_outcome(&self, reg: ScopedRegistration) -> RegisterOutcome {
+        match self.write_through_scoped(reg).await {
+            true => RegisterOutcome::Registered,
+            false => RegisterOutcome::StoreUnavailable,
         }
     }
 
@@ -933,6 +1004,22 @@ fn expiry_from_ttl(ttl: Option<Duration>) -> Option<DateTime<Utc>> {
             .ok()
             .and_then(|cd| Utc::now().checked_add_signed(cd))
     })
+}
+
+/// The fleet-scoped [`ScopedRegistration`] a legacy [`McpRegistration`]
+/// denotes. Shared by [`McpRegistry::register_with_options`] and its
+/// `_detailed` sibling so the two cannot drift in what they build.
+fn fleet_registration(reg: McpRegistration) -> ScopedRegistration {
+    ScopedRegistration {
+        scope: McpScope::fleet(),
+        name: reg.name,
+        url: reg.url,
+        policy: reg.policy,
+        headers: reg.headers,
+        visibility: Visibility::Visible,
+        source: RegistrationSource::Runtime,
+        expires_at: expiry_from_ttl(reg.ttl),
+    }
 }
 
 /// The one expiry boundary (`now >= expires_at`) [`is_expired`] and

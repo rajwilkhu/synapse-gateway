@@ -299,9 +299,11 @@ curl -s -X POST http://127.0.0.1:8081/internal/mcp/servers \
 | `policy` | string | No | Nombre opcional de política de `guardrails.toml` usada por `synapse-gateway` (`GuardLane::Mcp`). |
 | `headers` | object | No | Mapa opcional de encabezados HTTP estáticos o de credenciales (`validate_outbound_headers`; se usan literalmente sin expansión `${ENV_VAR}`). |
 
-Devuelve `204 No Content` si tiene éxito, o `400 Bad Request` si `name`, `url` o `headers` no
-superan la validación (por ejemplo caracteres de recorrido de rutas en `name`, esquemas distintos
-de `http(s)` o userinfo en `url`, o CR/LF en nombres o valores de encabezados).
+| Código | Cuándo |
+|---|---|
+| `204 No Content` | Registrado. |
+| `400 Bad Request` | `name`, `url` o `headers` no superan la validación: por ejemplo caracteres de recorrido de rutas en `name`, un `url` con esquema distinto de `http(s)` o con userinfo, o CR/LF en nombres o valores de encabezados. |
+| `503 Service Unavailable` | Hay un [almacén de registros](#durable-registration-store) duradero conectado y la escritura falló. No se registró nada. La petición era correcta, así que esto no es un `400`: no hay que enviar a un operador a depurar una petición que nunca fue el problema. |
 
 Registrar un nombre que ya existe reemplaza en caliente su URL, política, encabezados y caducidad:
 las conexiones upstream en el pool asociadas a la URL anterior se descartan automáticamente en las

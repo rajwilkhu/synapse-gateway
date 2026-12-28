@@ -1495,6 +1495,116 @@ async fn a_tombstoned_row_and_an_unowned_name_map_to_distinct_delete_statuses() 
 // store outage
 // ---------------------------------------------------------------------------
 
+/// `POST /internal/mcp/servers` under a store outage, alongside a genuinely
+/// bad payload under a **healthy** store.
+///
+/// Both halves are asserted in one test on purpose: the bug was a store
+/// outage reporting itself as `400 Bad Request`, so a test that only checked
+/// "an outage gives 503" would also pass if the route had simply stopped
+/// returning `400` for anything. Pinning `400` for a bad payload next to
+/// `503` for an outage is what makes the assertion about *telling them
+/// apart*.
+///
+/// Why this is a regression and not an inherited quirk: on `main`
+/// `register_with_options` is a synchronous `pub fn` with no store and no
+/// I/O, returning `false` only for the three validation failures — so the
+/// route's `false → 400` mapping was correct there. Making the method
+/// `async` and store-backed on this branch gave `false` a second meaning
+/// without changing the mapping above it, which is what turned an outage
+/// into a misattributed `400`. `RegisterOutcome` restores the distinction
+/// without touching the published `bool` signature.
+#[tokio::test]
+async fn the_admin_post_separates_a_store_outage_from_a_bad_payload() {
+    let store = Arc::new(FailingStore::new(false));
+    let registry = Arc::new(McpRegistry::with_store(
+        Arc::clone(&store) as Arc<dyn RegistrationStore>
+    ));
+    let admin = build_admin_app(registry.clone());
+    let fleet = McpScope::fleet();
+    let body = json!({ "name": "erp", "url": "https://erp.internal/mcp" });
+
+    // Healthy store, bad payload: still `400`. Asserted first, so the `503`
+    // below cannot be satisfied by a route that stopped producing `400`.
+    let (bad, _) = request(
+        &admin,
+        "POST",
+        "/internal/mcp/servers",
+        &[],
+        Some(&json!({ "name": "../escape", "url": "https://erp.internal/mcp" })),
+    )
+    .await;
+    assert_eq!(
+        bad,
+        StatusCode::BAD_REQUEST,
+        "a genuinely invalid name must still be a 400"
+    );
+    let (bad_url, _) = request(
+        &admin,
+        "POST",
+        "/internal/mcp/servers",
+        &[],
+        Some(&json!({ "name": "erp", "url": "ftp://erp.internal/mcp" })),
+    )
+    .await;
+    assert_eq!(
+        bad_url,
+        StatusCode::BAD_REQUEST,
+        "a non-http(s) upstream URL must still be a 400"
+    );
+
+    // Healthy store, good payload: `204`, and the row is really there.
+    let (ok, _) = request(&admin, "POST", "/internal/mcp/servers", &[], Some(&body)).await;
+    assert_eq!(ok, StatusCode::NO_CONTENT);
+    assert_eq!(
+        resolves(&registry, &fleet, "erp"),
+        Some("https://erp.internal/mcp".to_string())
+    );
+
+    // Now the store goes away, and the *same* good payload is sent again.
+    store.fail.store(true, Ordering::SeqCst);
+    let (status, bytes) = request(
+        &admin,
+        "POST",
+        "/internal/mcp/servers",
+        &[],
+        Some(&json!({ "name": "crm", "url": "https://crm.internal/mcp" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a store outage must not be reported to an operator as a malformed request; got {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        resolves(&registry, &fleet, "crm"),
+        None,
+        "write-through, not write-behind: nothing may have reached memory"
+    );
+
+    // And once the store recovers, that same payload succeeds — proving the
+    // 503 was about the store and not about the request.
+    store.fail.store(false, Ordering::SeqCst);
+    let (status, bytes) = request(
+        &admin,
+        "POST",
+        "/internal/mcp/servers",
+        &[],
+        Some(&json!({ "name": "crm", "url": "https://crm.internal/mcp" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        resolves(&registry, &fleet, "crm"),
+        Some("https://crm.internal/mcp".to_string())
+    );
+}
+
 /// `DELETE /internal/mcp/servers/{name}` under a store outage.
 ///
 /// This is an *admin*-route test in a file about the tenant surface,

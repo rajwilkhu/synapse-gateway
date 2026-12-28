@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Fixed — `POST /internal/mcp/servers` no longer reports a store outage as a malformed request (`admin`, `registry`)**:
+  - On `main`, `McpRegistry::register_with_options` was a synchronous `pub fn` with no store and no
+    I/O, returning `false` only for the three validation failures — so the admin route's
+    `false → 400 Bad Request` mapping was correct. Making the method `async` and store-backed in
+    this release gave `false` a second meaning without changing the mapping above it, so a durable
+    write failure reported itself to the operator as a malformed request. A `400` is worse than a
+    misleading success: it sends an operator to debug a payload that was fine.
+  - Added `RegisterOutcome` (`Registered` / `Invalid` / `StoreUnavailable`) and
+    `McpRegistry::register_with_options_detailed`, the registration counterpart of
+    `DeregisterOutcome` and `deregister_scoped`. `register_with_options`' `bool` signature is
+    unchanged (it is published API) and is now implemented over the detailed sibling, as
+    `register_scoped` is too.
+  - `POST /internal/mcp/servers` maps that outcome: `204` registered, `400` for a genuinely invalid
+    `name`/`url`/`headers`, and **`503 Service Unavailable`** for a failed durable write — matching
+    this route's own `DELETE` and the tenant-facing `POST /mcp/servers`. The handler's duplicate
+    up-front validation was removed as part of the fix: it stood beside the registration rather than
+    reading its answer, which is exactly why the mapping could not see the new failure mode.
+    Validation still precedes all store I/O, inside `register_scoped`.
 - **Fixed — `DELETE /internal/mcp/servers/{name}` no longer reports a store outage as a successful deregistration (`admin`)**:
   - The handler answered `204 No Content` unconditionally, because `McpRegistry::deregister`
     discards the `DeregisterOutcome`. With a durable `RegistrationStore` attached, a failed

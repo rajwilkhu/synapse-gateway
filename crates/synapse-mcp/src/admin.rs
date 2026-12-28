@@ -14,8 +14,7 @@ use serde::Deserialize;
 use synapse_registration_store::McpScope;
 
 use crate::registry::{
-    is_valid_server_name, validate_outbound_headers, validate_upstream_url, DeregisterOutcome,
-    McpRegistration, McpRegistry, RedactedHeaders,
+    DeregisterOutcome, McpRegistration, McpRegistry, RedactedHeaders, RegisterOutcome,
 };
 
 #[derive(Clone, Deserialize)]
@@ -52,32 +51,57 @@ pub fn mcp_admin_router(registry: Arc<McpRegistry>) -> Router {
         .with_state(registry)
 }
 
+/// `POST /internal/mcp/servers` — register (or hot-swap) a **fleet-scoped**
+/// upstream.
+///
+/// Maps [`RegisterOutcome`] rather than `register_with_options`' `bool`, for
+/// the reason that type's own doc gives: before this crate grew a durable
+/// store, `register_with_options` was synchronous, had no I/O, and returned
+/// `false` only for the three validation failures — so mapping `false` to
+/// `400 Bad Request` was correct. Making it store-backed gave `false` a
+/// second meaning, and a store outage then reported itself to the operator
+/// as a malformed request, sending them to debug a payload that was fine.
+/// That is a misattribution this branch introduced, not an inherited quirk.
+///
+/// `400` is therefore kept for exactly the three genuine validation failures
+/// and `503` reports the outage, matching this route's own `DELETE` and the
+/// tenant-facing `POST /mcp/servers`. `register_with_options`' signature is
+/// untouched: it is published API.
+///
+/// The handler's own up-front `is_valid_server_name` / `validate_upstream_url`
+/// / `validate_outbound_headers` calls are **gone**, and that is part of the
+/// fix rather than incidental tidying. They ran immediately before
+/// `register_scoped`, which checks the identical three things with the
+/// identical functions, so `RegisterOutcome::Invalid` was unreachable from
+/// here and the `400` came from the duplicate. That is precisely the
+/// arrangement that produced the bug: the status was decided by a check
+/// standing *beside* the registration rather than by the registration's own
+/// answer, so when the registration grew a second failure mode the mapping
+/// above it could not see it. Validation still precedes all store I/O —
+/// `register_scoped` validates before it writes through — so nothing reaches
+/// a backend that would not have before.
 async fn register_server(
     State(registry): State<Arc<McpRegistry>>,
     Json(req): Json<RegisterServerRequest>,
 ) -> StatusCode {
-    if !is_valid_server_name(&req.name) {
-        return StatusCode::BAD_REQUEST;
-    }
-    let Ok(url) = validate_upstream_url(&req.url) else {
-        return StatusCode::BAD_REQUEST;
-    };
-    if validate_outbound_headers(&req.headers).is_err() {
-        return StatusCode::BAD_REQUEST;
-    }
-    if !registry
-        .register_with_options(McpRegistration {
+    match registry
+        .register_with_options_detailed(McpRegistration {
             name: req.name,
-            url,
+            // Passed through unnormalized: `register_scoped` runs
+            // `validate_upstream_url` itself and stores *its* canonical
+            // output, so normalizing here too would be a second place for
+            // the two to drift.
+            url: req.url,
             ttl: req.ttl_seconds.map(Duration::from_secs),
             policy: req.policy,
             headers: req.headers,
         })
         .await
     {
-        return StatusCode::BAD_REQUEST;
+        RegisterOutcome::Registered => StatusCode::NO_CONTENT,
+        RegisterOutcome::Invalid => StatusCode::BAD_REQUEST,
+        RegisterOutcome::StoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
-    StatusCode::NO_CONTENT
 }
 
 /// `DELETE /internal/mcp/servers/{name}` — tombstone the **fleet-scoped**
