@@ -6,20 +6,27 @@
 //! connection is otherwise its own isolated database, and WAL keeps a read
 //! from blocking an in-flight write.
 //!
-//! Two decisions this backend's schema (`migrations/0003_mcp_registrations.sql`)
+//! Decisions this backend's schema (`migrations/0003_mcp_registrations.sql`)
 //! makes, both load-bearing for the conformance suite:
 //!
 //! - `tenant`/`workspace` are stored as `''` (never SQL `NULL`) for an
 //!   absent scope component, so the primary key is total and plain `=`
 //!   equality binds everywhere — see the migration file's own comment for
-//!   why a nullable column plus `IS NOT DISTINCT FROM` was rejected in
-//!   favour of this. [`scope_part_to_col`]/[`col_to_scope_part`] are the one
-//!   pair of functions that encode/decode this; every other field is stored
-//!   as given.
+//!   why, and for why this is about primary-key totality, not about SQLite
+//!   being unable to express `IS NOT DISTINCT FROM` (it can, via `IS ?`).
+//!   [`scope_part_to_col`]/[`col_to_scope_part`] are the one pair of
+//!   functions that encode/decode this; every other field is stored as
+//!   given. `upsert` calls `McpScope::validate` *before* either function
+//!   runs, so an empty-string `tenant`/`workspace` — which this encoding
+//!   cannot distinguish from `None` — is rejected rather than silently
+//!   aliasing a different, real scope.
 //! - `upsert` is a single `INSERT ... ON CONFLICT(...) DO UPDATE` statement,
 //!   not a read-then-write, so the 16-way concurrent-upsert conformance case
 //!   cannot observe (or produce) a row with columns from two different
 //!   racers' writes.
+//! - No secondary index beyond the primary key: see the migration file's
+//!   comment for why one index on `(tenant, workspace, name)` already
+//!   serves both `get` and `list_for_scope`.
 //!
 //! `get`/`list_for_scope` both read with a bare `SELECT *` and no
 //! `visibility` filter: a `Visibility::Shadowed` tombstone is a present row
@@ -162,9 +169,11 @@ impl SqliteRegistrationStore {
 #[async_trait]
 impl RegistrationStore for SqliteRegistrationStore {
     async fn upsert(&self, reg: &ScopedRegistration) -> Result<(), RegistrationStoreError> {
-        reg.scope
-            .specificity()
-            .ok_or(RegistrationStoreError::InvalidScope)?;
+        // `validate()`, not just `specificity()`: it also rejects an
+        // empty-string tenant/workspace component, which `specificity()`
+        // alone would let through (see that method's doc — this is the
+        // cross-tenant-write guard review found missing here).
+        reg.scope.validate()?;
 
         let headers = serde_json::to_string(&reg.headers)
             .map_err(|e| RegistrationStoreError::Backend(format!("serialize headers: {e}")))?;
@@ -223,6 +232,13 @@ impl RegistrationStore for SqliteRegistrationStore {
     ) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
         let tenant_col = scope_part_to_col(&scope.tenant);
         let workspace_col = scope_part_to_col(&scope.workspace);
+        // Clamped to `i64::MAX`, not cast bare: a `usize` above `i64::MAX`
+        // would wrap negative on an as-cast, and SQLite reads a negative
+        // `LIMIT` as unbounded — silently turning a huge caller-supplied
+        // limit into no limit at all. `tasks/sqlite.rs` avoids the same
+        // hazard with `MAX_TASK_LIST_LIMIT`; this clamps against the cast's
+        // own range instead, since this trait places no fixed page cap.
+        let limit = limit.min(i64::MAX as usize) as i64;
 
         let rows = match after {
             Some(cursor) => {
@@ -234,7 +250,7 @@ impl RegistrationStore for SqliteRegistrationStore {
                 .bind(tenant_col)
                 .bind(workspace_col)
                 .bind(cursor)
-                .bind(limit as i64)
+                .bind(limit)
                 .fetch_all(&self.pool)
                 .await
             }
@@ -246,7 +262,7 @@ impl RegistrationStore for SqliteRegistrationStore {
                 )
                 .bind(tenant_col)
                 .bind(workspace_col)
-                .bind(limit as i64)
+                .bind(limit)
                 .fetch_all(&self.pool)
                 .await
             }

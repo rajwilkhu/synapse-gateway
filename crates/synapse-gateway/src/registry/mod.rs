@@ -11,14 +11,16 @@
 //! `SqliteRegistrationStore` is meant to be proven correct by running the
 //! shared conformance suite from `synapse_registration_store::conformance`
 //! against it — see `tests/registration_store_conformance.rs`, which also
-//! pins that `list_for_scope`'s query plan actually uses
-//! `idx_mcp_registrations_scope_name`.
+//! pins that `list_for_scope`'s query plan is an index range scan on
+//! `(tenant, workspace, name)` with no separate sort pass, served by the
+//! primary key's own index (see the migration file for why there is no
+//! secondary index).
 //! `synapse_registration_store::memory::MemoryRegistrationStore` (behind
 //! that crate's `conformance` feature) is the reference implementation this
 //! backend follows in structure and naming, exactly as
 //! `tasks::sqlite::SqliteTaskStore` follows `MemoryTaskStore`.
 //!
-//! [`connect_store`] mirrors `tasks::connect_store`'s backend-selection
+//! [`connect_store`] mirrors `tasks::connect_backend`'s backend-selection
 //! shape (match on a backend enum, fail naming the missing feature when the
 //! match arm is compiled out), scoped down to what this task actually
 //! wires: there is no fleet-wide "disabled" mode for registrations the way
@@ -74,5 +76,24 @@ pub async fn connect_store(
             "registry backend sqlite requested but this binary was not compiled with the \
              registrations-sqlite feature"
         ),
+    }
+}
+
+#[cfg(all(test, feature = "registrations-sqlite"))]
+mod tests {
+    use super::*;
+
+    /// `connect_store` is not yet called from anywhere in this binary (no
+    /// `config.rs`/`main.rs` wiring — see the module doc above), so without
+    /// this test it would be entirely uncalled and untested code. Proves it
+    /// actually connects the sqlite arm end to end, not just that the match
+    /// compiles.
+    #[tokio::test]
+    async fn connect_store_connects_the_sqlite_backend() {
+        let cfg = RegistryStoreConfig {
+            backend: RegistryBackend::Sqlite,
+            dsn: "sqlite::memory:".to_string(),
+        };
+        assert!(connect_store(&cfg).await.is_ok());
     }
 }

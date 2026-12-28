@@ -24,17 +24,23 @@ async fn sqlite_store_passes_conformance() {
 }
 
 /// `list_for_scope`'s query (`WHERE tenant = ? AND workspace = ? AND name >
-/// ? ORDER BY name ASC LIMIT ?`) must use `idx_mcp_registrations_scope_name`
-/// — not fall back to the primary key's own unique autoindex (which does
-/// serve the equality-only `get` query, but not this range-and-order shape)
-/// or a full table scan. Connects through `SqliteRegistrationStore::connect`
+/// ? ORDER BY name ASC LIMIT ?`) must be served by an index range scan on
+/// `(tenant, workspace, name)` with no separate sort pass for `ORDER BY
+/// name` — not a full table scan. This schema has no secondary index (see
+/// `migrations/0003_mcp_registrations.sql`'s comment and
+/// `0002_a2a_tasks.sql:36-39`'s precedent for why one over the same columns
+/// as the primary key would only double the write cost): the primary key's
+/// own implicit unique index already serves this range-and-order shape, so
+/// the assertion below names the shape the plan must have, not a specific
+/// index — confirmed empirically with `sqlite3`/`EXPLAIN QUERY PLAN` before
+/// writing this schema. Connects through `SqliteRegistrationStore::connect`
 /// (so the migration actually runs), then opens a second raw connection to
 /// the same file and asks SQLite's own query planner, via `EXPLAIN QUERY
-/// PLAN`, which index it picked — mirroring
+/// PLAN`, what it picked — mirroring
 /// `sweep_state_query_plan_uses_the_state_task_id_index` in
 /// `task_store_conformance.rs`.
 #[tokio::test]
-async fn list_for_scope_uses_the_scope_name_index() {
+async fn list_for_scope_query_plan_is_an_index_search_not_a_scan() {
     use synapse::registry::sqlite::SqliteRegistrationStore;
 
     let dir = tempfile::tempdir().unwrap();
@@ -65,7 +71,14 @@ async fn list_for_scope_uses_the_scope_name_index() {
         .collect::<Vec<_>>()
         .join(" | ");
     assert!(
-        detail.contains("idx_mcp_registrations_scope_name"),
-        "list_for_scope's query must use idx_mcp_registrations_scope_name; got plan: {detail}"
+        detail.contains("SEARCH mcp_registrations USING INDEX")
+            && detail.contains("tenant=? AND workspace=? AND name>?"),
+        "list_for_scope's query must be served by an index range scan constraining \
+         tenant, workspace and name, not a table scan; got plan: {detail}"
+    );
+    assert!(
+        !detail.to_uppercase().contains("TEMP B-TREE"),
+        "ORDER BY name must be satisfied by the index's own order, not a separate sort \
+         pass; got plan: {detail}"
     );
 }

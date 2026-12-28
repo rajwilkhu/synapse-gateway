@@ -63,14 +63,10 @@ impl Default for MemoryRegistrationStore {
 #[async_trait]
 impl RegistrationStore for MemoryRegistrationStore {
     async fn upsert(&self, reg: &ScopedRegistration) -> Result<(), RegistrationStoreError> {
-        match reg.scope.specificity() {
-            None => Err(RegistrationStoreError::InvalidScope),
-            Some(_) => {
-                let key = scope_key(&reg.scope, &reg.name);
-                self.registrations.write().insert(key, reg.clone());
-                Ok(())
-            }
-        }
+        reg.scope.validate()?;
+        let key = scope_key(&reg.scope, &reg.name);
+        self.registrations.write().insert(key, reg.clone());
+        Ok(())
     }
 
     async fn get(

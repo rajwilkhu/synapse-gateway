@@ -66,6 +66,50 @@ impl McpScope {
             (None, Some(_)) => None,
         }
     }
+
+    /// Validates this scope for persistence through a `RegistrationStore`:
+    /// `Err(RegistrationStoreError::InvalidScope)` for a workspace without a
+    /// tenant (the same shape `specificity()` already flags with `None`),
+    /// *or* for an empty-string `tenant`/`workspace` component — a case
+    /// `specificity()` alone does not catch, since it only looks at which
+    /// fields are `Some`/`None`, not their content.
+    ///
+    /// Why the empty-string case matters: an empty identity string denotes
+    /// "no identity" everywhere else in this codebase (`auth.rs`'s header
+    /// extraction, `mcp_gateway.rs`, `rbac.rs` all filter it out before it
+    /// reaches anything scope-shaped), but as a `String` it is a distinct
+    /// value from `None` — `Some(String::new())` and `None` are two
+    /// different, both legal, in-memory values. Every durable backend's
+    /// storage format must collapse one of those two values into the other
+    /// to make a scope's components total, primary-key-able columns (see
+    /// `synapse-gateway`'s `migrations/0003_mcp_registrations.sql` for the
+    /// SQL case, which keeps `''` and reads it back as `None`). Whichever
+    /// value a backend's encoding keeps, the other becomes indistinguishable
+    /// from it — which means an empty-string tenant or workspace reaching
+    /// `upsert` would silently alias a *different*, real scope: an empty
+    /// `tenant` collapses into the fleet scope every tenant resolves
+    /// through, and a present tenant with an empty `workspace` collapses
+    /// into that tenant's own scope, inherited by every workspace under it.
+    /// Rejecting `Some(String::new())` here, once, before any backend's
+    /// encoding runs, is what stops that collapse from being a reachable
+    /// cross-tenant write rather than a property every backend must
+    /// independently remember to uphold.
+    ///
+    /// This is deliberately a separate method from `specificity()`, not a
+    /// change to it: `specificity()` is also used as a pure ordering key
+    /// (`McpRegistry`'s ancestor-chain resolution), and
+    /// `(Some(String::new()), Some("finance"))` must keep reporting
+    /// `specificity() == Some(2)` there — the point of this method is that
+    /// `specificity()` being `Some(_)` is necessary but not sufficient for
+    /// a scope to be valid to persist.
+    pub fn validate(&self) -> Result<(), crate::RegistrationStoreError> {
+        let is_empty_identity = |part: &Option<String>| matches!(part.as_deref(), Some(""));
+        (self.specificity().is_some()
+            && !is_empty_identity(&self.tenant)
+            && !is_empty_identity(&self.workspace))
+        .then_some(())
+        .ok_or(crate::RegistrationStoreError::InvalidScope)
+    }
 }
 
 impl std::fmt::Debug for McpScope {
@@ -224,5 +268,65 @@ mod tests {
             workspace: Some("finance".to_string()),
         };
         assert_eq!(invalid.specificity(), None);
+    }
+
+    #[test]
+    fn validate_accepts_fleet_tenant_and_workspace_scopes() {
+        assert!(McpScope::fleet().validate().is_ok());
+        assert!(McpScope::tenant("acme").validate().is_ok());
+        assert!(McpScope::workspace("acme", "finance").validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_a_workspace_without_a_tenant() {
+        let invalid = McpScope {
+            tenant: None,
+            workspace: Some("finance".to_string()),
+        };
+        assert!(matches!(
+            invalid.validate(),
+            Err(crate::RegistrationStoreError::InvalidScope)
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_an_empty_string_tenant() {
+        let empty_tenant = McpScope {
+            tenant: Some(String::new()),
+            workspace: None,
+        };
+        assert!(matches!(
+            empty_tenant.validate(),
+            Err(crate::RegistrationStoreError::InvalidScope)
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_an_empty_string_workspace() {
+        let empty_workspace = McpScope {
+            tenant: Some("acme".to_string()),
+            workspace: Some(String::new()),
+        };
+        assert!(matches!(
+            empty_workspace.validate(),
+            Err(crate::RegistrationStoreError::InvalidScope)
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_an_empty_tenant_even_when_specificity_reports_some_two() {
+        // The exact laundering case found in review: an empty tenant with a
+        // *present* workspace still reports specificity() == Some(2) (a
+        // seemingly valid workspace scope), so a check of specificity()
+        // alone would let it through. validate() must not.
+        let laundered = McpScope {
+            tenant: Some(String::new()),
+            workspace: Some("finance".to_string()),
+        };
+        assert_eq!(laundered.specificity(), Some(2));
+        assert!(matches!(
+            laundered.validate(),
+            Err(crate::RegistrationStoreError::InvalidScope)
+        ));
     }
 }

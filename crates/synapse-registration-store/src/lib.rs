@@ -34,14 +34,16 @@ pub enum RegistrationStoreError {
     #[error("backend error: {0}")]
     Backend(String),
 
-    /// `upsert` was called with a scope for which
-    /// [`McpScope::specificity`] returns `None` — `tenant: None, workspace:
-    /// Some(_)`. The registry itself rejects this scope at registration
-    /// (see `synapse_mcp::registry::McpRegistry::register_scoped`), and a
-    /// store that persisted it anyway would let a row exist that no lookup
-    /// (which always walks a scope's valid ancestor chain) could ever
-    /// reach.
-    #[error("invalid scope: a workspace scope must carry a tenant")]
+    /// `upsert` was called with a scope [`McpScope::validate`] rejects:
+    /// either `tenant: None, workspace: Some(_)` (`specificity()` returns
+    /// `None` for this shape — the registry itself rejects it at
+    /// registration, see `synapse_mcp::registry::McpRegistry::register_scoped`,
+    /// and a store that persisted it anyway would let a row exist that no
+    /// lookup, which always walks a scope's valid ancestor chain, could
+    /// ever reach), or a `tenant`/`workspace` that is `Some(String::new())`
+    /// — see [`McpScope::validate`]'s doc for why an empty identity string
+    /// must be rejected rather than stored.
+    #[error("invalid scope: a workspace scope must carry a tenant, and tenant/workspace must not be an empty string")]
     InvalidScope,
 }
 
@@ -67,9 +69,15 @@ pub trait RegistrationStore: Send + Sync {
     /// duplicating it.
     ///
     /// Fails with [`RegistrationStoreError::InvalidScope`] — without
-    /// persisting anything — when `reg.scope` is the invalid scope
-    /// (`tenant: None, workspace: Some(_)`); see that variant's doc for
-    /// why. `reg.url`/`reg.headers` are otherwise stored as given: URL and
+    /// persisting anything — when `reg.scope.validate()` rejects it: either
+    /// the invalid scope shape (`tenant: None, workspace: Some(_)`) or an
+    /// empty-string `tenant`/`workspace` component; see
+    /// [`McpScope::validate`]'s doc for why. Every backend must call
+    /// `validate()` before encoding the scope into its own storage format,
+    /// not just check `specificity()` — `specificity()` alone reports
+    /// `Some(2)` for `(Some(String::new()), Some("finance"))`, which is
+    /// exactly the empty-tenant case this must reject.
+    /// `reg.url`/`reg.headers` are otherwise stored as given: URL and
     /// header validation (and the exemption for a `Visibility::Shadowed`
     /// tombstone, whose `url`/`headers` are deliberately unvalidated and
     /// possibly empty) is the registry's concern, not this trait's.

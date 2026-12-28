@@ -45,7 +45,8 @@ command = "cargo test -p synapse-gateway --features 'server tasks-sqlite'"
 # the A2A task store. registrations-sqlite's integration suite needs no external service
 # (SqliteRegistrationStore::connect("sqlite::memory:") is self-contained, like
 # SqliteTaskStore's), so its target actually runs the tests, including the
-# EXPLAIN-QUERY-PLAN case proving list_for_scope uses idx_mcp_registrations_scope_name.
+# EXPLAIN-QUERY-PLAN case proving list_for_scope's query is an index range scan,
+# not a table scan.
 [projects."crates/synapse-gateway".targets.lint-registrations-sqlite]
 command = "cargo clippy -p synapse-gateway --features 'server registrations-sqlite' --tests -- -D warnings"
 

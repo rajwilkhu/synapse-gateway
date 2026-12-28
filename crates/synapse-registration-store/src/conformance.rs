@@ -28,6 +28,20 @@
 //! ever reach. A backend that skipped this check would pass all nine pinned cases
 //! and still be wrong.
 //!
+//! An eleventh case, `upsert_rejects_an_empty_string_tenant_or_workspace_component`,
+//! was added after review of Task 5's SQLite backend found it passing all ten
+//! cases above while still letting an empty-string `tenant`/`workspace` through
+//! `upsert` and encode as a cross-tenant write: both backends at the time stored
+//! `None` and `Some(String::new())` distinctly in memory but one SQL encoding of
+//! "totalling" the primary key necessarily collapses them, so two backends that
+//! each individually passed every pinned case still *disagreed* with each other
+//! on this input — exactly what this suite exists to catch and didn't, because
+//! nothing here constructed `Some(String::new())`. `McpScope::validate` (not
+//! `specificity()` alone) is now the required guard; see that method's doc for
+//! why `specificity()` alone is insufficient (it reports `Some(2)`, a
+//! valid-looking result, for a scope with an empty tenant and a present
+//! workspace).
+//!
 //! `concurrent_upserts_of_one_scope_yield_one_row_and_one_winner` uses a
 //! `tokio::sync::Barrier` to line every racer up at the same starting line and
 //! `tokio::spawn` to put them on the runtime's task scheduler. It only proves what
@@ -753,6 +767,116 @@ pub async fn upsert_rejects_a_scope_with_workspace_but_no_tenant(
     );
 }
 
+// --- `upsert`: an empty-string tenant/workspace is rejected, not persisted
+// or silently aliased to a different, real scope. ---
+
+/// `upsert` refuses a scope whose `tenant` or `workspace` component is
+/// `Some(String::new())` with `RegistrationStoreError::InvalidScope`, and
+/// persists nothing — the guard against the cross-tenant write found in
+/// review of Task 5's SQLite backend. An empty identity string reaching
+/// `upsert` is reachable in production (an empty `x-synapse-tenant` or
+/// `x-synapse-workspace` header is legal HTTP, and not every extraction
+/// site filters it), and every durable backend's storage format must
+/// collapse `None` and `Some(String::new())` into the same encoding to make
+/// a scope's components total, primary-key-able columns — so without this
+/// guard, an empty tenant would silently overwrite the fleet row every
+/// tenant resolves through, and a present tenant with an empty workspace
+/// would silently overwrite that tenant's own row, inherited by every
+/// workspace under it. Also proves the one shape `specificity()` alone
+/// cannot catch: `(Some(String::new()), Some("finance"))` reports
+/// `specificity() == Some(2)` — a valid-looking workspace scope — so a
+/// backend that checked only `specificity().is_some()` (exactly what Task
+/// 5's two backends did before this case existed) would accept it.
+pub async fn upsert_rejects_an_empty_string_tenant_or_workspace_component(
+    store: Arc<dyn RegistrationStore>,
+) {
+    let empty_tenant = McpScope {
+        tenant: Some(String::new()),
+        workspace: None,
+    };
+    let reg = sample_registration(
+        empty_tenant.clone(),
+        "empty-tenant-server",
+        "https://empty-tenant.internal/mcp",
+    );
+    let err = store
+        .upsert(&reg)
+        .await
+        .expect_err("upsert must refuse an empty-string tenant component");
+    assert!(
+        matches!(err, RegistrationStoreError::InvalidScope),
+        "expected RegistrationStoreError::InvalidScope for an empty tenant, got {err:?}"
+    );
+    assert!(
+        store
+            .get(&empty_tenant, "empty-tenant-server")
+            .await
+            .expect("get")
+            .is_none(),
+        "a rejected upsert must not have persisted anything"
+    );
+    assert!(
+        store
+            .get(&McpScope::fleet(), "empty-tenant-server")
+            .await
+            .expect("get")
+            .is_none(),
+        "an empty-string tenant must never land in the fleet scope — the row every tenant \
+         resolves through"
+    );
+
+    let tenant = "conformance-empty-workspace-tenant";
+    let empty_workspace = McpScope {
+        tenant: Some(tenant.to_string()),
+        workspace: Some(String::new()),
+    };
+    let reg = sample_registration(
+        empty_workspace.clone(),
+        "empty-workspace-server",
+        "https://empty-workspace.internal/mcp",
+    );
+    let err = store
+        .upsert(&reg)
+        .await
+        .expect_err("upsert must refuse an empty-string workspace component");
+    assert!(
+        matches!(err, RegistrationStoreError::InvalidScope),
+        "expected RegistrationStoreError::InvalidScope for an empty workspace, got {err:?}"
+    );
+    assert!(
+        store
+            .get(&McpScope::tenant(tenant), "empty-workspace-server")
+            .await
+            .expect("get")
+            .is_none(),
+        "an empty-string workspace must never land in the parent tenant's own scope — \
+         inherited by every workspace under it"
+    );
+
+    let laundered = McpScope {
+        tenant: Some(String::new()),
+        workspace: Some("conformance-laundered-workspace".to_string()),
+    };
+    assert_eq!(
+        laundered.specificity(),
+        Some(2),
+        "this case only proves what it claims if specificity() alone looks valid here"
+    );
+    let reg = sample_registration(
+        laundered.clone(),
+        "laundered-scope-server",
+        "https://laundered.internal/mcp",
+    );
+    let err = store.upsert(&reg).await.expect_err(
+        "upsert must refuse an empty tenant even when workspace is present and \
+         specificity() reports a valid-looking Some(2)",
+    );
+    assert!(
+        matches!(err, RegistrationStoreError::InvalidScope),
+        "expected RegistrationStoreError::InvalidScope, got {err:?}"
+    );
+}
+
 /// Runs every conformance case against `store` in turn. Requires a
 /// multi-threaded async runtime to call into (see the module doc above) for
 /// the concurrent case to actually prove what it claims.
@@ -766,5 +890,6 @@ pub async fn run_conformance_suite(store: Arc<dyn RegistrationStore>) {
     delete_expired_removes_only_rows_past_now(Arc::clone(&store)).await;
     concurrent_upserts_of_one_scope_yield_one_row_and_one_winner(Arc::clone(&store)).await;
     a_shadowed_visibility_round_trips_distinctly_from_an_absent_row(Arc::clone(&store)).await;
-    upsert_rejects_a_scope_with_workspace_but_no_tenant(store).await;
+    upsert_rejects_a_scope_with_workspace_but_no_tenant(Arc::clone(&store)).await;
+    upsert_rejects_an_empty_string_tenant_or_workspace_component(store).await;
 }
