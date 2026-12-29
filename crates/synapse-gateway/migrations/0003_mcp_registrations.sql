@@ -46,16 +46,41 @@
 --
 -- CREDENTIALS AT REST. `headers` holds the outbound headers the gateway
 -- attaches when it calls the registered upstream — the field whose whole
--- purpose is `Authorization: Bearer ...` — serialised to JSON and written
--- here **verbatim and unencrypted**. Before tenant-scoped registration these
--- values lived only in process memory, reaching it from `config/mcp.toml`'s
--- `${ENV_VAR}` indirection precisely so they were never in a file; a
--- self-service registration persists them. Consequences an operator must
--- plan for: the registration DSN is a secret store and has to be treated as
--- one (filesystem permissions, an encrypted volume, or Postgres TDE), and
--- database backups, snapshots and read replicas now carry every tenant's
--- upstream credentials. `ScopedRegistration`'s hand-written `Debug` redacts
--- these values, so they do not reach logs; nothing redacts them here.
+-- purpose is `Authorization: Bearer ...`. Before tenant-scoped registration
+-- these values lived only in process memory, reaching it from
+-- `config/mcp.toml`'s `${ENV_VAR}` indirection precisely so they were never
+-- in a file; a self-service registration persists them.
+--
+-- **Whether this column is encrypted depends on one environment variable,
+-- and the unencrypted case is still the default.** Both backends write it
+-- through `registry::headers_to_column`:
+--
+--   * `SYNAPSE_REGISTRY_ENCRYPTION_KEY` unset (the default, and what every
+--     deployment predating it runs) — serialised to JSON and written here
+--     verbatim and unencrypted, exactly as this paragraph used to say
+--     unconditionally. `ScopedRegistration`'s hand-written `Debug` redacts
+--     these values so they do not reach logs; nothing redacts them here.
+--   * that variable set to 32 base64-encoded bytes — written as
+--     `v1:<base64(nonce + ciphertext + tag)>`, AES-256-GCM, a fresh nonce
+--     per write. Reads accept both forms, so setting the key needs no
+--     migration and rows written before it keep reading. Only rows written
+--     *after* the key is set are encrypted: there is no backfill, so a
+--     table that has been accepting registrations already holds cleartext
+--     this does not reach.
+--
+-- What encryption here does and does not protect, stated plainly because the
+-- column lies about it otherwise: it protects **read-only** exposure of the
+-- stored bytes — backups, snapshots, read replicas, a leaked database file.
+-- It does not protect against write access, since anyone who can write this
+-- table can repoint `url` at a collector and have the gateway deliver the
+-- credential itself.
+--
+-- Consequences an operator must plan for either way: the registration DSN is
+-- a secret store and has to be treated as one (filesystem permissions, an
+-- encrypted volume, or Postgres TDE), and database backups, snapshots and
+-- read replicas carry every tenant's upstream credentials — in cleartext
+-- with no key configured, and as recoverable ciphertext with one, which is
+-- only as protected as wherever that key is kept.
 --
 -- `expires_at` is RFC3339 TEXT, not a native timestamp type, so that one
 -- encoding serves both backends and `expires_at <= ?` can compare as text

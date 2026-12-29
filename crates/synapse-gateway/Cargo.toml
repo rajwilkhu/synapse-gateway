@@ -49,6 +49,30 @@ base64 = "0.22"
 # `registrations-*` features (nothing else uses it), so a build with no
 # registration backend carries neither the crate nor its `aes` dependency.
 aes-gcm = { version = "0.10", optional = true }
+# No production code names this, and that is the whole point: `aes-gcm` 0.10
+# exposes no `zeroize` feature of its own, so the only way to have AES's
+# expanded round-key schedule wiped on drop (`aes` adds `Drop` +
+# `ZeroizeOnDrop` to every backend behind that feature) is to depend on `aes`
+# directly and turn it on. Cargo unifies the feature onto the very copy
+# `aes-gcm` builds against, so this is a configuration entry wearing a
+# dependency's clothes — which is exactly why it looks deletable. One test
+# (`the_key_and_its_round_key_schedule_are_both_zeroized_on_drop`) names
+# `aes::Aes256` so that deleting it stops compiling. Keep the version in step
+# with whatever `aes-gcm` resolves to.
+aes = { version = "0.8", default-features = false, features = ["zeroize"], optional = true }
+# `HeaderKey`'s own bytes, and the `Vec` base64 decodes the key into — see
+# `registry::parse_header_key`. Adds no crate to the graph: both `zeroize`
+# (rustls, aws-lc-rs, rsa, ...) and `zeroize_derive` were already in the
+# lockfile, and naming `derive` here changed neither — confirmed against the
+# lockfile diff, not assumed.
+#
+# `derive` is what makes `HeaderKey`'s wiping structural rather than merely
+# claimed: a hand-written marker `impl ZeroizeOnDrop` has no supertrait to
+# satisfy and no body, so it compiles whatever the fields are and asserts the
+# property instead of providing it. That is how this first shipped, and the
+# mutation meant to catch it went green. The derive generates the `Drop` that
+# does the work, and the trait bound in `registry`'s tests then bites.
+zeroize = { version = "1", features = ["derive"], optional = true }
 sha2 = "0.10"
 llm-guard = "0.2"
 tap = "1"
@@ -94,8 +118,11 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # "sqlx/sqlite"]` — every part of which a default build already carried via
 # `ledger-sqlite` — until at-rest header encryption added `dep:aes-gcm`, which
 # nothing else in this crate pulls in. A default build therefore now compiles
-# `aes-gcm` (and `aes`) where it previously compiled nothing extra for this
-# feature. Keeping the feature default-on is still the right trade for the
+# `aes-gcm` where it previously compiled nothing extra for this feature. The
+# other two entries that rode in with it cost nothing: `aes` was already being
+# built as `aes-gcm`'s own dependency and is named directly only to turn its
+# `zeroize` feature on, and `zeroize` itself was already in the graph via
+# rustls. Keeping the feature default-on is still the right trade for the
 # reason below, but the old "at no cost" claim is retired rather than quietly
 # left standing.
 # Without it, `SYNAPSE_REGISTRY_BACKEND=sqlite` fails at boot with "requested
@@ -126,7 +153,7 @@ ledger-sqlite = ["dep:sqlx", "sqlx/sqlite"]
 ledger-postgres = ["dep:sqlx", "sqlx/postgres"]
 tasks-sqlite = ["dep:sqlx", "sqlx/sqlite"]
 tasks-postgres = ["dep:sqlx", "sqlx/postgres"]
-registrations-sqlite = ["dep:sqlx", "sqlx/sqlite", "dep:aes-gcm"]
-registrations-postgres = ["dep:sqlx", "sqlx/postgres", "dep:aes-gcm"]
+registrations-sqlite = ["dep:sqlx", "sqlx/sqlite", "dep:aes-gcm", "dep:aes", "dep:zeroize"]
+registrations-postgres = ["dep:sqlx", "sqlx/postgres", "dep:aes-gcm", "dep:aes", "dep:zeroize"]
 ledger-pubsub = ["dep:google-cloud-pubsub", "dep:google-cloud-googleapis"]
 ledger-sns = ["dep:aws-sdk-sns", "dep:aws-config"]

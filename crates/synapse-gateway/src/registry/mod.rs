@@ -90,6 +90,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use synapse_registration_store::{
     clamp_expiry, RegistrationSource, RegistrationStoreError, ScopedRegistration, Visibility,
 };
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+use zeroize::Zeroizing;
 
 /// Most rows [`RegistrationStore::list_all`] will return from either durable
 /// backend before it stops and warns.
@@ -172,7 +174,31 @@ const NONCE_LEN: usize = <<Aes256Gcm as AeadCore>::NonceSize as Unsigned>::USIZE
 /// below is what keeps it out of a `{:?}` of anything that ever comes to
 /// hold one — the same rule `ScopedRegistration`'s redacting `Debug` follows
 /// for the credentials this key protects.
+///
+/// **Zeroized on drop**, so the bytes do not linger in freed memory or in a
+/// core dump. What that actually buys is narrow and worth stating rather
+/// than implying: the key [`configured_header_key`] caches lives in a
+/// `OnceLock` for the life of the process and is never dropped, deliberately
+/// — it has to be there for every read and write. The copies this reclaims
+/// are the transient ones: the key [`check_header_encryption`] parses at
+/// boot purely to validate it and immediately drops, and every key a test
+/// builds. The `Vec` base64 decodes into is covered separately, in
+/// [`parse_header_key`], and AES's own expanded round-key schedule by
+/// `aes`'s `zeroize` feature (see this crate's `Cargo.toml`) — three
+/// different places the same 32 bytes would otherwise be left behind.
+///
+/// **Derived, not hand-written**, and the difference is not stylistic. A
+/// bare `impl zeroize::ZeroizeOnDrop for HeaderKey {}` has no supertrait to
+/// satisfy and no body: it compiles whatever this type's fields are and
+/// generates no `Drop` at all, so it states the guarantee without providing
+/// it — a trait bound asserted against it passes just the same. That is what
+/// this first shipped as, and the mutation that should have caught it (field
+/// unwrapped back to a bare array) passed. The derive expands to the `Drop`
+/// that does the wiping, so the bound in this module's tests now means what
+/// it reads as: remove the derive and the impl is gone and the test stops
+/// compiling.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+#[derive(zeroize::ZeroizeOnDrop)]
 pub(crate) struct HeaderKey([u8; HEADER_KEY_LEN]);
 
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
@@ -211,9 +237,16 @@ pub(crate) fn header_key_from(
 /// offending symbol, which is a byte of the configured value. The decoded
 /// length is reported because it is the one fact an operator needs and
 /// cannot infer, and because a wrong length is already not a usable key.
+///
+/// The decode lands in a [`Zeroizing`] `Vec`, not a bare one: base64 writes
+/// the raw key into a heap allocation that outlives the copy into
+/// [`HeaderKey`], and a plain `Vec<u8>` would return those bytes to the
+/// allocator intact. That holds on the *failure* paths too, where the
+/// allocation is dropped without a key ever being built.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 fn parse_header_key(raw: &str) -> Result<HeaderKey, RegistrationStoreError> {
     B64.decode(raw)
+        .map(Zeroizing::new)
         .map_err(|_| {
             RegistrationStoreError::Backend(format!(
                 "{HEADER_KEY_ENV} is not standard base64 with canonical padding (generate one \
@@ -354,11 +387,26 @@ fn encrypt_headers(key: &HeaderKey, json: &str) -> Result<String, RegistrationSt
 /// opinion about visibility so that the policy lives in exactly one place
 /// and is readable on its own; see it for the rule and the reasoning.
 ///
-/// What remains true regardless of that policy: removing or rotating
-/// [`HEADER_KEY_ENV`] after rows have been written under it loses those
-/// credentials. They are not recoverable from the column, and no row
-/// retained as masking carries one any more — a `Disabled` pause resumed in
-/// that state comes back without the credential it was paused with.
+/// **What losing the key actually costs, stated precisely**, because the
+/// obvious summaries are both wrong. Unsetting it does *not* destroy
+/// anything by itself: the ciphertext is still in the column and restoring
+/// the same key recovers it. Rotating to a different key does destroy it,
+/// since the old one is gone. And in between there is a third case that
+/// retention created — **any write to that `(scope, name)` re-encodes the
+/// column from whatever header map is in memory, which for a row
+/// [`headers_from_column_or_mask`] retained is the empty one it
+/// substituted.** Retaining the row is what makes such a write reachable at
+/// all: the row now hydrates, so `registration_at_scope` finds it, so a
+/// `PUT` or a `DELETE` gets past the 404 that used to answer both, and
+/// either one overwrites the stored ciphertext with an encoded empty map. A
+/// `Disabled` pause resumed in that state comes back with no credential, and
+/// restoring the key afterwards recovers nothing.
+///
+/// That is a deliberate trade — a loud data loss that needs a second
+/// operator action is better than a silent dial at a parent scope's
+/// differently-credentialed upstream — but it is not a free one, and nothing
+/// in this module may tell an operator the credential is "still on disk"
+/// without saying "until the next write to this row".
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 pub(crate) fn headers_from_column(
     column: &str,
@@ -465,6 +513,17 @@ fn decrypt_headers(
 /// `matches!(.., Shadowed | Disabled)`, so a visibility added later is
 /// classified by the one definition every other site already shares.
 ///
+/// **What retention costs, which is not nothing.** "An unreadable credential
+/// costs that row nothing" is true only of *reading* it. Retaining the row
+/// also makes it reachable to writers that a dropped row answered `404` to —
+/// `registration_at_scope` finds it, so `PUT` and `DELETE` both proceed —
+/// and any write re-encodes the column from the empty map substituted here,
+/// destroying the ciphertext an operator could otherwise have recovered by
+/// restoring the key. See [`headers_from_column`] for the full statement.
+/// The trade is deliberate (a loud data loss beats a silent wrong-credential
+/// dial) and the log line below says "restore the key BEFORE any further
+/// write" for exactly this reason, but the cost belongs next to the rule.
+///
 /// `identity` is taken as a closure, not a `&str`, so neither backend pays
 /// `row_identity`'s `format!` on the rows that decode — which is all of them
 /// in a healthy process.
@@ -474,29 +533,47 @@ pub(crate) fn headers_from_column_or_mask(
     visibility: &Visibility,
     column: &str,
 ) -> Result<HashMap<String, String>, RegistrationStoreError> {
-    headers_from_column(column).or_else(|error| {
-        let identity = identity();
-        let retained = visibility.masks_parent_scope();
-        // `error`, not `warn`: with a key configured this means a row's
-        // credential is unreadable to this process, which is an operator
-        // action item either way — and on the masking branch nothing else
-        // will say so, since the row hydrates and the read succeeds.
-        tracing::error!(
-            row = %identity,
-            %error,
-            retained_as_masking = retained,
-            "MCP registration headers could not be decoded. A row whose visibility masks its \
-             parent scope is retained with an empty header map (retained_as_masking=true), \
-             because resolution never reads a masking row's headers while dropping the row \
-             would un-mask the scope onto its parent's differently-credentialed registration; \
-             any other row is refused (retained_as_masking=false), because serving a visible \
-             registration with an empty header map would dial its upstream unauthenticated. \
-             Restore SYNAPSE_REGISTRY_ENCRYPTION_KEY to recover the credential, which is still \
-             on disk, or DELETE the row by hand"
-        );
-        match retained {
-            true => Ok(HashMap::new()),
-            false => Err(headers_error_for_row(&identity, error)),
+    // `error`, not `warn`, on both branches: with a key configured this means
+    // a row's credential is unreadable to this process, which is an operator
+    // action item either way — and on the masking branch nothing else will
+    // say so, since the row hydrates and the read succeeds.
+    //
+    // Two calls rather than one with a `retained` field, because the
+    // *remediation* differs and sharing one string got it actively wrong:
+    // "DELETE the row by hand" is the right advice for a refused row and is
+    // the un-masking incident itself for a retained one. The field is kept on
+    // both so a log query can still select either branch.
+    headers_from_column(column).or_else(|error| match visibility.masks_parent_scope() {
+        true => {
+            tracing::error!(
+                row = %identity(),
+                %error,
+                retained_as_masking = true,
+                "MCP registration headers could not be decoded; the row is RETAINED with an \
+                 empty header map because its visibility masks its parent scope, and dropping \
+                 it would un-mask that scope onto its parent's differently-credentialed \
+                 registration. Remedy: restore SYNAPSE_REGISTRY_ENCRYPTION_KEY, or re-register \
+                 the mask at this scope. Do NOT DELETE this row — deleting it is exactly the \
+                 un-masking the retention prevents. Restore the key BEFORE any further write to \
+                 this row: a write re-encodes the column from the empty map substituted here, \
+                 after which the stored credential is gone for good"
+            );
+            Ok(HashMap::new())
+        }
+        false => {
+            let identity = identity();
+            tracing::error!(
+                row = %identity,
+                %error,
+                retained_as_masking = false,
+                "MCP registration headers could not be decoded and this row does not mask its \
+                 parent scope, so it is REFUSED rather than served with no credential: a \
+                 visible registration with an empty header map would dial its upstream \
+                 unauthenticated. On the boot path the row is skipped and its scope resolves \
+                 at its parent. Remedy: restore SYNAPSE_REGISTRY_ENCRYPTION_KEY, re-register \
+                 the row with its credential, or DELETE it by hand"
+            );
+            Err(headers_error_for_row(&identity, error))
         }
     })
 }
@@ -1140,6 +1217,39 @@ mod tests {
         );
     }
 
+    /// The form marker is decided by how the **column** was written, never
+    /// by anything inside a header value — pinned here **with a key
+    /// configured**, which is the configuration no conformance binary can
+    /// pin.
+    ///
+    /// `a_header_map_with_awkward_names_and_values_round_trips` carries a
+    /// `v1:`-looking header value for exactly this property, and it does
+    /// catch a `contains`-instead-of-`strip_prefix` discriminator — but only
+    /// while the backend under test is *unkeyed*. With a key set that value
+    /// is inside the ciphertext and never reaches the discriminator at all,
+    /// so the keyed conformance run passes that mutation. The whole
+    /// guarantee would therefore rest on `registration_store_conformance`
+    /// continuing to run with no key in its environment, which is not a
+    /// thing a test should depend on. This holds it directly.
+    #[test]
+    fn a_header_value_that_reads_like_the_form_marker_is_still_plaintext_data() {
+        let plaintext_column = r#"{"authorization":"Bearer v1:x"}"#;
+        let expected = HashMap::from([("authorization".to_string(), "Bearer v1:x".to_string())]);
+
+        assert_eq!(
+            headers_from_column_with(Some(&key_of(0xC3)), plaintext_column)
+                .expect("a plaintext column stays plaintext however its values read"),
+            expected,
+            "with a key configured, a bare JSON column must still be read as JSON: the marker \
+             is a property of the column, not of a header value it happens to carry"
+        );
+        assert_eq!(
+            headers_from_column_with(None, plaintext_column)
+                .expect("and the same with no key configured"),
+            expected
+        );
+    }
+
     /// Decrypting under the wrong key is an error that names the
     /// configuration an operator can act on — and nothing else. Never a
     /// partial map, never an empty one, and never any part of the
@@ -1224,6 +1334,35 @@ mod tests {
         assert!(header_key_from(&HashMap::new())
             .expect("an absent variable is the zero-change default")
             .is_none());
+    }
+
+    /// Both places the 32 key bytes would otherwise be left in freed memory
+    /// are actually wired to zeroize, asserted as trait bounds because
+    /// zeroization is not observable from safe Rust: reading the storage
+    /// back after a drop to "see" the zeros is exactly the undefined
+    /// behaviour this crate has no business adding to prove a point.
+    ///
+    /// What a bound *does* catch is one deletion in each case, and only
+    /// because both impls are generated rather than written out:
+    ///
+    /// - `HeaderKey` — removal of its `#[derive(ZeroizeOnDrop)]`. A bound is
+    ///   worthless against a *hand-written* marker impl, which satisfies it
+    ///   while generating no `Drop`; see that type's own doc for the round
+    ///   of this that shipped and the mutation that went green.
+    /// - `aes::Aes256` — removal of the direct `aes` dependency from
+    ///   `Cargo.toml`, which looks unused because no code names it. It is
+    ///   there solely to turn on `aes/zeroize`, the only way to get
+    ///   `Drop`/`ZeroizeOnDrop` onto AES's expanded round-key schedule given
+    ///   that `aes-gcm` 0.10 exposes no such feature of its own.
+    ///
+    /// Not covered, and no cheap test covers it: removal of
+    /// [`parse_header_key`]'s `Zeroizing::new`, which leaves a `Vec` whose
+    /// type is still perfectly legal. Only review catches that one.
+    #[test]
+    fn the_key_and_its_round_key_schedule_are_both_zeroized_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<HeaderKey>();
+        assert_zeroize_on_drop::<aes::Aes256>();
     }
 
     /// `HeaderKey`'s hand-written `Debug` keeps key material out of any
