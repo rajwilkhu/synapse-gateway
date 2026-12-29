@@ -84,7 +84,16 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 
 [features]
-default = ["server", "ledger-sqlite"]
+# `registrations-sqlite` is default for the same reason `ledger-sqlite` is,
+# and at no cost: both expand to exactly `["dep:sqlx", "sqlx/sqlite"]`, so
+# enabling it adds no dependency that a default build did not already carry.
+# Without it, `SYNAPSE_REGISTRY_BACKEND=sqlite` fails at boot with "requested
+# but this binary was not compiled with the registrations-sqlite feature",
+# which makes the durable registration store unreachable by configuration
+# alone — the local-development case has to work out of the box.
+# `registrations-postgres` stays opt-in, mirroring `ledger-postgres`: the
+# production image enables it explicitly.
+default = ["server", "ledger-sqlite", "registrations-sqlite"]
 server = [
     "dep:axum",
     "dep:tower",
