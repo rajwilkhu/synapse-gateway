@@ -1095,13 +1095,15 @@ async fn mcp_guardrails_mask_and_block_tool_arguments_and_outputs() {
 
     let mcp_registry = Arc::new(McpRegistry::new());
     assert!(
-        mcp_registry.register_with_options(synapse_mcp::McpRegistration {
-            name: "erp".into(),
-            url: format!("http://{erp_addr}/mcp"),
-            ttl: None,
-            policy: Some("mcp_strict".into()),
-            headers: HashMap::new(),
-        })
+        mcp_registry
+            .register_with_options(synapse_mcp::McpRegistration {
+                name: "erp".into(),
+                url: format!("http://{erp_addr}/mcp"),
+                ttl: None,
+                policy: Some("mcp_strict".into()),
+                headers: HashMap::new(),
+            })
+            .await
     );
     let a2a_registry = Arc::new(A2aRegistry::new());
     let (app, _) = apps_with_registries(
@@ -1624,7 +1626,9 @@ async fn mcp_http_boundary_rejects_percent_encoded_server_and_oversized_chunked_
         build_governed_gateway(None, AccessPolicy::permissive(), GatewayMetrics::noop());
     let a2a_registry = Arc::new(A2aRegistry::new());
     let mcp_registry = Arc::new(McpRegistry::new());
-    mcp_registry.register("erp".into(), "http://127.0.0.1:9/mcp".into(), None);
+    mcp_registry
+        .register("erp".into(), "http://127.0.0.1:9/mcp".into(), None)
+        .await;
     let (app, _) = apps_with_registries(
         gw,
         a2a_registry,

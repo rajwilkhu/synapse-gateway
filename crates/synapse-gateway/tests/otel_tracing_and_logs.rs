@@ -268,11 +268,13 @@ async fn span_hierarchy_and_openllmetry_attributes_across_unary_and_barrier_sse_
     );
 
     let mcp_reg = Arc::new(McpRegistry::new());
-    mcp_reg.register(
-        "erp".into(),
-        format!("http://{mcp_upstream_addr}/mcp"),
-        None,
-    );
+    mcp_reg
+        .register(
+            "erp".into(),
+            format!("http://{mcp_upstream_addr}/mcp"),
+            None,
+        )
+        .await;
 
     let a2a_reg = Arc::new(A2aRegistry::new());
     let a2a_url = format!("http://{a2a_addr}/a2a");

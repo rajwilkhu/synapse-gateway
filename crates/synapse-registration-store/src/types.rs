@@ -1,0 +1,396 @@
+use chrono::{DateTime, NaiveDate, Utc};
+use std::collections::HashMap;
+
+/// The latest instant a fixed-width textual encoding of
+/// [`ScopedRegistration::expires_at`] can represent:
+/// `9999-12-31T23:59:59.999999999Z`.
+///
+/// Both in-tree durable backends persist `expires_at` as RFC3339 text
+/// (`synapse::registry::to_text`, built on
+/// `DateTime::to_rfc3339_opts`). That output is fixed-width and zero-padded
+/// only for years `0000..=9999`; above or below that range it gains a `+`
+/// or `-` sign and a variable number of year digits — `+11533-08-12T…` —
+/// which `DateTime::parse_from_rfc3339`, strictly four-digit-year, then
+/// refuses to read back. Two guarantees rest on that fixed width:
+///
+/// - reading is **total** over everything the encoder wrote, so one row can
+///   never make `RegistrationStore::list_all` (and with it every replica's
+///   boot-time `synapse_mcp::registry::McpRegistry::hydrate`) fail; and
+/// - `RegistrationStore::delete_expired`'s comparison of `expires_at`
+///   **as text** agrees with chronological ordering — `'+'` is `0x2B` and
+///   sorts below every digit, so a `+11533-…` row would compare as older
+///   than a present-day `now` and be swept as though it had expired.
+///
+/// [`clamp_expiry`] is what holds that invariant up; before it existed
+/// nothing did, and the invariant was merely asserted in a comment.
+pub fn max_representable_expiry() -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(9999, 12, 31)
+        .and_then(|d| d.and_hms_nano_opt(23, 59, 59, 999_999_999))
+        .map(|dt| dt.and_utc())
+        .expect("9999-12-31T23:59:59.999999999Z is a valid instant")
+}
+
+/// The earliest instant that same encoding can represent:
+/// `0000-01-01T00:00:00Z`. See [`max_representable_expiry`] for why the
+/// bound exists; a year below `0000` acquires a `-` sign and breaks the
+/// identical way a year above `9999` does.
+///
+/// Nothing in-tree can reach this bound — every `expires_at` the gateway
+/// computes is `now` plus a non-negative TTL — but [`clamp_expiry`] covers
+/// it anyway so that the encoder is total for *any* `DateTime<Utc>` a
+/// third-party caller of the trait hands it, rather than only for the
+/// inputs the in-tree callers happen to produce.
+pub fn min_representable_expiry() -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(0, 1, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|dt| dt.and_utc())
+        .expect("0000-01-01T00:00:00Z is a valid instant")
+}
+
+/// Clamp `ts` into the inclusive range [`min_representable_expiry`] ..=
+/// [`max_representable_expiry`].
+///
+/// Called at both ends of the write path — where an `expires_at` is
+/// *computed* from a caller's TTL (`synapse_mcp::registry`'s
+/// `expiry_from_ttl` and the self-service route's `expiry_from_ttl_secs`)
+/// and again where it is *encoded* for storage (`synapse::registry::to_text`)
+/// — so that a value outside the representable range can neither enter the
+/// system nor reach a backend from a caller that bypassed the first.
+///
+/// Clamping rather than rejecting is deliberate: a caller asking for a TTL
+/// of 300 billion seconds means "effectively never", and answering it with
+/// "expires at the maximum representable instant" is a better answer than
+/// either a `400` or an unreadable row.
+pub fn clamp_expiry(ts: DateTime<Utc>) -> DateTime<Utc> {
+    ts.clamp(min_representable_expiry(), max_representable_expiry())
+}
+
+/// Visibility state of a scoped registration.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Visibility {
+    Visible,
+    Shadowed,
+}
+
+/// Origin of an upstream MCP server registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrationSource {
+    Runtime,
+    Declarative,
+}
+
+/// Scope of an MCP server registration: fleet-wide, tenant-scoped, or workspace-scoped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpScope {
+    pub tenant: Option<String>,
+    pub workspace: Option<String>,
+}
+
+impl McpScope {
+    /// Create a fleet-wide scope (no tenant, no workspace).
+    pub fn fleet() -> Self {
+        Self {
+            tenant: None,
+            workspace: None,
+        }
+    }
+
+    /// Create a tenant-scoped registration.
+    pub fn tenant(tenant: &str) -> Self {
+        Self {
+            tenant: Some(tenant.to_string()),
+            workspace: None,
+        }
+    }
+
+    /// Create a workspace-scoped registration within a tenant.
+    pub fn workspace(tenant: &str, workspace: &str) -> Self {
+        Self {
+            tenant: Some(tenant.to_string()),
+            workspace: Some(workspace.to_string()),
+        }
+    }
+
+    /// Return specificity for ordering: `Some(0)` for fleet, `Some(1)` for tenant,
+    /// `Some(2)` for workspace. Returns `None` for invalid scope (workspace without
+    /// tenant), which may occur if the struct is constructed directly with public
+    /// fields (e.g., from persisted data).
+    ///
+    /// `None` is returned instead of a numeric sentinel (like 0 or 255) to force
+    /// explicit handling in resolvers. With `max_by_key`, any numeric value wins in
+    /// comparisons; a sentinel that ties with fleet (0) can still win arbitrarily,
+    /// and one larger than workspace (255) silently shadows all legitimate
+    /// registrations. `None` cannot participate in numeric ordering, forcing the
+    /// caller to handle corruption explicitly.
+    pub fn specificity(&self) -> Option<u8> {
+        match (&self.tenant, &self.workspace) {
+            (None, None) => Some(0),
+            (Some(_), None) => Some(1),
+            (Some(_), Some(_)) => Some(2),
+            (None, Some(_)) => None,
+        }
+    }
+
+    /// Validates this scope for persistence through a `RegistrationStore`:
+    /// `Err(RegistrationStoreError::InvalidScope)` for a workspace without a
+    /// tenant (the same shape `specificity()` already flags with `None`),
+    /// *or* for an empty-string `tenant`/`workspace` component — a case
+    /// `specificity()` alone does not catch, since it only looks at which
+    /// fields are `Some`/`None`, not their content.
+    ///
+    /// Why the empty-string case matters: an empty identity string denotes
+    /// "no identity" everywhere else in this codebase (`auth.rs`'s header
+    /// extraction, `mcp_gateway.rs`, `rbac.rs` all filter it out before it
+    /// reaches anything scope-shaped), but as a `String` it is a distinct
+    /// value from `None` — `Some(String::new())` and `None` are two
+    /// different, both legal, in-memory values. Every durable backend's
+    /// storage format must collapse one of those two values into the other
+    /// to make a scope's components total, primary-key-able columns (see
+    /// `synapse-gateway`'s `migrations/0003_mcp_registrations.sql` for the
+    /// SQL case, which keeps `''` and reads it back as `None`). Whichever
+    /// value a backend's encoding keeps, the other becomes indistinguishable
+    /// from it — which means an empty-string tenant or workspace reaching
+    /// `upsert` would silently alias a *different*, real scope: an empty
+    /// `tenant` collapses into the fleet scope every tenant resolves
+    /// through, and a present tenant with an empty `workspace` collapses
+    /// into that tenant's own scope, inherited by every workspace under it.
+    /// Rejecting `Some(String::new())` here, once, before any backend's
+    /// encoding runs, is what stops that collapse from being a reachable
+    /// cross-tenant write rather than a property every backend must
+    /// independently remember to uphold.
+    ///
+    /// This is deliberately a separate method from `specificity()`, not a
+    /// change to it: `specificity()` is also used as a pure ordering key
+    /// (`McpRegistry`'s ancestor-chain resolution), and
+    /// `(Some(String::new()), Some("finance"))` must keep reporting
+    /// `specificity() == Some(2)` there — the point of this method is that
+    /// `specificity()` being `Some(_)` is necessary but not sufficient for
+    /// a scope to be valid to persist.
+    pub fn validate(&self) -> Result<(), crate::RegistrationStoreError> {
+        let is_empty_identity = |part: &Option<String>| matches!(part.as_deref(), Some(""));
+        (self.specificity().is_some()
+            && !is_empty_identity(&self.tenant)
+            && !is_empty_identity(&self.workspace))
+        .then_some(())
+        .ok_or(crate::RegistrationStoreError::InvalidScope)
+    }
+}
+
+impl std::fmt::Debug for McpScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.tenant, &self.workspace) {
+            (None, None) => f.write_str("McpScope::fleet()"),
+            (Some(t), None) => f.write_fmt(format_args!("McpScope::tenant({t:?})")),
+            (Some(t), Some(w)) => f.write_fmt(format_args!("McpScope::workspace({t:?}, {w:?})")),
+            (None, Some(_)) => f.write_str("McpScope(INVALID)"),
+        }
+    }
+}
+
+/// Redacted headers for Debug formatting, hiding sensitive credential values.
+struct RedactedHeaders<'a>(&'a HashMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut keys: Vec<&str> = self.0.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut map = f.debug_map();
+        for key in keys {
+            map.entry(&key, &"[REDACTED]");
+        }
+        map.finish()
+    }
+}
+
+/// A scoped MCP server registration with governance metadata.
+#[derive(Clone)]
+pub struct ScopedRegistration {
+    pub scope: McpScope,
+    pub name: String,
+    pub url: String,
+    pub policy: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub visibility: Visibility,
+    pub source: RegistrationSource,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl std::fmt::Debug for ScopedRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopedRegistration")
+            .field("scope", &self.scope)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("policy", &self.policy)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("visibility", &self.visibility)
+            .field("source", &self.source)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn specificity_orders_fleet_below_tenant_below_workspace() {
+        let fleet = McpScope::fleet().specificity();
+        let tenant = McpScope::tenant("acme").specificity();
+        let workspace = McpScope::workspace("acme", "finance").specificity();
+
+        // Unwrap to compare the Some values; all three should be Some for valid scopes.
+        assert!(fleet.unwrap() < tenant.unwrap());
+        assert!(tenant.unwrap() < workspace.unwrap());
+    }
+
+    #[test]
+    fn a_workspace_scope_always_carries_its_tenant() {
+        let scope = McpScope::workspace("acme", "finance");
+        assert_eq!(scope.tenant, Some("acme".to_string()));
+        assert_eq!(scope.workspace, Some("finance".to_string()));
+    }
+
+    #[test]
+    fn debug_redacts_headers() {
+        let mut headers = HashMap::new();
+        headers.insert("authorization".to_string(), "Bearer hunter2".to_string());
+        headers.insert("x-api-key".to_string(), "secret-key-value".to_string());
+
+        let reg = ScopedRegistration {
+            scope: McpScope::fleet(),
+            name: "test-server".to_string(),
+            url: "https://example.com".to_string(),
+            policy: None,
+            headers,
+            visibility: Visibility::Visible,
+            source: RegistrationSource::Runtime,
+            expires_at: None,
+        };
+
+        let debug_str = format!("{:?}", reg);
+
+        // Verify that the debug output does NOT contain the sensitive values
+        assert!(!debug_str.contains("hunter2"));
+        assert!(!debug_str.contains("secret-key-value"));
+
+        // Verify that the debug output contains the header names and redaction marker
+        assert!(debug_str.contains("authorization"));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn fleet_scope_has_zero_specificity() {
+        assert_eq!(McpScope::fleet().specificity(), Some(0));
+    }
+
+    #[test]
+    fn tenant_scope_has_one_specificity() {
+        assert_eq!(McpScope::tenant("acme").specificity(), Some(1));
+    }
+
+    #[test]
+    fn workspace_scope_has_two_specificity() {
+        assert_eq!(
+            McpScope::workspace("acme", "finance").specificity(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn visibility_derives_clone_and_partialeq() {
+        let v1 = Visibility::Visible;
+        let v2 = v1.clone();
+        assert_eq!(v1, v2);
+
+        assert_ne!(Visibility::Visible, Visibility::Shadowed);
+    }
+
+    #[test]
+    fn registration_source_derives_clone_copy_partialeq_eq() {
+        let rs1 = RegistrationSource::Runtime;
+        let rs2 = rs1; // Copy
+        assert_eq!(rs1, rs2);
+
+        assert_ne!(RegistrationSource::Runtime, RegistrationSource::Declarative);
+    }
+
+    #[test]
+    fn specificity_returns_none_on_invalid_scope() {
+        // Even though the constructor methods prevent this state, public fields allow
+        // struct-literal construction (needed for DB row mapping in later tasks).
+        // specificity() returns None for invalid scope, not a numeric sentinel.
+        //
+        // Why None instead of 0 or 255? specificity() is a sort key (max_by_key).
+        // A sentinel that ties with fleet (0) can still win arbitrarily; one larger
+        // than workspace (255) silently shadows all legitimate registrations. None
+        // cannot participate in numeric ordering, forcing the resolver to handle
+        // the invalid state explicitly rather than letting it rank silently.
+        let invalid = McpScope {
+            tenant: None,
+            workspace: Some("finance".to_string()),
+        };
+        assert_eq!(invalid.specificity(), None);
+    }
+
+    #[test]
+    fn validate_accepts_fleet_tenant_and_workspace_scopes() {
+        assert!(McpScope::fleet().validate().is_ok());
+        assert!(McpScope::tenant("acme").validate().is_ok());
+        assert!(McpScope::workspace("acme", "finance").validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_a_workspace_without_a_tenant() {
+        let invalid = McpScope {
+            tenant: None,
+            workspace: Some("finance".to_string()),
+        };
+        assert!(matches!(
+            invalid.validate(),
+            Err(crate::RegistrationStoreError::InvalidScope)
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_an_empty_string_tenant() {
+        let empty_tenant = McpScope {
+            tenant: Some(String::new()),
+            workspace: None,
+        };
+        assert!(matches!(
+            empty_tenant.validate(),
+            Err(crate::RegistrationStoreError::InvalidScope)
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_an_empty_string_workspace() {
+        let empty_workspace = McpScope {
+            tenant: Some("acme".to_string()),
+            workspace: Some(String::new()),
+        };
+        assert!(matches!(
+            empty_workspace.validate(),
+            Err(crate::RegistrationStoreError::InvalidScope)
+        ));
+    }
+
+    #[test]
+    fn validate_rejects_an_empty_tenant_even_when_specificity_reports_some_two() {
+        // The exact laundering case found in review: an empty tenant with a
+        // *present* workspace still reports specificity() == Some(2) (a
+        // seemingly valid workspace scope), so a check of specificity()
+        // alone would let it through. validate() must not.
+        let laundered = McpScope {
+            tenant: Some(String::new()),
+            workspace: Some("finance".to_string()),
+        };
+        assert_eq!(laundered.specificity(), Some(2));
+        assert!(matches!(
+            laundered.validate(),
+            Err(crate::RegistrationStoreError::InvalidScope)
+        ));
+    }
+}

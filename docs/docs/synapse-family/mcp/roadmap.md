@@ -5,8 +5,10 @@ description: What Synapse's MCP gateway surfaces do not support yet.
 ---
 
 `synapse-gateway` mounts a multi-tenant governed MCP proxy (`GET /mcp/servers`, `ANY /mcp/{server}`)
-seeded from `config/mcp.toml` and `/internal/mcp/servers`, while `synapse-mcp` also provides a
-standalone loopback router (`mcp_gateway_router`). Not yet supported:
+seeded from `config/mcp.toml` and `/internal/mcp/servers`, with tenant-scoped self-service
+registration at `POST /mcp/servers`, `GET /mcp/servers/{name}`, and `DELETE /mcp/servers/{name}`,
+while `synapse-mcp` also provides a standalone loopback router (`mcp_gateway_router`). Not yet
+supported:
 
 - **Tool aggregation across servers.** There is no merged single-endpoint tool namespace. Callers
   discover authorized servers via `GET /mcp/servers` and connect to each server at its own
@@ -15,9 +17,36 @@ standalone loopback router (`mcp_gateway_router`). Not yet supported:
   servers that implement only the deprecated HTTP+SSE transport cannot be registered.
 - **Resources, prompts, and other MCP capabilities.** Only `tools/list` and `tools/call` are
   proxied.
-- **In-memory dynamic registrations per instance.** Servers added at runtime via
-  `POST /internal/mcp/servers` live in memory on the instance that received the admin call; seed
-  shared fleet-wide servers via `config/mcp.toml` (`SYNAPSE_MCP_PATH`).
+- **Cross-replica propagation of runtime registrations.** With `SYNAPSE_REGISTRY_BACKEND` set, a
+  registration made at runtime — through `POST /mcp/servers` or `POST /internal/mcp/servers` — is
+  durable and shared through the registration store, and survives a restart of the replica that
+  received it. But a running replica loads the store **only at boot**: a reload re-reconciles
+  `config/mcp.toml` and CRDs without re-reading the store, so a registration (or a deregistration)
+  made on one replica becomes visible to the others only when they restart. A related consequence:
+  because a deregistration decides whether there is anything to tombstone by reading the replica's
+  own memory, deregistering through replica A a row that replica B created after A last loaded
+  answers "not registered" and leaves B's row live in the store. Without
+  `SYNAPSE_REGISTRY_BACKEND`, runtime registrations are in memory only and are lost on restart.
+  Seed servers that must be identical fleet-wide via `config/mcp.toml` (`SYNAPSE_MCP_PATH`) or a
+  `SynapseMcpServer` CRD, which every replica re-reads on boot and on every reload.
+- **Per-scope rate limits, quotas, or caps on self-service registrations.** `POST /mcp/servers`
+  and `DELETE /mcp/servers/{name}` are not rate-limited and there is no cap on how many
+  registrations one tenant or workspace may hold. A `DELETE` never removes a row — it rewrites it as
+  a permanent tombstone (see [Registration](registration.md#tombstones)) — so repeated
+  register/deregister cycles accumulate rows that nothing prunes; the expiry sweep
+  (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`) deliberately never deletes a tombstone. Every row is read
+  back by every replica at every boot, so growth here is paid at startup on each one. A replica's
+  unscoped boot-time read stops at 50,000 rows and logs a warning naming how many it fetched;
+  registrations beyond that point are not loaded and will resolve at an ancestor scope or not at
+  all. Until quotas exist, bound this by operator policy at the edge.
+- **Delegated user OAuth to upstream MCP servers.** There is no user-consent flow,
+  authorization-code exchange, per-user token store, or refresh handling. An OAuth-protected
+  upstream still needs a static credential supplied in a registration's `headers`; see
+  [Registration](registration.md#not-built-delegated-user-oauth).
+- **Metering and ledgering on the self-service registration routes.** `POST /mcp/servers`,
+  `GET /mcp/servers/{name}`, and `DELETE /mcp/servers/{name}` take no quota lease, record no request
+  metrics, write no `mcp_call` ledger rows, and run no Service Extension callout. The catalog route
+  and the `/mcp/{server}` data plane do all of those.
 - **Single active `ContextStore` binding in standalone `mcp_gateway_router`.** When embedding
   `synapse-mcp::mcp_gateway_router` standalone with `synapse-context` (instead of running
   `synapse-gateway`'s multi-tenant 256-client LRU pool), one `ContextStore` binding is active at

@@ -40,11 +40,36 @@ command = "cargo clippy -p synapse-gateway --features 'server tasks-sqlite' --te
 [projects."crates/synapse-gateway".targets.test-tasks-sqlite]
 command = "cargo test -p synapse-gateway --features 'server tasks-sqlite'"
 
+# The durable MCP registration-store backend (Task 5) is feature-gated (registrations-sqlite)
+# and in neither `default` nor `server` — the same gap tasks-sqlite's targets above close for
+# the A2A task store. registrations-sqlite's integration suite needs no external service
+# (SqliteRegistrationStore::connect("sqlite::memory:") is self-contained, like
+# SqliteTaskStore's), so its target actually runs the tests, including the
+# EXPLAIN-QUERY-PLAN case proving list_for_scope's query is an index range scan,
+# not a table scan.
+[projects."crates/synapse-gateway".targets.lint-registrations-sqlite]
+command = "cargo clippy -p synapse-gateway --features 'server registrations-sqlite' --tests -- -D warnings"
+
+[projects."crates/synapse-gateway".targets.test-registrations-sqlite]
+command = "cargo test -p synapse-gateway --features 'server registrations-sqlite'"
+
 [projects."crates/synapse-gateway".targets.build-tasks-postgres]
 command = "cargo build -p synapse-gateway --features tasks-postgres"
 
 [projects."crates/synapse-gateway".targets.lint-tasks-postgres]
 command = "cargo clippy -p synapse-gateway --features 'server tasks-postgres' --tests -- -D warnings"
+
+# The Postgres MCP registration-store backend (Task 6) is feature-gated (registrations-postgres)
+# and in neither `default` nor `server` — the same gap tasks-postgres's targets above close for
+# the A2A task store's Postgres backend. Its conformance case is `#[ignore]`d behind
+# `SYNAPSE_TEST_POSTGRES_DSN` (see tests/registration_store_conformance.rs) because CI provides
+# no Postgres service, matching tasks-postgres's own treatment; this target therefore builds and
+# clippy-checks the backend without attempting to run that ignored case.
+[projects."crates/synapse-gateway".targets.build-registrations-postgres]
+command = "cargo build -p synapse-gateway --features registrations-postgres"
+
+[projects."crates/synapse-gateway".targets.lint-registrations-postgres]
+command = "cargo clippy -p synapse-gateway --features 'server registrations-postgres' --tests -- -D warnings"
 
 # synapse-task-store (new crate, this branch) was in neither $CRATES (.github/workflows/ci.yml)
 # nor any target here, so inference never ran it at all — the first and most foundational
@@ -59,6 +84,19 @@ command = "cargo clippy -p synapse-task-store --features conformance --tests -- 
 
 [projects."crates/synapse-task-store".targets.test-conformance]
 command = "cargo test -p synapse-task-store --features conformance"
+
+# synapse-registration-store (new crate, Task 4) has the identical gap synapse-task-store had
+# above: it's in $CRATES (.github/workflows/ci.yml, covering fmt/lint/build), but its own
+# `conformance` feature (gating `MemoryRegistrationStore` and `run_conformance_suite`) is off
+# by default, so the default `test` target only runs `tests/memory_conformance.rs` as an
+# empty, 0-test stub. This target is what actually exercises it; the CI matrix row that already
+# runs synapse-task-store's lint-conformance/test-conformance now also picks these up, since
+# `ax run <target>` resolves a bare target name across every project that declares it.
+[projects."crates/synapse-registration-store".targets.lint-conformance]
+command = "cargo clippy -p synapse-registration-store --features conformance --tests -- -D warnings"
+
+[projects."crates/synapse-registration-store".targets.test-conformance]
+command = "cargo test -p synapse-registration-store --features conformance"
 
 # The docs site uses npm, not pnpm, so it's declared here. Run `npm ci` in docs/ first.
 [projects.docs.targets.test]

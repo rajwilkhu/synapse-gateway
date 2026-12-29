@@ -417,7 +417,9 @@ pub fn apps_with_auth(
 }
 
 /// Like [`apps_with_auth`], mounting governed A2A discovery + proxy routes,
-/// governed MCP catalog (`GET /mcp/servers`) + `/mcp/{server}` routes, and
+/// governed MCP catalog (`GET /mcp/servers`) + `/mcp/{server}` routes, the
+/// tenant-facing self-service registration routes (`POST /mcp/servers`,
+/// `GET`/`DELETE /mcp/servers/{name}` — see [`crate::mcp_self_service`]), and
 /// both `/internal/a2a/agents` and `/internal/mcp/servers` admin routes.
 pub fn apps_with_registries(
     gateway: Arc<Gateway>,
@@ -479,6 +481,16 @@ pub fn apps_with_reload(
             gateway.clone(),
             mcp_registry.clone(),
             auth.public_url().map(str::to_string),
+        ))
+        // Task 10: the tenant-facing write path. Mounted inside
+        // `agent_and_mcp_surface` so it sits behind the same
+        // `auth_middleware` as the catalog and proxy below — without an
+        // `AuthenticatedCtx` every write resolves at fleet scope and is
+        // refused. `POST /mcp/servers` shares a path with the catalog's
+        // `GET`, which axum merges per method.
+        .merge(crate::mcp_self_service::mcp_self_service_router(
+            gateway.clone(),
+            mcp_registry.clone(),
         ))
         .layer(axum::middleware::from_fn_with_state(
             auth.clone(),

@@ -31,7 +31,7 @@ Relative paths resolve against the gateway's working directory. In the Docker im
 | `SYNAPSE_HARNESSES_PATH` | `config/harnesses.toml` | UHP runtime base catalog (`[bases]`), harness seeds (`[harnesses]`), and 2D `(profile × tier)` routing tables (`[harness_routes]`). Optional. See [Jev 2D harness router](../guides/jev-harness-router.md). |
 | `SYNAPSE_AI_TASK_TYPES_PATH` | `config/ai_task_types.toml` | Maps route aliases to the AI task type recorded on ledger rows. Optional: without the file, every request records `simple`. See [AI task types](../guides/tenant-attribution.md#ai-task-types). |
 | `SYNAPSE_A2A_PATH` | `config/a2a.toml` | Seed file for the in-memory A2A agent registry served on the API port (public routes) and `SYNAPSE_ADMIN_ADDR` (admin routes). Optional: without the file, the registry starts empty. |
-| `SYNAPSE_MCP_PATH` | `config/mcp.toml` | Seed file for the in-memory MCP server registry (`GET /mcp/servers`, `/mcp/{server}`, and `/internal/mcp/servers`), supporting `${ENV_VAR}` outbound header credential expansion (`$${LITERAL}` escaping). Optional: without the file, the registry starts empty; if present with unset/empty `${ENV_VAR}` references, startup fails fast. See [MCP registration](../synapse-family/mcp/registration.md). |
+| `SYNAPSE_MCP_PATH` | `config/mcp.toml` | Seed file for the fleet-wide MCP server registrations (`GET /mcp/servers`, `/mcp/{server}`, `/mcp/servers/{name}`, and `/internal/mcp/servers`), supporting `${ENV_VAR}` outbound header credential expansion (`$${LITERAL}` escaping). Optional: without the file, no fleet-wide servers are seeded; if present with unset/empty `${ENV_VAR}` references, startup fails fast. Re-read on every reload, unlike the registration store below. See [MCP registration](../synapse-family/mcp/registration.md). |
 | `SYNAPSE_ACCESS_POLICY_PATH` | `config/access_policy.toml` | Declarative default-deny RBAC policy governing MCP servers/tools and A2A peer agents. Behavior when absent depends on `SYNAPSE_ACCESS_POLICY_MODE`. See [Access policy (RBAC)](access-policy.md). |
 | `SYNAPSE_EXTENSIONS_PATH` | `config/extensions.toml` | External synchronous Service Extensions (`webhook` and `envoy_http` policy callouts) across Model, MCP, and A2A surfaces. Behavior when absent depends on `SYNAPSE_EXTENSIONS_MODE`. See [Service extensions](service-extensions.md). |
 | `SYNAPSE_QUOTAS_PATH` | `config/quotas.toml` | Declarative rate limits, concurrency caps, and rolling USD spend quotas across Model, MCP, and A2A surfaces. Behavior when absent depends on `SYNAPSE_QUOTAS_MODE`. See [Quotas and rate limiting](quotas-and-rate-limiting.md). |
@@ -121,6 +121,23 @@ delivery is.
 | `SYNAPSE_DEFAULT_TENANT` | `unattributed` | Tenant recorded for requests without an `x-synapse-tenant` header. |
 
 See [Tenant attribution](../guides/tenant-attribution.md) for the attribution headers.
+
+## MCP registration store {#mcp-registration-store}
+
+See [MCP registration](../synapse-family/mcp/registration.md#durable-registration-store) for the
+scope model these variables make durable, and the
+[MCP roadmap](../synapse-family/mcp/roadmap.md) for what they do *not* make cross-replica.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SYNAPSE_REGISTRY_BACKEND` | — | Durable store for tenant-scoped MCP server registrations: `sqlite` or `postgres`. Unset or empty attaches no store and the registry stays in memory only, exactly as before — runtime registrations are then lost on restart. A value naming a backend this binary was not compiled with (`registrations-sqlite` / `registrations-postgres`, neither of them default features) stops the gateway at startup. |
+| `SYNAPSE_REGISTRY_DSN` | — | Connection string for the registration store — its own pool, independent of `SYNAPSE_LEDGER_*`'s and `SYNAPSE_TASKS_*`'s. Required once `SYNAPSE_REGISTRY_BACKEND` is set: naming a backend with no non-empty DSN stops the gateway at startup rather than running silently storeless. Both backends create their schema on connect, so there is no separate migration step. |
+| `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS` | `60` | How often, in seconds, a background worker deletes expired registration rows from the store. Only started when a store is attached. `0` disables the sweep entirely; a value that is not a non-negative integer silently falls back to the default rather than failing startup. Records `synapse_registry_expiry_sweep_total{outcome}`. |
+
+Registrations are loaded from the store into memory **once, at boot**, before `config/mcp.toml` and
+`SynapseMcpServer` CRDs are reconciled — so a declarative entry deterministically overrides a stale
+persisted row of the same name. A hot-reload re-reconciles the declarative sources but never
+re-reads the store.
 
 ## A2A durable tasks {#a2a-durable-tasks}
 

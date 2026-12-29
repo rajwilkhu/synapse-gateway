@@ -1,0 +1,722 @@
+//! Tenant-facing self-service MCP registration (`POST /mcp/servers`,
+//! `GET /mcp/servers/{name}`, `DELETE /mcp/servers/{name}`).
+//!
+//! The write counterpart to `mcp_gateway`'s scope-aware read path. Every
+//! registration this module creates is owned by the **caller's resolved
+//! scope**, derived once by [`crate::mcp_gateway::scope_from_ctx`] — the
+//! same single construction site the read path uses, deliberately shared
+//! rather than re-derived here, so that what a write creates is exactly
+//! what a later read can find (see that function's own doc for why a second
+//! construction site is the defect it exists to prevent). A `tenant` field
+//! in a request body is inert: it is not even deserialized.
+//!
+//! **How much of a boundary a scope is depends entirely on
+//! `SYNAPSE_AUTH_MODE`, and the default is the weakest setting.** This
+//! module is what first makes the tenant identity a *write-authorization
+//! and disclosure* boundary rather than an attribution label, so the
+//! distinction has to be stated plainly rather than left to
+//! "verified":
+//!
+//! - `strict` (with a tenant-bearing token) is the only mode in which
+//!   tenant scoping is an **isolation boundary**. `verified_request_ctx`
+//!   takes the tenant from the token's own claim and ignores
+//!   `x-synapse-tenant` entirely, and an unauthenticated request never
+//!   reaches these routes at all. `mcp_self_service.rs`'s
+//!   `under_strict_auth_the_tokens_tenant_claim_beats_the_tenant_header`
+//!   pins that precedence.
+//! - `disabled` — **the default** when `SYNAPSE_AUTH_MODE` is unset — runs
+//!   every request through [`crate::auth::legacy_request_ctx`], which reads
+//!   `x-synapse-tenant` straight off the wire. The owning scope is then
+//!   purely **caller-asserted**: any caller can register at another
+//!   tenant's scope, tombstone that tenant's registrations, and read back
+//!   its upstream URLs in full, simply by setting a header.
+//! - `permissive` is the same as `strict` while a token carries a tenant
+//!   claim, and falls back to the raw header when it does not.
+//!
+//! A tenant string is also taken byte-for-byte, with no trimming: a
+//! whitespace-only `x-synapse-tenant` of `" "` is non-empty, so
+//! `scope_from_ctx` resolves it to `McpScope::tenant(" ")` — its own
+//! namespace, distinct from both the fleet and from any trimmed spelling.
+//! Deliberate (see the migration file on why identities are not normalised),
+//! and worth knowing before treating a tenant header as sanitised.
+//!
+//! **Writes additionally require a resolved, non-fleet tenant.**
+//! `scope_from_ctx` is a
+//! read-path function: a caller with no `x-synapse-tenant` — or an empty
+//! one, which `auth::header_string` does not filter on the
+//! `GatewayAuth::disabled()` path — resolves to [`McpScope::fleet`]. That is
+//! the right conservative answer for a read and a privilege escalation for a
+//! write: a fleet row is inherited by every tenant, and a fleet tombstone
+//! blinds every tenant at once. So `POST` and `DELETE` reject a
+//! fleet-scoped result with `403` and write nothing — fleet rows stay
+//! operator-seeded via config and `reload.rs`, and are never self-service.
+//! `GET` carries no such guard: resolving fleet-ward is exactly what the
+//! ancestor chain is for. What it *discloses* is scoped instead — a row
+//! owned by the caller's own tenant comes back in full, an operator's
+//! fleet row comes back as a name and nothing else (see
+//! [`discloses_full_detail`]).
+//!
+//! Validation is `synapse_mcp::registry`'s — `is_valid_server_name`,
+//! `validate_upstream_url`, `validate_outbound_headers` — never a second
+//! implementation that could drift laxer than the one `register_scoped`
+//! itself applies.
+//!
+//! **No `ExtensionSurface::Mcp` evaluation here, deliberately.**
+//! `list_mcp_servers` runs one and then re-derives its tenant from the
+//! `RequestCtx` the extension hands back (`ExtensionVerdict::Allow(updated_ctx)`).
+//! Doing that on a *write* path would make an external extension a second
+//! input to the owning scope of a registration — precisely what
+//! `scope_from_ctx`'s single-construction-site invariant forbids, since a
+//! row created under an extension-rewritten tenant would be unfindable by
+//! the same caller's reads. Letting an extension gate these routes without
+//! letting it influence their scope is a coherent design, but it is a
+//! decision to be taken deliberately rather than inherited by copying the
+//! catalog's handler. Quota leases and `mcp_call` ledger rows are omitted
+//! on the same grounds: not oversights, deferred choices.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::{Extensions, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::json;
+use synapse_mcp::{
+    is_valid_server_name, validate_outbound_headers, validate_upstream_url, DeregisterOutcome,
+    McpRegistry, RegisterOutcome, ResolvedRegistration,
+};
+use synapse_registration_store::{McpScope, RegistrationSource, ScopedRegistration, Visibility};
+
+use crate::gateway::{Gateway, RequestCtx};
+use crate::mcp_gateway::scope_from_ctx;
+use crate::server::stamped_ctx_from_extensions;
+
+#[derive(Clone)]
+struct SelfServiceState {
+    gateway: Arc<Gateway>,
+    registry: Arc<McpRegistry>,
+}
+
+/// Body of `POST /mcp/servers`. Mirrors `synapse_mcp::admin`'s
+/// `RegisterServerRequest` minus anything scope-shaped: there is no
+/// `tenant`/`workspace`/`scope` field to deserialize, so a body claiming
+/// another tenant's scope cannot be read, let alone honoured. Unknown
+/// fields are ignored by serde, which is what makes such a claim inert
+/// rather than a `400` that would tell a prober the field is recognised.
+///
+/// No `#[derive(Debug)]`: `headers` carries outbound upstream credentials.
+/// The hand-written impl below redacts every value.
+#[derive(Clone, Deserialize)]
+struct RegisterRequest {
+    name: String,
+    url: String,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+    #[serde(default)]
+    policy: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+}
+
+/// Header names only, every value replaced by `[REDACTED]`.
+struct RedactedHeaders<'a>(&'a HashMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut keys: Vec<&str> = self.0.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys.iter()
+            .fold(f.debug_map(), |mut map, key| {
+                map.entry(key, &"[REDACTED]");
+                map
+            })
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RegisterRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterRequest")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("ttl_seconds", &self.ttl_seconds)
+            .field("policy", &self.policy)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .finish()
+    }
+}
+
+/// Build the tenant-facing self-service router. Callers wrap this router in
+/// `auth_middleware`, exactly as they do `mcp_public_and_proxy_router` —
+/// without it there is no `AuthenticatedCtx` and every write would resolve
+/// at fleet scope and be refused.
+pub fn mcp_self_service_router(gateway: Arc<Gateway>, registry: Arc<McpRegistry>) -> Router {
+    Router::new()
+        .route("/mcp/servers", post(register_mcp_server))
+        .route(
+            "/mcp/servers/{name}",
+            get(get_mcp_server).delete(deregister_mcp_server),
+        )
+        .with_state(SelfServiceState { gateway, registry })
+}
+
+/// The scope a **write** is permitted to create or mutate: whatever
+/// [`scope_from_ctx`] derives, unless that is [`McpScope::fleet`] — the
+/// value it returns for a caller with no verified, non-empty tenant. See
+/// this module's own doc for why a fleet write is refused rather than
+/// substituted with `default_tenant` (which would create a row the same
+/// caller's reads, still resolving at fleet, could never find again).
+fn writable_scope(ctx: &RequestCtx) -> Option<McpScope> {
+    Some(scope_from_ctx(ctx)).filter(|scope| scope != &McpScope::fleet())
+}
+
+/// The tenant *attribution* label for RBAC evaluation — deliberately not
+/// the scope: `list_mcp_servers` computes the same
+/// `ctx.tenant … unwrap_or(default_tenant)` idiom, and `scope_from_ctx`'s
+/// doc explains at length why an attribution label must not be made to
+/// agree with a resolution scope.
+fn rbac_tenant(ctx: &RequestCtx, default_tenant: &str) -> String {
+    ctx.tenant
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_tenant)
+        .to_string()
+}
+
+/// `now + ttl_seconds`, clamped to the latest instant a registration store
+/// can represent — `synapse_mcp::registry`'s `expiry_from_ttl` does the
+/// same at the fleet-facing computation site, for the reasons
+/// [`synapse_registration_store::clamp_expiry`] documents: `ttl_seconds` is
+/// an unbounded `u64` off the wire, and a value above roughly 2.5e11
+/// produces a year past 9999 that a durable backend can write but not read
+/// back.
+///
+/// Two boundaries are worth stating because callers can reach both:
+/// `ttl_seconds: 0` yields a `201` for a row that is already expired (it is
+/// never resolved, and the next sweep removes it), and a very large
+/// `ttl_seconds` means "expires at the maximum representable instant",
+/// `9999-12-31T23:59:59.999999999Z`, rather than overflowing.
+fn expiry_from_ttl_secs(ttl_seconds: Option<u64>) -> Option<DateTime<Utc>> {
+    ttl_seconds
+        .map(Duration::from_secs)
+        .and_then(|d| chrono::Duration::from_std(d).ok())
+        .and_then(|d| Utc::now().checked_add_signed(d))
+        .map(synapse_registration_store::clamp_expiry)
+}
+
+/// Server names this router cannot serve, however valid
+/// `is_valid_server_name` finds them.
+///
+/// `servers` collides with this module's own `/mcp/servers` route: axum
+/// prefers a static segment over a parameter, so `ANY /mcp/{server}` — the
+/// governed proxy, and the whole point of registering an upstream — would
+/// never match a server by that name. Registering it would hand a tenant a
+/// row it could read and delete but never actually call, so it is refused
+/// at the one place that creates rows on this surface rather than left as a
+/// silent dead end.
+fn is_reserved_server_name(name: &str) -> bool {
+    name == "servers"
+}
+
+/// Validate `req` with `synapse_mcp::registry`'s own validators and return
+/// the canonical upstream URL `validate_upstream_url` produced. The error is
+/// a human-readable reason safe to return to the caller: these validators
+/// report offending header *names* and parse failures only, never a raw
+/// header value (see `validate_outbound_headers`' own doc).
+fn validated_upstream_url(req: &RegisterRequest) -> Result<String, String> {
+    is_valid_server_name(&req.name)
+        .then_some(())
+        .ok_or_else(|| "invalid mcp server name".to_string())
+        .and_then(|()| {
+            is_reserved_server_name(&req.name)
+                .then(|| format!("mcp server name {:?} is reserved", req.name))
+                .map_or(Ok(()), Err)
+        })
+        .and_then(|()| validate_upstream_url(&req.url).map_err(|e| e.to_string()))
+        .and_then(|url| {
+            validate_outbound_headers(&req.headers)
+                .map(|()| url)
+                .map_err(|e| e.to_string())
+        })
+}
+
+fn scoped_registration(scope: &McpScope, url: String, req: RegisterRequest) -> ScopedRegistration {
+    ScopedRegistration {
+        scope: scope.clone(),
+        name: req.name,
+        url,
+        // Left unnormalized on purpose: `register_scoped` runs
+        // `normalize_policy` itself, and duplicating it here is one more
+        // place for the two to drift.
+        policy: req.policy,
+        headers: req.headers,
+        visibility: Visibility::Visible,
+        source: RegistrationSource::Runtime,
+        expires_at: expiry_from_ttl_secs(req.ttl_seconds),
+    }
+}
+
+/// `POST /mcp/servers` — register an upstream under the caller's verified
+/// scope.
+async fn register_mcp_server(
+    State(state): State<SelfServiceState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Json(req): Json<RegisterRequest>,
+) -> Response {
+    let (ctx, _request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
+    match writable_scope(&ctx) {
+        None => fleet_write_forbidden(),
+        Some(scope) => match validated_upstream_url(&req) {
+            Err(reason) => invalid_request(&reason),
+            Ok(url) => {
+                let name = req.name.clone();
+                // `register_scoped_detailed`, not `register_scoped`: the
+                // `bool` conflates a rejected input with a store outage, and
+                // the only way to tell them apart from out here was to argue
+                // that every caller-controlled rejection had already been
+                // pre-checked above. The argument was true when written and
+                // that is not good enough — it is the same arrangement that
+                // produced three shipped status-misattribution bugs on this
+                // branch, and the first validation rule `register_scoped`
+                // grows that this handler does not mirror turns a bad
+                // payload into a `503` claiming the database is down. Asking
+                // the registration itself cannot drift. Memory is unchanged
+                // on either failure (write-through, not write-behind), so
+                // neither may answer success. Same three-way mapping as the
+                // fleet-facing `POST /internal/mcp/servers`.
+                match state
+                    .registry
+                    .register_scoped_detailed(scoped_registration(&scope, url.clone(), req))
+                    .await
+                {
+                    RegisterOutcome::Registered => registered(&scope, &name, &url),
+                    RegisterOutcome::Invalid => invalid_request("invalid mcp registration"),
+                    RegisterOutcome::StoreUnavailable => store_unavailable(),
+                }
+            }
+        },
+    }
+}
+
+/// `GET /mcp/servers/{name}` — resolve one registration through the
+/// caller's scope, walking the ancestor chain (workspace → tenant → fleet)
+/// exactly as the governed data plane does.
+///
+/// Gated by `AccessPolicy::allows_mcp_server` as well as scope, so this
+/// route cannot become a way around the RBAC filter `list_mcp_servers`
+/// applies to the catalog. An RBAC denial returns the *same*
+/// [`not_found`] body an unregistered name does: a distinct `403` would
+/// confirm that the name exists somewhere the caller may not see.
+///
+/// What the `200` body contains depends on whether the entry resolved at
+/// the caller's own scope or at an ancestor's — see [`found`]. Outbound
+/// `headers` are never included either way: they are upstream credentials,
+/// and this surface has no reason to read them back out.
+async fn get_mcp_server(
+    State(state): State<SelfServiceState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Response {
+    let (ctx, _request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
+    let tenant = rbac_tenant(&ctx, &state.gateway.default_tenant);
+    let scope = scope_from_ctx(&ctx);
+    let resolved = is_valid_server_name(&name)
+        .then(|| {
+            state
+                .registry
+                .resolve_scoped_detailed_at(&scope, &name, Utc::now())
+        })
+        .flatten()
+        .filter(|_| {
+            state
+                .gateway
+                .snapshot()
+                .access_policy
+                .allows_mcp_server(&ctx, &tenant, &name)
+        });
+    match resolved {
+        None => not_found(),
+        Some(resolved) => found(&name, &resolved, &scope),
+    }
+}
+
+/// `DELETE /mcp/servers/{name}` — tombstone a registration the caller's own
+/// scope owns.
+///
+/// The status comes straight from [`DeregisterOutcome`], which is the only
+/// place that can tell the three cases apart:
+///
+/// - `Tombstoned` → `204`.
+/// - `NotRegistered` → the byte-identical `404`. This deliberately covers
+///   both "nobody ever registered that name" and "the name resolves for you
+///   only because an **ancestor** scope registered it": a distinct status
+///   for the latter would tell a tenant that a scope above it holds that
+///   name. Masking an inherited registration is a different capability
+///   (`register_scoped(.., Shadowed)`) and is not offered here.
+/// - `StoreUnavailable` → `503`, matching `POST`. The row is still live and
+///   still routing traffic, so a `404` here would tell a tenant's
+///   automation the registration is gone while it demonstrably is not.
+///
+/// Idempotent for the caller's own row: a second `DELETE` re-upserts the
+/// tombstone and answers `204` again, rather than `404`.
+async fn deregister_mcp_server(
+    State(state): State<SelfServiceState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Response {
+    let (ctx, _request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
+    // The fleet guard runs before the name is even inspected: an
+    // unidentified caller must learn nothing from this route, not even
+    // whether a name is well-formed.
+    match writable_scope(&ctx) {
+        None => fleet_write_forbidden(),
+        Some(scope) => tombstone_in_scope(&state.registry, &scope, &name).await,
+    }
+}
+
+/// The body of [`deregister_mcp_server`] once the caller's writable scope is
+/// known. A malformed name is rejected before the registry is touched: it
+/// could never have been registered (`register_scoped` applies the same
+/// check), so the lookup's answer is a foregone conclusion.
+async fn tombstone_in_scope(registry: &McpRegistry, scope: &McpScope, name: &str) -> Response {
+    match is_valid_server_name(name) {
+        false => not_found(),
+        true => match registry.deregister_scoped(scope, name).await {
+            DeregisterOutcome::Tombstoned => StatusCode::NO_CONTENT.into_response(),
+            DeregisterOutcome::NotRegistered => not_found(),
+            DeregisterOutcome::StoreUnavailable => store_unavailable(),
+        },
+    }
+}
+
+fn scope_json(scope: &McpScope) -> serde_json::Value {
+    json!({ "tenant": scope.tenant, "workspace": scope.workspace })
+}
+
+fn registered(scope: &McpScope, name: &str, url: &str) -> Response {
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "name": name,
+            "url": url,
+            "scope": scope_json(scope),
+        })),
+    )
+        .into_response()
+}
+
+/// Whether the caller may see a resolved row's full detail: **only when the
+/// row is owned by the caller's own verified tenant** — the tenant scope
+/// itself, or any workspace scope beneath it.
+///
+/// The boundary is the tenant, not the caller's exact scope, because
+/// `ctx.workspace` is **never verified**: both `RequestCtx` construction
+/// paths read it straight from `x-synapse-workspace`
+/// (`auth.rs`'s `verified_request_ctx` as well as `legacy_request_ctx`), in
+/// every auth mode. A workspace caller denied its own tenant's row could
+/// therefore read that row by simply dropping the header and resolving as a
+/// tenant caller, so a workspace-exact boundary buys no isolation and costs
+/// real usability. Pinned by
+/// `a_workspace_caller_and_the_same_caller_without_the_header_see_the_same_row`.
+///
+/// A `(None, _)` or `(_, None)` tenant pairing is always `false`, which
+/// covers two distinct cases on purpose: a **fleet-owned row** is
+/// operator-authored and never fully disclosed to anyone through this
+/// route, and a **caller with no verified tenant** owns nothing it could be
+/// shown. Matching `None == None` would have disclosed an operator's fleet
+/// seed to a caller sending no `x-synapse-tenant` at all — `GET` carries no
+/// fleet guard (deliberately, see this module's doc), so that pairing is
+/// reachable.
+fn discloses_full_detail(origin: &McpScope, caller_scope: &McpScope) -> bool {
+    match (&origin.tenant, &caller_scope.tenant) {
+        (Some(owner), Some(caller)) => owner == caller,
+        _ => false,
+    }
+}
+
+/// The `200` body, which depends on **who owns** the entry that resolved.
+///
+/// A row owned by the caller's own tenant comes back in full: its URL is the
+/// tenant's own and returning it is the route's whole purpose. A row
+/// inherited from outside the tenant — an operator's fleet seed — comes back
+/// as its `name` and nothing more: `url`, `policy` and `source` all describe
+/// a registration the operator made, and an upstream hostname in particular
+/// is operator-private. The catalog on this same surface has always taken
+/// that position, rewriting every entry to `{gateway}/mcp/{name}` and
+/// returning no upstream URL, policy or source at all (`mcp_gateway.rs`'s
+/// `list_mcp_servers`); two shapes on one API must not disagree about
+/// whether upstreams are tenant-visible.
+///
+/// `inherited` means "owned outside your tenant", which is what the
+/// disclosure turns on — so a workspace caller reading its own tenant's row
+/// sees `inherited: false`, since nothing is being withheld from it. It is
+/// reported explicitly rather than left to be inferred from a missing field,
+/// so a client can tell "this is the operator's row" from "this field
+/// happened to be null".
+///
+/// Outbound `headers` are omitted in **both** cases — they are upstream
+/// credentials, and no caller of this route has any business reading them
+/// back, not even the registration's owner.
+fn found(name: &str, resolved: &ResolvedRegistration, caller_scope: &McpScope) -> Response {
+    let upstream = &resolved.upstream;
+    match discloses_full_detail(&resolved.origin, caller_scope) {
+        true => Json(json!({
+            "name": name,
+            "url": upstream.url,
+            "policy": upstream.policy,
+            "source": match upstream.source {
+                RegistrationSource::Runtime => "runtime",
+                RegistrationSource::Declarative => "declarative",
+            },
+            "inherited": false,
+        })),
+        false => Json(json!({
+            "name": name,
+            "inherited": true,
+        })),
+    }
+    .into_response()
+}
+
+/// The one not-found body on this surface, shared by every reason a name
+/// cannot be served: unregistered, registered only in another tenant's
+/// scope, RBAC-denied, malformed, or inherited rather than owned. Byte
+/// identity is the point — anything that varied by reason would let a
+/// prober map another tenant's registrations.
+fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": {
+            "type": "not_found",
+            "code": "not_found",
+            "message": "mcp server not found",
+        }})),
+    )
+        .into_response()
+}
+
+fn fleet_write_forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": {
+            "type": "forbidden",
+            "code": "forbidden",
+            "message": "mcp self-service registration requires a verified tenant",
+        }})),
+    )
+        .into_response()
+}
+
+fn invalid_request(reason: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": {
+            "type": "invalid_request",
+            "code": "invalid_request",
+            "message": reason,
+        }})),
+    )
+        .into_response()
+}
+
+fn store_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": {
+            "type": "registration_store_unavailable",
+            "code": "registration_store_unavailable",
+            "message": "registration store write failed",
+        }})),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx_with(tenant: Option<&str>, workspace: Option<&str>) -> RequestCtx {
+        RequestCtx {
+            tenant: tenant.map(str::to_string),
+            workspace: workspace.map(str::to_string),
+            ..RequestCtx::default()
+        }
+    }
+
+    #[test]
+    fn writable_scope_refuses_every_caller_that_resolves_to_fleet() {
+        assert_eq!(writable_scope(&ctx_with(None, None)), None);
+        assert_eq!(writable_scope(&ctx_with(Some(""), None)), None);
+        // A workspace can never stand in for a missing tenant: without a
+        // verified tenant this is still a fleet write.
+        assert_eq!(writable_scope(&ctx_with(None, Some("finance"))), None);
+        assert_eq!(writable_scope(&ctx_with(Some(""), Some("finance"))), None);
+    }
+
+    #[test]
+    fn writable_scope_mirrors_scope_from_ctx_for_an_identified_caller() {
+        assert_eq!(
+            writable_scope(&ctx_with(Some("acme"), None)),
+            Some(McpScope::tenant("acme"))
+        );
+        assert_eq!(
+            writable_scope(&ctx_with(Some("acme"), Some("finance"))),
+            Some(McpScope::workspace("acme", "finance"))
+        );
+        // An empty workspace degrades to the tenant scope, never to an
+        // empty-string workspace component no store may persist.
+        assert_eq!(
+            writable_scope(&ctx_with(Some("acme"), Some(""))),
+            Some(McpScope::tenant("acme"))
+        );
+    }
+
+    #[test]
+    fn register_request_debug_redacts_header_values() {
+        let req = RegisterRequest {
+            name: "crm".to_string(),
+            url: "https://crm.internal/mcp".to_string(),
+            ttl_seconds: None,
+            policy: None,
+            headers: HashMap::from([("authorization".to_string(), "Bearer hunter2".to_string())]),
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("hunter2"), "{dbg}");
+        assert!(dbg.contains("authorization"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+    }
+
+    #[test]
+    fn a_body_cannot_name_its_own_scope() {
+        // Not merely ignored at the handler — `tenant` is not a field of
+        // `RegisterRequest` at all, so there is nothing to ignore.
+        let req: RegisterRequest = serde_json::from_value(json!({
+            "name": "crm",
+            "url": "https://crm.internal/mcp",
+            "tenant": "other",
+            "scope": { "tenant": "other" },
+        }))
+        .unwrap();
+        assert_eq!(req.name, "crm");
+    }
+
+    #[test]
+    fn validation_is_delegated_to_the_registry_validators() {
+        let base = RegisterRequest {
+            name: "crm".to_string(),
+            url: "https://crm.internal/mcp".to_string(),
+            ttl_seconds: None,
+            policy: None,
+            headers: HashMap::new(),
+        };
+        assert_eq!(
+            validated_upstream_url(&base),
+            Ok("https://crm.internal/mcp".to_string())
+        );
+        assert!(validated_upstream_url(&RegisterRequest {
+            name: "..".to_string(),
+            ..base.clone()
+        })
+        .is_err());
+        assert!(validated_upstream_url(&RegisterRequest {
+            url: "ftp://crm.internal/mcp".to_string(),
+            ..base.clone()
+        })
+        .is_err());
+        assert!(validated_upstream_url(&RegisterRequest {
+            headers: HashMap::from([("x-evil\r\nx".to_string(), "1".to_string())]),
+            ..base.clone()
+        })
+        .is_err());
+        // Reserved, despite `is_valid_server_name` accepting it — see
+        // `is_reserved_server_name`.
+        assert!(is_valid_server_name("servers"));
+        assert!(validated_upstream_url(&RegisterRequest {
+            name: "servers".to_string(),
+            ..base
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn full_detail_is_disclosed_exactly_within_the_callers_own_tenant() {
+        let tenant_a = McpScope::tenant("acme");
+        let workspace_a = McpScope::workspace("acme", "finance");
+        let other_workspace_a = McpScope::workspace("acme", "legal");
+
+        // The caller's own tenant, read at either level.
+        assert!(discloses_full_detail(&tenant_a, &tenant_a));
+        assert!(discloses_full_detail(&workspace_a, &workspace_a));
+        // A workspace caller reading its own tenant's row: disclosed,
+        // because dropping the unverified `x-synapse-workspace` header
+        // would make it a tenant caller and disclose it anyway.
+        assert!(discloses_full_detail(&tenant_a, &workspace_a));
+        // Two workspaces of one tenant: also disclosed, for the same reason
+        // — a workspace label is caller-supplied, so a boundary between
+        // sibling workspaces would be unenforceable. Resolution never
+        // produces this pairing anyway (no ancestor chain crosses
+        // sideways), so it is the predicate's consistency being pinned, not
+        // a reachable disclosure.
+        assert!(discloses_full_detail(&workspace_a, &other_workspace_a));
+    }
+
+    #[test]
+    fn a_fleet_row_is_never_fully_disclosed_and_an_unidentified_caller_sees_nothing() {
+        let fleet = McpScope::fleet();
+        // An operator's row, to any tenant or workspace caller.
+        assert!(!discloses_full_detail(&fleet, &McpScope::tenant("acme")));
+        assert!(!discloses_full_detail(
+            &fleet,
+            &McpScope::workspace("acme", "finance")
+        ));
+        // And to a caller with no verified tenant at all — `GET` has no
+        // fleet guard, so this pairing is reachable, and a `None == None`
+        // comparison would have disclosed the operator's upstream to an
+        // unidentified caller.
+        assert!(!discloses_full_detail(&fleet, &fleet));
+    }
+
+    #[test]
+    fn another_tenants_row_is_never_fully_disclosed() {
+        // Unreachable through resolution (no chain crosses tenants), but the
+        // predicate must not depend on that for its answer.
+        assert!(!discloses_full_detail(
+            &McpScope::tenant("globex"),
+            &McpScope::tenant("acme")
+        ));
+        assert!(!discloses_full_detail(
+            &McpScope::workspace("globex", "finance"),
+            &McpScope::workspace("acme", "finance")
+        ));
+    }
+
+    #[test]
+    fn only_the_route_colliding_name_is_reserved() {
+        assert!(is_reserved_server_name("servers"));
+        // Neighbours that do not collide with a static segment of this
+        // router stay registrable.
+        assert!(!is_reserved_server_name("server"));
+        assert!(!is_reserved_server_name("Servers"));
+        assert!(!is_reserved_server_name("servers2"));
+        assert!(!is_reserved_server_name("github"));
+    }
+
+    #[test]
+    fn a_zero_ttl_expires_immediately_and_none_never_expires() {
+        assert_eq!(expiry_from_ttl_secs(None), None);
+        let now = Utc::now();
+        assert!(expiry_from_ttl_secs(Some(0)).is_some_and(|e| e <= Utc::now()));
+        assert!(expiry_from_ttl_secs(Some(600)).is_some_and(|e| e > now));
+    }
+}

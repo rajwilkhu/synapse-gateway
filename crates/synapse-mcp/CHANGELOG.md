@@ -2,6 +2,74 @@
 
 ## Unreleased
 
+- **Fixed — `POST /internal/mcp/servers` no longer reports a store outage as a malformed request (`admin`, `registry`)**:
+  - On `main`, `McpRegistry::register_with_options` was a synchronous `pub fn` with no store and no
+    I/O, returning `false` only for the three validation failures — so the admin route's
+    `false → 400 Bad Request` mapping was correct. Making the method `async` and store-backed in
+    this release gave `false` a second meaning without changing the mapping above it, so a durable
+    write failure reported itself to the operator as a malformed request. A `400` is worse than a
+    misleading success: it sends an operator to debug a payload that was fine.
+  - Added `RegisterOutcome` (`Registered` / `Invalid` / `StoreUnavailable`) and
+    `McpRegistry::register_with_options_detailed`, the registration counterpart of
+    `DeregisterOutcome` and `deregister_scoped`. `register_with_options`' `bool` signature is
+    unchanged (it is published API) and is now implemented over the detailed sibling, as
+    `register_scoped` is too.
+  - `POST /internal/mcp/servers` maps that outcome: `204` registered, `400` for a genuinely invalid
+    `name`/`url`/`headers`, and **`503 Service Unavailable`** for a failed durable write — matching
+    this route's own `DELETE` and the tenant-facing `POST /mcp/servers`. The handler's duplicate
+    up-front validation was removed as part of the fix: it stood beside the registration rather than
+    reading its answer, which is exactly why the mapping could not see the new failure mode.
+    Validation still precedes all store I/O, inside `register_scoped`.
+- **Fixed — `DELETE /internal/mcp/servers/{name}` no longer reports a store outage as a successful deregistration (`admin`)**:
+  - The handler answered `204 No Content` unconditionally, because `McpRegistry::deregister`
+    discards the `DeregisterOutcome`. With a durable `RegistrationStore` attached, a failed
+    tombstone write leaves the row live and still routing traffic — so an operator deleting a
+    server during a store outage was told it had succeeded. It now calls `deregister_scoped` at
+    `McpScope::fleet()` itself and returns **`503 Service Unavailable`** for
+    `DeregisterOutcome::StoreUnavailable`, matching the tenant-facing `DELETE /mcp/servers/{name}`,
+    which has always reported that case as `503`. A name nobody registered still answers `204`, as
+    this route has always done. `McpRegistry::deregister`'s own signature is unchanged: it is
+    public API that predates the store and external consumers depend on it.
+- **Breaking (library): wall-clock expiry and `async` mutation on `McpRegistry` (`registry`)**:
+  - `RegisteredUpstream`'s `expires_at` changed from `Option<std::time::Instant>` to
+    `Option<chrono::DateTime<Utc>>`, so a registration's expiry can round-trip through a durable
+    store. The `*_at` test seams change with it: `McpRegistry::resolve_at`, `get_at`, and `list_at`
+    now take `DateTime<Utc>` where they took `Instant`.
+  - `McpRegistry::register`, `register_with_options`, and `deregister` are now `async`, because they
+    write through to an attached `RegistrationStore` before mutating memory. Call sites must
+    `.await` them. `reconcile_declarative` stays synchronous and store-free: GitOps config is
+    already its own durable source of truth.
+  - `McpRegistry::deregister` (and so `DELETE /internal/mcp/servers/{name}`) now tombstones the
+    fleet-scoped row rather than erasing it. The fleet scope has no parent to fall through to, so a
+    tombstoned fleet row is indistinguishable from an absent one through every read method on the
+    type — but with a store attached the deletion is now durable instead of being undone by the next
+    hydration.
+- **Tenant-scoped registrations with optional durable backing (`registry`)**:
+  - Added scope-keyed `McpRegistry::register_scoped` and `deregister_scoped`, and the scope-aware
+    reads `resolve_scoped_at`, `resolve_scoped_detailed_at`, and `list_scoped_at`. Resolution walks
+    a scope's ancestor chain most-specific-first (workspace → tenant → fleet) and the first row
+    found at any level ends the walk. The pre-existing fleet-only API is implemented in terms of
+    the scoped one at `McpScope::fleet()`.
+  - A deregistration writes a `Visibility::Shadowed` **tombstone** rather than deleting the row, and
+    a tombstone terminates the ancestor walk instead of falling through to the parent scope — so a
+    tenant that removes its own registration is never silently routed to a differently credentialed
+    parent-scope upstream of the same name. The change is one-way: `register_scoped` with
+    `Visibility::Visible` replaces a tombstone, but nothing restores inheritance. Tombstones are
+    persisted with `expires_at: None` and are never pruned by expiry.
+  - Added `DeregisterOutcome` (`Tombstoned` / `NotRegistered` / `StoreUnavailable`), returned by
+    `deregister_scoped`, so a caller answering a client can tell "nothing was registered at your
+    scope" from "the durable write failed and the registration is still live". `NotRegistered`
+    deliberately also covers a name that resolves only because an **ancestor** scope registered it.
+  - Added `ResolvedRegistration` (`origin` + `upstream`), returned by
+    `resolve_scoped_detailed_at`, reporting which level of the chain the entry was found at — what a
+    caller needs in order to treat its own registration differently from one it merely inherits.
+  - Added `McpRegistry::with_store` (attach an `Arc<dyn RegistrationStore>`) and
+    `McpRegistry::hydrate` (load every persisted row back into memory, to be called once at boot
+    before the first `reconcile_declarative`). Writes are write-through, never write-behind: a
+    failed store write leaves memory unchanged. `McpRegistry::new` keeps the store `None`, so a
+    storeless registry — including the standalone loopback router — is unchanged.
+  - Re-exported `synapse_registration_store`'s `RegistrationSource`; `McpScope`,
+    `ScopedRegistration`, and `Visibility` come from that crate directly.
 - **Declarative hot-reload reconciliation & header expansion (`registry`, `seed`)**:
   - Added `RegistrationSource` (`Runtime` vs `Declarative`, exposed on `RegisteredUpstream::source`) and `McpRegistry::reconcile_declarative` to atomically add, replace, and prune declarative upstream servers under a single write lock while leaving runtime `/internal/mcp/servers` registrations intact.
   - Added `build_seed_registrations` (building validated `McpRegistration` entries without mutating `McpRegistry`) and `expand_headers_with_env` (reusable `${ENV_VAR}` outbound header expansion with `$${LITERAL}` escaping and header validation for both `mcp.toml` and `SynapseMcpServer` CRDs).

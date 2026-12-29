@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use synapse_identity::PeerSpiffeId;
 use synapse_mcp::{is_valid_server_name, McpRegistry, RegisteredUpstream};
+use synapse_registration_store::McpScope;
 use tower::Service;
 
 use crate::auth::TlsConnectionMarker;
@@ -104,6 +105,62 @@ struct McpProxyState {
     session_manager: Arc<LocalSessionManager>,
     session_tracker: Arc<McpSessionTracker>,
     service: StreamableHttpService<GatewayMcpHandler, LocalSessionManager>,
+}
+
+/// Build the MCP registry scope for a verified request: `tenant` comes
+/// from the resolved tenant only — a workspace value can never widen or
+/// change it — and `workspace` from `ctx.workspace`. Both components are
+/// filtered for emptiness **here**, independently of whatever upstream
+/// filtering already ran: an empty header value is legal HTTP, and
+/// `ctx.workspace` in particular is never filtered for emptiness or
+/// token-verified in any auth mode (`auth.rs`'s `header_string` carries it
+/// straight from `x-synapse-workspace`, unlike `extract_single_dpop_header`
+/// eight lines below it). A caller with no verified tenant resolves to
+/// `McpScope::fleet()` — never to a workspace scope floating without a
+/// tenant, and never to a tenant guessed from `state.gateway.default_tenant`
+/// or anywhere else.
+///
+/// This asymmetry with attribution is deliberate, not a gap: every call
+/// site separately computes `ctx.tenant.as_deref().unwrap_or(&gateway.default_tenant)`
+/// to label RBAC, quotas, the ledger, the session principal, and the
+/// injected upstream `x-synapse-tenant` header — so a headerless caller is
+/// *attributed* as `default_tenant` while *resolving* at fleet scope. An
+/// attribution label is not an authentication result, so this function
+/// must not be made to agree with it.
+///
+/// Any **write** path that creates or mutates a scoped registration
+/// (self-service registration, future admin APIs, etc.) must build its
+/// owning scope with this exact function — ctx-derived, no default
+/// substitution — never with the `tenant_or_default` idiom above. If a
+/// write path ever substitutes `default_tenant` for a missing `ctx.tenant`,
+/// a headerless caller would register a row under a named tenant's scope
+/// and then be unable to see it again through this function, since reads
+/// of the same caller still resolve at fleet.
+///
+/// The `.filter(|s| !s.is_empty())` calls are defence-in-depth on the read
+/// path (HTTP entry points `list_mcp_servers` and `extract_request_meta_from_parts`
+/// already filter empty `x-synapse-tenant` upstream) but load-bearing for write paths,
+/// which must not construct a registration scope from an empty component.
+/// Pinned by the unit test `scope_from_ctx_handles_all_cases`.
+///
+/// `pub(crate)` rather than private so the write path
+/// (`crate::mcp_self_service`) calls this exact function instead of
+/// constructing a second, inline scope of its own — the single-construction-site
+/// invariant the paragraphs above exist to protect. It is deliberately not
+/// `pub`: nothing outside this crate derives a registration scope.
+pub(crate) fn scope_from_ctx(ctx: &RequestCtx) -> McpScope {
+    ctx.tenant
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map_or_else(McpScope::fleet, |tenant| {
+            ctx.workspace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || McpScope::tenant(tenant),
+                    |workspace| McpScope::workspace(tenant, workspace),
+                )
+        })
 }
 
 /// Build the public MCP catalog (`GET /mcp/servers`) and Streamable HTTP proxy
@@ -399,6 +456,10 @@ async fn handle_mcp_http_request(
 
     // Gate server-level RBAC BEFORE touching `StreamableHttpService` / `LocalSessionManager`
     // so unauthorized callers cannot allocate sessions, open SSE streams, or enumerate servers.
+    // This is the *access* gate; scope resolution (*existence*) happens later, lazily, inside
+    // `list_tools_scoped`/`call_tool_scoped` at `tools/list`/`tools/call` time. Both gates must
+    // pass and deny wins: see `mcp_tenancy::rbac_denial_beats_a_tenants_own_registration` and
+    // `mcp_tenancy::a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it`.
     let snap = state.gateway.snapshot();
     let access_policy = &snap.access_policy;
     if access_policy.is_enforcing() && !access_policy.allows_mcp_server(&ctx, &tenant, &server) {
@@ -617,7 +678,7 @@ async fn list_mcp_servers(
     let policy = &snap.access_policy;
     let servers = state
         .registry
-        .list()
+        .list_scoped_at(&scope_from_ctx(&ctx), chrono::Utc::now())
         .into_iter()
         .filter(|s| policy.allows_mcp_server(&ctx, &tenant, &s.name))
         .map(|s| McpServerCatalogEntry {
@@ -812,6 +873,14 @@ fn build_upstream_headers(
 struct PooledEntry {
     client: Arc<UpstreamClient>,
     last_used: u64,
+    /// Scope the caller resolved `server_name` at when this entry was
+    /// connected. Staleness must be re-checked against **this** scope, not
+    /// the scope of whichever later caller happens to look the entry up:
+    /// `PoolKey` carries no scope, so a tenant- or workspace-scoped
+    /// registration with no same-named fleet row would otherwise never
+    /// satisfy a fleet-only validity check and would be swept on every
+    /// lookup, permanently bypassing the pool.
+    scope: McpScope,
 }
 
 struct PoolInner {
@@ -835,10 +904,15 @@ impl McpClientPool {
         }
     }
 
+    /// Validate every pooled entry against **its own** recorded scope —
+    /// never a fleet-only or caller-supplied scope — so a tenant- or
+    /// workspace-scoped connection is judged by the same ancestor chain it
+    /// was resolved through when connected.
     fn sweep_stale(entries: &mut HashMap<PoolKey, PooledEntry>, registry: &McpRegistry) {
-        entries.retain(|k, _| {
+        let now = chrono::Utc::now();
+        entries.retain(|k, v| {
             registry
-                .get(&k.server_name)
+                .resolve_scoped_at(&v.scope, &k.server_name, now)
                 .is_some_and(|u| u.url == k.upstream_url)
         });
     }
@@ -860,6 +934,7 @@ impl McpClientPool {
         registry: &McpRegistry,
         key: PoolKey,
         client: Arc<UpstreamClient>,
+        scope: McpScope,
     ) -> Arc<UpstreamClient> {
         let mut inner = self.inner.lock();
         Self::sweep_stale(&mut inner.entries, registry);
@@ -871,8 +946,13 @@ impl McpClientPool {
             return existing.client.clone();
         }
 
+        // Validated against the *caller's own* scope, exactly as
+        // `resolve_scoped_at` resolved `upstream` in the first place — a
+        // fleet-only check here would make every tenant- or
+        // workspace-scoped connection fail `still_valid` on arrival and
+        // never enter the pool at all.
         let still_valid = registry
-            .get(&key.server_name)
+            .resolve_scoped_at(&scope, &key.server_name, chrono::Utc::now())
             .is_some_and(|u| u.url == key.upstream_url);
         if !still_valid {
             return client;
@@ -895,6 +975,7 @@ impl McpClientPool {
             PooledEntry {
                 client: client.clone(),
                 last_used: tick,
+                scope,
             },
         );
         client
@@ -915,6 +996,7 @@ impl McpClientPool {
         upstream: &RegisteredUpstream,
         key: &PoolKey,
         header_map: HashMap<HeaderName, HeaderValue>,
+        scope: &McpScope,
     ) -> Result<Arc<UpstreamClient>, ()> {
         if let Some(cached) = self.lookup_cached(registry, key) {
             return Ok(cached);
@@ -936,7 +1018,7 @@ impl McpClientPool {
             );
         })?;
 
-        Ok(self.insert_connected(registry, key.clone(), Arc::new(connected)))
+        Ok(self.insert_connected(registry, key.clone(), Arc::new(connected), scope.clone()))
     }
 
     #[cfg(test)]
@@ -948,8 +1030,9 @@ impl McpClientPool {
         tenant: &str,
     ) -> Result<(PoolKey, Arc<UpstreamClient>), ()> {
         let (key, header_map) = build_upstream_headers(upstream, ctx, tenant)?;
+        let scope = scope_from_ctx(ctx);
         let client = self
-            .get_or_connect_with_key(registry, upstream, &key, header_map)
+            .get_or_connect_with_key(registry, upstream, &key, header_map, &scope)
             .await?;
         Ok((key, client))
     }
@@ -1143,6 +1226,22 @@ impl GatewayMcpHandler {
 
         let outcome_res: Result<ListToolsResult, (&'static str, McpError)> =
             crate::trace_ctx::with_trace_scope(mcp_scope, async {
+                // Step 1 — RBAC decides *access*, before scope resolution decides
+                // *existence* (Step 2 below, at `scope_from_ctx`/`resolve_scoped_at`).
+                // Evaluated first and unconditionally — it reads no registry state —
+                // so a caller RBAC denies gets the identical answer whether
+                // `meta.server` exists anywhere in or out of their scope: existence
+                // is never leaked to a denied caller. Both gates must pass; either
+                // failing denies.
+                //
+                // Not reachable from this crate's HTTP integration tests: the HTTP
+                // boundary gate (`handle_mcp_http_request`, above `svc.call`) calls
+                // `allows_mcp_server` on the same `ctx`/`tenant`/`server` before
+                // `GatewayMcpHandler` is ever entered, so any input that would trip
+                // this check is already denied one layer up. This duplicate check is
+                // deliberate defence-in-depth for non-HTTP entry points into the same
+                // `rmcp` service (e.g. `synapse-mcp`'s standalone router, stdio
+                // transports), not dead code — it just has no HTTP-reachable citation.
                 if access_policy.is_enforcing() {
                     if !access_policy.allows_mcp_server(&meta.ctx, &meta.tenant, &meta.server) {
                         self.gateway.metrics.rbac_decision("mcp", "deny");
@@ -1224,7 +1323,16 @@ impl GatewayMcpHandler {
                     }
                 }
 
-                let Some(upstream) = self.registry.get(&meta.server) else {
+                // Step 2 — Scope resolution decides *existence*, only reached once
+                // RBAC's access check above has already passed. An RBAC allow never
+                // rescues a name absent from the caller's own scope: not-found here
+                // denies exactly as RBAC's own denial does above. Pinned by
+                // `mcp_tenancy::a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it`.
+                let scope = scope_from_ctx(&meta.ctx);
+                let Some(upstream) =
+                    self.registry
+                        .resolve_scoped_at(&scope, &meta.server, chrono::Utc::now())
+                else {
                     return Err((
                         "not_found",
                         McpError::new(
@@ -1287,7 +1395,13 @@ impl GatewayMcpHandler {
                 let rpc_res = tokio::time::timeout(timeout, async {
                     let client = self
                         .pool
-                        .get_or_connect_with_key(&self.registry, &upstream, &key, header_map)
+                        .get_or_connect_with_key(
+                            &self.registry,
+                            &upstream,
+                            &key,
+                            header_map,
+                            &scope,
+                        )
                         .await
                         .map_err(|()| UpstreamCallFailure::Transport)?;
                     match client.list_tools(request).await {
@@ -1345,6 +1459,16 @@ impl GatewayMcpHandler {
                     }
                 };
 
+                // Per-tool RBAC filter on an already-resolved, already-fetched tool
+                // list: a tool-level deny hides only that tool, never a sibling tool
+                // on the same server (`allows_mcp_tool` evaluated independently per
+                // `t.name`). Pinned by
+                // `mcp_tenancy::a_tool_level_rbac_denial_hides_only_the_denied_tool_from_tools_list`,
+                // which uses a partial (single-tool) deny against a fixture that
+                // actually returns tools — a universal deny, or the empty-tool-list
+                // `EchoMcpServer` fixture used elsewhere in that file, would make this
+                // `retain` a no-op and unable to tell a tool-level filter from a
+                // server-level one.
                 if access_policy.is_enforcing() {
                     result.tools.retain(|t| {
                         access_policy.allows_mcp_tool(
@@ -1411,8 +1535,17 @@ impl GatewayMcpHandler {
 
         let outcome_res: Result<(CallToolResult, &'static str), (&'static str, McpError)> =
             crate::trace_ctx::with_trace_scope(mcp_scope, async {
-                // Step 1 — RBAC check (before `registry.get` when enforcing so unauthorized
-                // callers cannot enumerate registered vs unregistered MCP servers).
+                // Step 1 — RBAC decides *access*, before scope resolution decides
+                // *existence* (Step 2 below). Evaluated first and unconditionally —
+                // it reads no registry state — so unauthorized callers cannot
+                // enumerate registered vs unregistered MCP servers/tools. Both gates
+                // must pass; either failing denies. Pinned by
+                // `mcp_tenancy::a_tool_level_rbac_denial_beats_a_resolvable_registration_on_call_tool`,
+                // which uses a *partial* (single-tool) deny: a universal deny
+                // (`tools = ["*"]`) makes `allows_mcp_server` false and is instead
+                // caught one layer up, at the HTTP boundary gate in
+                // `handle_mcp_http_request`, before this handler is ever entered —
+                // see `mcp_tenancy::rbac_denial_beats_a_tenants_own_registration`.
                 let access_policy = &snap.access_policy;
                 if access_policy.is_enforcing() {
                     if !access_policy.allows_mcp_tool(&meta.ctx, &meta.tenant, &meta.server, &tool)
@@ -1530,8 +1663,17 @@ impl GatewayMcpHandler {
                     }
                 }
 
-                // Step 2 — Resolve server, enforce quotas, & run Input Guardrails (`GuardLane::Mcp`).
-                let Some(upstream) = self.registry.get(&meta.server) else {
+                // Step 2 — Scope resolution decides *existence*, only reached once
+                // RBAC's access check above has already passed. An RBAC allow never
+                // rescues a name absent from the caller's own scope: not-found here
+                // denies exactly as RBAC's own denial does above. Pinned by
+                // `mcp_tenancy::a_registration_absent_from_scope_is_denied_even_when_rbac_allows_it`.
+                // Also enforces quotas & runs Input Guardrails (`GuardLane::Mcp`).
+                let scope = scope_from_ctx(&meta.ctx);
+                let Some(upstream) =
+                    self.registry
+                        .resolve_scoped_at(&scope, &meta.server, chrono::Utc::now())
+                else {
                     return Err((
                         "not_found",
                         McpError::new(
@@ -1719,7 +1861,13 @@ impl GatewayMcpHandler {
                 let upstream_res = tokio::time::timeout(timeout, async {
                     let client = self
                         .pool
-                        .get_or_connect_with_key(&self.registry, &upstream, &key, header_map)
+                        .get_or_connect_with_key(
+                            &self.registry,
+                            &upstream,
+                            &key,
+                            header_map,
+                            &scope,
+                        )
                         .await
                         .map_err(|()| UpstreamCallFailure::Transport)?;
                     match client.call_tool(request).await {
@@ -1995,6 +2143,7 @@ mod tests {
     use super::*;
     use rmcp::model::{ContentBlock, Tool};
     use synapse_mcp::McpRegistration;
+    use synapse_registration_store::{RegistrationSource, ScopedRegistration, Visibility};
     use tower::ServiceExt as _;
 
     fn test_gateway_with_timeout(first_chunk: Duration) -> Arc<Gateway> {
@@ -2023,23 +2172,26 @@ mod tests {
         )
     }
 
-    #[test]
-    fn pool_key_debug_redacts_secret_header_values_and_strips_spoofed_synapse_headers() {
+    #[tokio::test]
+    async fn pool_key_debug_redacts_secret_header_values_and_strips_spoofed_synapse_headers() {
         let reg = McpRegistry::new();
-        assert!(reg.register_with_options(McpRegistration {
-            name: "erp".into(),
-            url: "https://erp.internal/mcp".into(),
-            ttl: None,
-            policy: None,
-            headers: HashMap::from([
-                (
-                    "Authorization".into(),
-                    "Bearer super-secret-erp-token".into(),
-                ),
-                ("X-Synapse-Tenant".into(), "spoofed-tenant".into()),
-                ("X-Request-Id".into(), "spoofed-req-id".into()),
-            ]),
-        }));
+        assert!(
+            reg.register_with_options(McpRegistration {
+                name: "erp".into(),
+                url: "https://erp.internal/mcp".into(),
+                ttl: None,
+                policy: None,
+                headers: HashMap::from([
+                    (
+                        "Authorization".into(),
+                        "Bearer super-secret-erp-token".into(),
+                    ),
+                    ("X-Synapse-Tenant".into(), "spoofed-tenant".into()),
+                    ("X-Request-Id".into(), "spoofed-req-id".into()),
+                ]),
+            })
+            .await
+        );
         let upstream = reg.get("erp").unwrap();
         let ctx = RequestCtx {
             workspace: Some("ws-1".into()),
@@ -2109,8 +2261,12 @@ mod tests {
         });
 
         let registry = McpRegistry::new();
-        registry.register("s1".into(), format!("http://{addr}/mcp"), None);
-        registry.register("s2".into(), format!("http://{addr}/mcp"), None);
+        registry
+            .register("s1".into(), format!("http://{addr}/mcp"), None)
+            .await;
+        registry
+            .register("s2".into(), format!("http://{addr}/mcp"), None)
+            .await;
         let u1 = registry.get("s1").unwrap();
         let u2 = registry.get("s2").unwrap();
 
@@ -2152,8 +2308,91 @@ mod tests {
         assert!(pool.lookup_cached(&registry, &key_b).is_none());
 
         // Deregistering s2 sweeps its pooled entry on next lookup.
-        registry.deregister("s2");
+        registry.deregister("s2").await;
         assert!(pool.lookup_cached(&registry, &key_a).is_some());
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pool_reuses_pooled_connection_for_a_tenant_scoped_server() {
+        // Regression test for Important 1 (task-8-fix-1): `still_valid`
+        // and `sweep_stale` used to validate every pooled entry with the
+        // fleet-only `registry.get`, so a tenant- or workspace-scoped
+        // registration with no same-named fleet row never satisfied
+        // `still_valid`, was never inserted into the pool, and was swept
+        // on every subsequent lookup -- every call re-opened and re-tore
+        // down an upstream `rmcp` session. This asserts the second
+        // successive request against the same tenant-scoped server reuses
+        // the exact same pooled `Arc<UpstreamClient>` as the first.
+        #[derive(Clone, Default)]
+        struct NoopServer;
+        impl ServerHandler for NoopServer {
+            fn get_info(&self) -> ServerInfo {
+                ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            }
+        }
+
+        let svc = StreamableHttpService::new(
+            || Ok(NoopServer),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, Router::new().nest_service("/mcp", svc)).await;
+        });
+
+        let registry = McpRegistry::new();
+        let scope = McpScope::tenant("acme");
+        assert!(
+            registry
+                .register_scoped(ScopedRegistration {
+                    scope: scope.clone(),
+                    name: "scoped-tool".into(),
+                    url: format!("http://{addr}/mcp"),
+                    policy: None,
+                    headers: HashMap::new(),
+                    visibility: Visibility::Visible,
+                    source: RegistrationSource::Runtime,
+                    expires_at: None,
+                })
+                .await,
+            "no same-named fleet row exists, so only the tenant scope resolves this"
+        );
+        // Confirm there is genuinely no fleet-scoped fallback: the old,
+        // fleet-only `still_valid` check would see nothing here at all.
+        assert!(registry.get("scoped-tool").is_none());
+
+        let upstream = registry
+            .resolve_scoped_at(&scope, "scoped-tool", chrono::Utc::now())
+            .expect("tenant-scoped lookup must resolve the registration");
+
+        let pool = McpClientPool::new(8);
+        let ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            ..Default::default()
+        };
+
+        let (key_first, client_first) = pool
+            .get_or_connect(&registry, &upstream, &ctx, "acme")
+            .await
+            .unwrap();
+        assert_eq!(
+            pool.len(),
+            1,
+            "a tenant-scoped connection must enter the pool, not bypass it"
+        );
+
+        let (key_second, client_second) = pool
+            .get_or_connect(&registry, &upstream, &ctx, "acme")
+            .await
+            .unwrap();
+        assert_eq!(key_first, key_second);
+        assert!(
+            Arc::ptr_eq(&client_first, &client_second),
+            "second request must reuse the pooled upstream connection, not open a fresh one"
+        );
         assert_eq!(pool.len(), 1);
     }
 
@@ -2199,7 +2438,9 @@ mod tests {
 
         let gw = test_gateway_with_timeout(Duration::from_millis(400));
         let registry = Arc::new(McpRegistry::new());
-        registry.register("slow".into(), format!("http://{addr}/mcp"), None);
+        registry
+            .register("slow".into(), format!("http://{addr}/mcp"), None)
+            .await;
         let pool = Arc::new(McpClientPool::new(8));
         let handler = GatewayMcpHandler {
             gateway: gw,
@@ -2350,7 +2591,8 @@ mod tests {
     async fn catalog_url_resolution_handles_fallback_public_base_and_bad_hosts() {
         let gw = test_gateway_with_timeout(Duration::from_secs(2));
         let reg = Arc::new(McpRegistry::new());
-        reg.register("erp".into(), "http://127.0.0.1:9999/mcp".into(), None);
+        reg.register("erp".into(), "http://127.0.0.1:9999/mcp".into(), None)
+            .await;
 
         // 1. Missing Host and authority falls back to http://localhost
         let app = mcp_public_and_proxy_router(gw.clone(), reg.clone(), None);
@@ -2559,7 +2801,8 @@ mod tests {
                 .unwrap(),
         );
         let reg = Arc::new(McpRegistry::new());
-        reg.register("erp".into(), format!("http://{upstream_addr}/mcp"), None);
+        reg.register("erp".into(), format!("http://{upstream_addr}/mcp"), None)
+            .await;
 
         let app = mcp_public_and_proxy_router(gw.clone(), reg, None);
 
@@ -2717,6 +2960,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scope_from_ctx_handles_all_cases() {
+        // Empty tenant → fleet scope (identical to absent tenant).
+        let empty_tenant_ctx = RequestCtx {
+            tenant: Some("".into()),
+            ..Default::default()
+        };
+        assert_eq!(scope_from_ctx(&empty_tenant_ctx), McpScope::fleet());
+
+        // Absent tenant → fleet scope.
+        let no_tenant_ctx = RequestCtx::default();
+        assert_eq!(scope_from_ctx(&no_tenant_ctx), McpScope::fleet());
+
+        // Non-empty tenant, no workspace → tenant scope.
+        let tenant_only_ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            ..Default::default()
+        };
+        assert_eq!(scope_from_ctx(&tenant_only_ctx), McpScope::tenant("acme"));
+
+        // Non-empty tenant, empty workspace → tenant scope (identical to no workspace).
+        let tenant_empty_ws_ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            workspace: Some("".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            scope_from_ctx(&tenant_empty_ws_ctx),
+            McpScope::tenant("acme")
+        );
+
+        // Non-empty tenant and workspace → workspace scope.
+        let full_ctx = RequestCtx {
+            tenant: Some("acme".into()),
+            workspace: Some("us-west-2".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            scope_from_ctx(&full_ctx),
+            McpScope::workspace("acme", "us-west-2")
+        );
+
+        // Workspace never alters tenant component: workspace scope without tenant is impossible.
+        let workspace_no_tenant_ctx = RequestCtx {
+            workspace: Some("ignored".into()),
+            ..Default::default()
+        };
+        assert_eq!(scope_from_ctx(&workspace_no_tenant_ctx), McpScope::fleet());
+    }
+
     #[tokio::test]
     async fn mcp_gateway_bridges_server_span_across_rmcp_session_for_list_and_call_tool() {
         use opentelemetry::trace::{SpanKind, Status};
@@ -2790,7 +3083,9 @@ mod tests {
                 .unwrap(),
         );
         let mcp_reg = Arc::new(McpRegistry::new());
-        mcp_reg.register("erp".into(), format!("http://{upstream_addr}/mcp"), None);
+        mcp_reg
+            .register("erp".into(), format!("http://{upstream_addr}/mcp"), None)
+            .await;
         let a2a_reg = Arc::new(synapse_a2a::A2aRegistry::new());
 
         let (app, _) = crate::server::apps_with_registries(

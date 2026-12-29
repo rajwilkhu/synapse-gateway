@@ -647,11 +647,13 @@ mod tests {
     #[tokio::test]
     async fn expired_server_errors_without_contacting_upstream() {
         let registry = McpRegistry::new();
-        registry.register(
-            "alpha".to_string(),
-            "http://127.0.0.1:1".to_string(),
-            Some(std::time::Duration::from_secs(0)),
-        );
+        registry
+            .register(
+                "alpha".to_string(),
+                "http://127.0.0.1:1".to_string(),
+                Some(std::time::Duration::from_secs(0)),
+            )
+            .await;
         // TTL of 0 is already expired relative to "now" on the next resolve.
         std::thread::sleep(std::time::Duration::from_millis(5));
         let context = bound_context();
@@ -671,7 +673,9 @@ mod tests {
         // Points at a closed/unroutable port: if the gateway dialed upstream
         // before checking identity, this would hang or fail as a connection
         // error instead of returning `Unbound` immediately.
-        registry.register("alpha".to_string(), "http://127.0.0.1:1".to_string(), None);
+        registry
+            .register("alpha".to_string(), "http://127.0.0.1:1".to_string(), None)
+            .await;
         let context = ContextStore::new(HashMap::new());
         let clients = ClientCache::default();
         let config = three_required_rules();
@@ -686,7 +690,9 @@ mod tests {
     #[tokio::test]
     async fn partially_bound_overlay_fails_closed() {
         let registry = McpRegistry::new();
-        registry.register("alpha".to_string(), "http://127.0.0.1:1".to_string(), None);
+        registry
+            .register("alpha".to_string(), "http://127.0.0.1:1".to_string(), None)
+            .await;
         // "user" missing.
         let context = ContextStore::new(HashMap::from([
             ("org".to_string(), "acme".to_string()),
@@ -708,11 +714,13 @@ mod tests {
         // fail closed — the header is just omitted and the call proceeds.
         let upstream_addr = spawn_echo_upstream().await;
         let registry = Arc::new(McpRegistry::new());
-        registry.register(
-            "echo-server".to_string(),
-            format!("http://{upstream_addr}/mcp"),
-            None,
-        );
+        registry
+            .register(
+                "echo-server".to_string(),
+                format!("http://{upstream_addr}/mcp"),
+                None,
+            )
+            .await;
 
         let config = Arc::new(McpGatewayConfig {
             inject: vec![
@@ -899,11 +907,13 @@ mod tests {
         let upstream_addr = spawn_echo_upstream().await;
 
         let registry = Arc::new(McpRegistry::new());
-        registry.register(
-            "echo-server".to_string(),
-            format!("http://{upstream_addr}/mcp"),
-            None,
-        );
+        registry
+            .register(
+                "echo-server".to_string(),
+                format!("http://{upstream_addr}/mcp"),
+                None,
+            )
+            .await;
 
         let context = Arc::new(ContextStore::new(HashMap::new()));
         context.push(
@@ -931,7 +941,9 @@ mod tests {
         let url = format!("http://{upstream_addr}/mcp");
         let clients = ClientCache::default();
         let registry = McpRegistry::new();
-        registry.register("alpha".to_string(), url.clone(), None);
+        registry
+            .register("alpha".to_string(), url.clone(), None)
+            .await;
 
         let injection_a = ResolvedInjection(vec![
             ("x-org-id".to_string(), "org-a".to_string()),
@@ -985,11 +997,13 @@ mod tests {
         // overlays.
         let upstream_addr = spawn_echo_upstream().await;
         let registry = Arc::new(McpRegistry::new());
-        registry.register(
-            "echo-server".to_string(),
-            format!("http://{upstream_addr}/mcp"),
-            None,
-        );
+        registry
+            .register(
+                "echo-server".to_string(),
+                format!("http://{upstream_addr}/mcp"),
+                None,
+            )
+            .await;
         let config = Arc::new(three_required_rules());
 
         let context_a = Arc::new(ContextStore::new(HashMap::new()));
@@ -1094,11 +1108,13 @@ mod tests {
         let upstream_b_addr = spawn_marker_upstream().await;
 
         let registry = Arc::new(McpRegistry::new());
-        registry.register(
-            "alpha".to_string(),
-            format!("http://{upstream_a_addr}/mcp"),
-            None,
-        );
+        registry
+            .register(
+                "alpha".to_string(),
+                format!("http://{upstream_a_addr}/mcp"),
+                None,
+            )
+            .await;
 
         let context = Arc::new(ContextStore::new(HashMap::new()));
         context.push(
@@ -1122,11 +1138,13 @@ mod tests {
 
         // Hot-swap the registry entry to a DIFFERENT in-process server under
         // the same name; the bound identity does not change.
-        registry.register(
-            "alpha".to_string(),
-            format!("http://{upstream_b_addr}/mcp"),
-            None,
-        );
+        registry
+            .register(
+                "alpha".to_string(),
+                format!("http://{upstream_b_addr}/mcp"),
+                None,
+            )
+            .await;
 
         let second = call_echo(&client).await;
         assert_eq!(
@@ -1142,11 +1160,13 @@ mod tests {
         let upstream_addr = spawn_echo_upstream().await;
 
         let registry = Arc::new(McpRegistry::new());
-        registry.register(
-            "echo-server".to_string(),
-            format!("http://{upstream_addr}/mcp"),
-            None,
-        );
+        registry
+            .register(
+                "echo-server".to_string(),
+                format!("http://{upstream_addr}/mcp"),
+                None,
+            )
+            .await;
 
         let context = Arc::new(ContextStore::new(HashMap::new()));
         context.push(
@@ -1215,11 +1235,13 @@ mod tests {
         let beta_upstream_addr = spawn_echo_upstream().await;
 
         let registry = McpRegistry::new();
-        registry.register(
-            "alpha".to_string(),
-            format!("http://{alpha_upstream_addr}/mcp"),
-            None,
-        );
+        registry
+            .register(
+                "alpha".to_string(),
+                format!("http://{alpha_upstream_addr}/mcp"),
+                None,
+            )
+            .await;
         let context = bound_context();
         let clients = ClientCache::default();
         let config = three_required_rules();
@@ -1235,12 +1257,14 @@ mod tests {
             );
         }
 
-        registry.deregister("alpha");
-        registry.register(
-            "beta".to_string(),
-            format!("http://{beta_upstream_addr}/mcp"),
-            None,
-        );
+        registry.deregister("alpha").await;
+        registry
+            .register(
+                "beta".to_string(),
+                format!("http://{beta_upstream_addr}/mcp"),
+                None,
+            )
+            .await;
 
         resolve_upstream(&registry, &context, &clients, &config, "beta")
             .await
@@ -1344,7 +1368,9 @@ mod tests {
         let mcp_registry = Arc::new(McpRegistry::new());
         // Unroutable upstream: a dial would fail/hang differently, proving the
         // Unbound check fires before any network use.
-        mcp_registry.register("alpha".to_string(), "http://127.0.0.1:1".to_string(), None);
+        mcp_registry
+            .register("alpha".to_string(), "http://127.0.0.1:1".to_string(), None)
+            .await;
         let context = Arc::new(ContextStore::new(HashMap::new())); // nothing bound
         let config = Arc::new(three_required_rules());
 
@@ -1383,11 +1409,13 @@ mod tests {
         let beta_upstream_addr = spawn_echo_upstream().await;
 
         let registry = McpRegistry::new();
-        registry.register(
-            "alpha".to_string(),
-            format!("http://{alpha_upstream_addr}/mcp"),
-            Some(std::time::Duration::from_millis(20)),
-        );
+        registry
+            .register(
+                "alpha".to_string(),
+                format!("http://{alpha_upstream_addr}/mcp"),
+                Some(std::time::Duration::from_millis(20)),
+            )
+            .await;
         let context = bound_context();
         let clients = ClientCache::default();
         let config = three_required_rules();
@@ -1398,11 +1426,13 @@ mod tests {
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-        registry.register(
-            "beta".to_string(),
-            format!("http://{beta_upstream_addr}/mcp"),
-            None,
-        );
+        registry
+            .register(
+                "beta".to_string(),
+                format!("http://{beta_upstream_addr}/mcp"),
+                None,
+            )
+            .await;
         resolve_upstream(&registry, &context, &clients, &config, "beta")
             .await
             .expect("cache a client for beta; this call also sweeps expired entries");

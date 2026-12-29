@@ -18,11 +18,14 @@ pub mod k8s;
 pub mod ledger;
 #[cfg(feature = "server")]
 pub mod mcp_gateway;
+#[cfg(feature = "server")]
+pub mod mcp_self_service;
 pub mod observability;
 pub mod pricing;
 pub mod providers;
 pub mod quotas;
 pub mod rbac;
+pub mod registry;
 #[cfg(feature = "server")]
 pub mod reload;
 pub mod resilience;

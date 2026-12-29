@@ -163,6 +163,12 @@ pub struct GatewayMetrics {
     /// `blocked`, `exhausted`, `dropped`), for
     /// `synapse_a2a_push_attempts_total{outcome}` (`tasks/push.rs`, Task 9).
     a2a_push_attempts: Counter<u64>,
+    /// One background MCP-registration expiry sweep attempt (`"ok"` or
+    /// `"error"`), for `synapse_registry_expiry_sweep_total{outcome}`
+    /// (`registry::spawn_expiry_sweep`, Task 7) — mirrors `quota_syncs`
+    /// below exactly, so a store outage is visible in metrics, not just
+    /// logs.
+    registry_expiry_sweeps: Counter<u64>,
     /// Per-agent active-task count backing `a2a_tasks_active`'s gauge, since
     /// an OTel `Gauge` records an absolute value rather than a delta: this is
     /// the running count the delta is computed against. `task_id` threading
@@ -268,6 +274,9 @@ impl GatewayMetrics {
                 .u64_counter("synapse_a2a_task_approval_abandoned_total")
                 .build(),
             a2a_push_attempts: meter.u64_counter("synapse_a2a_push_attempts_total").build(),
+            registry_expiry_sweeps: meter
+                .u64_counter("synapse_registry_expiry_sweep_total")
+                .build(),
             active_tasks_by_agent: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -750,6 +759,13 @@ impl GatewayMetrics {
     /// One background fleet-spend synchronization attempt (`"ok"` or `"error"`).
     pub fn quota_sync(&self, outcome: &'static str) {
         self.quota_syncs
+            .add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
+    /// One background MCP-registration expiry sweep attempt (`"ok"` or
+    /// `"error"`) — see `registry::spawn_expiry_sweep`.
+    pub fn registry_expiry_sweep(&self, outcome: &'static str) {
+        self.registry_expiry_sweeps
             .add(1, &[KeyValue::new("outcome", outcome)]);
     }
 }
@@ -1353,6 +1369,26 @@ mod tests {
             r#"synapse_quota_decisions_total{dimension="rpm",outcome="rejected",policy="tenant-standard",surface="mcp"} 1"#,
             r#"synapse_quota_sync_total{outcome="ok"} 1"#,
             r#"synapse_quota_sync_total{outcome="error"} 1"#,
+        ] {
+            assert!(
+                text.lines().any(|l| l == expected),
+                "missing `{expected}` in:\n{text}"
+            );
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn registry_expiry_sweep_instrument_exports_prometheus_name() {
+        let (m, exporter) = test_metrics();
+        m.registry_expiry_sweep("ok");
+        m.registry_expiry_sweep("ok");
+        m.registry_expiry_sweep("error");
+        let text = scrape(&exporter);
+
+        for expected in [
+            r#"synapse_registry_expiry_sweep_total{outcome="ok"} 2"#,
+            r#"synapse_registry_expiry_sweep_total{outcome="error"} 1"#,
         ] {
             assert!(
                 text.lines().any(|l| l == expected),

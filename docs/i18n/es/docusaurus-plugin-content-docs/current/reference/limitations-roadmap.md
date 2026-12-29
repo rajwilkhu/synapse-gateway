@@ -99,6 +99,20 @@ no se admite:
 - **Compatibilidad con SSE** para servidores upstream que solo hablan el transporte HTTP+SSE
   heredado.
 - **Recursos, prompts y otras capacidades MCP** más allá de `tools/list` y `tools/call`.
+- **Propagación entre réplicas de los registros creados en caliente.** Con
+  `SYNAPSE_REGISTRY_BACKEND` definido, los registros creados mediante `POST /mcp/servers` o
+  `POST /internal/mcp/servers` son duraderos, se comparten a través del almacén de registros y
+  sobreviven a un reinicio, pero una réplica en ejecución carga ese almacén solo al arrancar —no en
+  una recarga—, así que un registro hecho en una réplica se vuelve visible para las demás cuando
+  estas se reinician. Sin esa variable, los registros creados en caliente viven solo en memoria.
+- **OAuth delegado de usuario hacia servidores MCP upstream.** Sin flujo de consentimiento de
+  usuario, intercambio de código de autorización, almacén de tokens por usuario ni gestión de
+  refresco; un upstream protegido por OAuth necesita una credencial estática en los `headers` de un
+  registro.
+- **Medición y registro en el ledger de las rutas de autoservicio** (`POST /mcp/servers`,
+  `GET`/`DELETE /mcp/servers/{name}`): sin reserva de cuota, métricas de petición, filas `mcp_call`
+  en el ledger ni llamadas de Service Extension. El catálogo y el plano de datos `/mcp/{server}` sí
+  tienen todo eso.
 - **Vinculaciones concurrentes en `mcp_gateway_router` independiente.** Mientras que
   `synapse-gateway` mantiene un pool de hasta 256 sesiones upstream multitenant concurrentes,
   `synapse-mcp::mcp_gateway_router` independiente usa el `ContextStore` de `synapse-context` (un

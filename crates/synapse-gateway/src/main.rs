@@ -116,6 +116,18 @@ async fn main() -> Result<()> {
             "A2A task store connected"
         );
     }
+    // Task 7: an optional durable MCP registration store. Read directly
+    // from the process environment (`SYNAPSE_REGISTRY_BACKEND`/
+    // `SYNAPSE_REGISTRY_DSN`), not through `Config` — see
+    // `synapse::registry`'s module doc for why a `Config` field is left to
+    // a later task. Unset (the default): `registry_store` is `None`,
+    // `ReloadCoordinator::bootstrap_with_tracer` builds `McpRegistry::new()`
+    // exactly as before, and `hydrate` below is a no-op — zero behavioural
+    // change, the same guarantee `TasksMode::Disabled` gives the task store.
+    let registry_store = synapse::registry::connect_store_from_env(&env)
+        .await
+        .context("initializing MCP registration store")?;
+
     // Task 9: wire push-notification delivery into the one choke point every
     // transition path goes through (`TaskBroker::apply`), so any later
     // dispatch worker inherits this for free. Delivery needs the STS signer
@@ -187,9 +199,18 @@ async fn main() -> Result<()> {
         overlay,
         None,
         task_broker,
+        registry_store.clone(),
     )
     .await
     .context("bootstrapping gateway configuration")?;
+    // Task 7: `bootstrap_with_tracer` itself hydrates `coordinator.mcp_registry()`
+    // from `registry_store` — *before* reconciling declarative MCP config, so a
+    // declarative fleet row deterministically overrides a persisted one rather
+    // than the two flip-flopping by call order (see
+    // `synapse_mcp::registry::McpRegistry::reconcile_declarative`'s own doc).
+    // Nothing left for `main.rs` to do here: hydrating a second, disconnected
+    // registry from this function would populate memory no live request ever
+    // reads from.
 
     tracing::info!(
         guardrails = ?config.guardrails_mode,
@@ -357,6 +378,23 @@ async fn main() -> Result<()> {
             ));
         }
     }
+    // Task 7: give `RegistrationStore::delete_expired` a real caller —
+    // only when a store is actually attached (`registry_store` is `None`
+    // by default, the zero-change case). `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`
+    // is read directly from the environment, same as `registry_store`
+    // itself above; defaults to 60s.
+    watcher_handles.extend(registry_store.map(|store| {
+        let sweep_interval = non_empty("SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::from_secs(60));
+        synapse::registry::spawn_expiry_sweep(
+            store,
+            sweep_interval,
+            metrics.clone(),
+            shutdown_rx.clone(),
+        )
+    }));
 
     tracing::info!(
         addr = %config.addr,

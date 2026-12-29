@@ -106,6 +106,7 @@ Consulta [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aage
 |---|---|---|---|
 | `synapse_mcp_requests_total` | Counter | peticiones | `server`, `tool`, `outcome` |
 | `synapse_mcp_request_duration_seconds` | Histogram | segundos | `server`, `tool` |
+| `synapse_registry_expiry_sweep_total` | Counter | barridos | `outcome` |
 
 - `server` es el nombre del servidor MCP de `/mcp/{server}`, y `tool` es el nombre de la
   herramienta MCP en `tools/call` o `"_list"` en `tools/list`.
@@ -114,6 +115,14 @@ Consulta [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aage
   (rechazada por guardrails de entrada o salida, o clasificador / Model Armor no disponible),
   `rpc_error` (el upstream devolvió un `ErrorData` MCP o un `CallToolResult` con `is_error = true`)
   o `upstream_error` (fallo de transporte, conexión, timeout o extensión de servicio no disponible).
+- `synapse_registry_expiry_sweep_total` cuenta los barridos en segundo plano que borran las filas
+  caducadas del
+  [almacén de registros MCP](../configuration/environment-variables.md#mcp-registration-store)
+  (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`); `outcome` es `ok` o `error`. Solo se emite cuando
+  `SYNAPSE_REGISTRY_BACKEND` conecta un almacén. No lleva etiqueta `server` ni `tool`: un barrido
+  abarca toda la flota y no está ligado a ninguna petición concreta. Las tres rutas de registro de
+  autoservicio (`POST /mcp/servers`, `GET`/`DELETE /mcp/servers/{name}`) **no** emiten ninguna
+  métrica; consulta la [hoja de ruta de MCP](../synapse-family/mcp/roadmap.md).
 
 Consulta [synapse-mcp](../synapse-family/mcp/overview.md) y
 [API HTTP](./http-api.md#mcp-tool-gateway).

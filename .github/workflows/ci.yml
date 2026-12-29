@@ -17,7 +17,7 @@ env:
   # Pull requests run only the tasks their changes can affect; main runs every task, and the
   # task cache skips those whose inputs haven't changed.
   AFFECTED: ${{ github.event_name == 'pull_request' && '--affected' || '' }}
-  CRATES: -p synapse-gateway -p synapse-proxy -p synapse-mcp -p synapse-context -p synapse-a2a -p synapse-task-store
+  CRATES: -p synapse-gateway -p synapse-proxy -p synapse-mcp -p synapse-context -p synapse-a2a -p synapse-task-store -p synapse-registration-store
 
 jobs:
   rust:
@@ -48,8 +48,14 @@ jobs:
           - name: build + lint (tasks-postgres)
             cache: tasks-postgres
             run: build-tasks-postgres lint-tasks-postgres
-          - name: synapse-task-store conformance
-            cache: task-store-conformance
+          - name: lint + test (registrations-sqlite)
+            cache: registrations-sqlite
+            run: lint-registrations-sqlite test-registrations-sqlite
+          - name: build + lint (registrations-postgres)
+            cache: registrations-postgres
+            run: build-registrations-postgres lint-registrations-postgres
+          - name: synapse-task-store + synapse-registration-store conformance
+            cache: store-conformance
             run: lint-conformance test-conformance
           - name: build (crates + lean core)
             cache: build

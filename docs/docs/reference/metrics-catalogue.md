@@ -102,6 +102,7 @@ See [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
 |---|---|---|---|
 | `synapse_mcp_requests_total` | Counter | requests | `server`, `tool`, `outcome` |
 | `synapse_mcp_request_duration_seconds` | Histogram | seconds | `server`, `tool` |
+| `synapse_registry_expiry_sweep_total` | Counter | sweeps | `outcome` |
 
 - `server` is the MCP server name from `/mcp/{server}`, and `tool` is the MCP tool name on
   `tools/call` or `"_list"` on `tools/list`.
@@ -110,6 +111,13 @@ See [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
   output guardrails, or unavailable classifier / Model Armor), `rpc_error` (upstream returned an MCP `ErrorData`
   or `CallToolResult` with `is_error = true`), or `upstream_error` (transport, connection,
   timeout, or unavailable service extension failure).
+- `synapse_registry_expiry_sweep_total` counts background sweeps that delete expired rows from the
+  [MCP registration store](../configuration/environment-variables.md#mcp-registration-store)
+  (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`); `outcome` is `ok` or `error`. Emitted only when
+  `SYNAPSE_REGISTRY_BACKEND` attaches a store. It carries no `server` or `tool` label: a sweep is
+  fleet-wide and not tied to any one request. The three self-service registration routes
+  (`POST /mcp/servers`, `GET`/`DELETE /mcp/servers/{name}`) emit **no** metrics at all — see the
+  [MCP roadmap](../synapse-family/mcp/roadmap.md).
 
 See [synapse-mcp](../synapse-family/mcp/overview.md) and
 [HTTP API](./http-api.md#mcp-tool-gateway).
