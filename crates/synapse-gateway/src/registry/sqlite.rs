@@ -15,8 +15,10 @@
 //!   why, and for why this is about primary-key totality, not about SQLite
 //!   being unable to express `IS NOT DISTINCT FROM` (it can, via `IS ?`).
 //!   [`scope_part_to_col`]/[`col_to_scope_part`] are the one pair of
-//!   functions that encode/decode this; every other field is stored as
-//!   given. `upsert` calls `McpScope::validate` *before* either function
+//!   functions that encode/decode this; every other field but `headers` is
+//!   stored as given, and `headers` has its own encoding for its own
+//!   reason — see the note below this list.
+//!   `upsert` calls `McpScope::validate` *before* either function
 //!   runs, so an empty-string `tenant`/`workspace` — which this encoding
 //!   cannot distinguish from `None` — is rejected rather than silently
 //!   aliasing a different, real scope.
@@ -39,9 +41,18 @@
 //!
 //! The conversion helpers this backend shares byte-for-byte with
 //! `postgres.rs` (`scope_part_to_col`, `col_to_scope_part`, `to_text`,
-//! `parse_ts`, `visibility_to_str`/`_from_str`, `source_to_str`/`_from_str`,
+//! `parse_ts`, `headers_to_column`/`headers_from_column`,
+//! `visibility_to_str`/`_from_str`, `source_to_str`/`_from_str`,
 //! `db_err`) live in `super` (`registry/mod.rs`), not duplicated here — see
 //! that module's own doc for why.
+//!
+//! **The `headers` note the scope bullet above defers to.** That column
+//! carries a tenant's own outbound `Authorization`, so with
+//! `SYNAPSE_REGISTRY_ENCRYPTION_KEY` configured it is written as a
+//! `v1:`-prefixed AES-256-GCM value rather than as given; with the key
+//! unset it is the bare JSON object it has always been. A read accepts
+//! both, which is what lets a deployment adopt encryption without a
+//! migration — see `headers_to_column`/`headers_from_column`.
 
 use std::str::FromStr;
 
@@ -55,9 +66,10 @@ use synapse_registration_store::{
 };
 
 use super::{
-    col_to_scope_part, db_err, list_all_fetch_limit, parse_ts, scope_part_to_col,
-    skip_undecodable_row, source_from_str, source_to_str, sweepable_visibilities, to_text,
-    visibility_from_str, visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
+    col_to_scope_part, db_err, headers_error_for_row, headers_from_column, headers_to_column,
+    list_all_fetch_limit, parse_ts, scope_part_to_col, skip_undecodable_row, source_from_str,
+    source_to_str, sweepable_visibilities, to_text, visibility_from_str, visibility_to_str,
+    warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
 };
 
 /// A row's `(tenant, workspace, name)` identity, rendered for a log line
@@ -94,8 +106,12 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
         name: row.try_get("name").map_err(db_err)?,
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
-        headers: serde_json::from_str(&headers_col)
-            .map_err(|e| RegistrationStoreError::Backend(format!("parse headers: {e}")))?,
+        // `map_err` closure, so `row_identity` is only paid for on the
+        // failing row — and so a decrypt failure names that row without
+        // the error itself ever having seen the column. See
+        // `headers_from_column` for the two stored forms this accepts.
+        headers: headers_from_column(&headers_col)
+            .map_err(|e| headers_error_for_row(&row_identity(row), e))?,
         visibility: visibility_from_str(&visibility_col),
         source: source_from_str(&source_col)?,
         expires_at: expires_at_col.map(|s| parse_ts(&s)).transpose()?,
@@ -174,8 +190,10 @@ impl RegistrationStore for SqliteRegistrationStore {
         // cross-tenant-write guard review found missing here).
         reg.scope.validate()?;
 
-        let headers = serde_json::to_string(&reg.headers)
-            .map_err(|e| RegistrationStoreError::Backend(format!("serialize headers: {e}")))?;
+        // Both backends encode this column through the one shared seam —
+        // see `headers_to_column` for the `v1:` form marker and why
+        // encryption is opt-in.
+        let headers = headers_to_column(&reg.headers)?;
 
         sqlx::query(
             "INSERT INTO mcp_registrations \
@@ -460,6 +478,50 @@ mod tests {
             vec!["good-row"],
             "the decodable row must still hydrate and the undecodable one must be skipped: \
              {rows:?}"
+        );
+    }
+
+    /// A `headers` column this process cannot decode fails **naming the
+    /// row** — `tenant`, `workspace`, `name` — and nothing of the column
+    /// itself.
+    ///
+    /// Inserted with raw SQL because `upsert` can only ever write a form
+    /// this same process can read back: the shape under test is a row
+    /// written under a `SYNAPSE_REGISTRY_ENCRYPTION_KEY` this process does
+    /// not have, which is what key rotation or an unset key produces. The
+    /// payload is deliberately valid base64 so the assertion holds in both
+    /// configurations — with no key the read is refused for the absent key,
+    /// with any key the AEAD tag refuses it — and neither arm may echo it.
+    #[tokio::test]
+    async fn an_undecodable_headers_column_fails_naming_the_row_and_nothing_of_the_column() {
+        // base64("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), which is not a ciphertext
+        // any key produces.
+        const PAYLOAD: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+        let store = store().await;
+        sqlx::query(
+            "INSERT INTO mcp_registrations \
+             (tenant, workspace, name, url, policy, headers, visibility, source, expires_at) \
+             VALUES ('cap-tenant', '', 'unreadable-row', 'https://x.internal/mcp', NULL, \
+             ?, 'shadowed', 'runtime', NULL)",
+        )
+        .bind(format!("v1:{PAYLOAD}"))
+        .execute(&store.pool)
+        .await
+        .expect("insert a row whose headers column this process cannot decode");
+
+        let rendered = store
+            .get(&McpScope::tenant("cap-tenant"), "unreadable-row")
+            .await
+            .expect_err("an undecodable headers column must fail a scope-exact read")
+            .to_string();
+
+        assert!(
+            rendered.contains("cap-tenant") && rendered.contains("unreadable-row"),
+            "the failure must name the row an operator has to go and fix: {rendered}"
+        );
+        assert!(
+            !rendered.contains(PAYLOAD),
+            "the failure must not echo any part of the stored value: {rendered}"
         );
     }
 

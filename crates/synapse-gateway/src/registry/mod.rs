@@ -44,7 +44,8 @@
 //! this task's files either, and nothing here reads from it.
 //!
 //! **Shared backend helpers.** `scope_part_to_col`/`col_to_scope_part`,
-//! `to_text`/`parse_ts`, `visibility_to_str`/`visibility_from_str`,
+//! `to_text`/`parse_ts`, `headers_to_column`/`headers_from_column`,
+//! `visibility_to_str`/`visibility_from_str`,
 //! `sweepable_visibilities`, `source_to_str`/`source_from_str`, and
 //! `db_err` live here, not duplicated in `sqlite.rs` and `postgres.rs`
 //! the way they were before
@@ -53,9 +54,13 @@
 //! *one* migration file into both backends (see `postgres.rs`'s module doc)
 //! is justified by `to_text`/`parse_ts` behaving identically across them,
 //! and two independently-maintained copies would let that guarantee drift
-//! unnoticed. Gated behind `any(registrations-sqlite, registrations-postgres)`
+//! unnoticed. `headers_to_column`/`headers_from_column` are the same shape
+//! of seam for the one credential-bearing column: a backend that encrypted
+//! and a backend that did not would write a table neither could fully read.
+//! Gated behind `any(registrations-sqlite, registrations-postgres)`
 //! since `db_err`'s `sqlx::Error` parameter only exists when at least one of
-//! those features pulls in the (otherwise fully optional) `sqlx` dependency.
+//! those features pulls in the (otherwise fully optional) `sqlx` dependency,
+//! and `aes-gcm` is pulled in by exactly those two features too.
 
 #[cfg(feature = "registrations-postgres")]
 pub mod postgres;
@@ -66,6 +71,19 @@ use std::sync::Arc;
 
 use synapse_registration_store::RegistrationStore;
 
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+use std::collections::HashMap;
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+use std::sync::OnceLock;
+
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+use aes_gcm::aead::generic_array::typenum::Unsigned;
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 use chrono::{DateTime, SecondsFormat, Utc};
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
@@ -125,6 +143,324 @@ pub(crate) fn parse_ts(s: &str) -> Result<DateTime<Utc>, RegistrationStoreError>
         .map_err(|e| RegistrationStoreError::Backend(format!("invalid timestamp {s:?}: {e}")))
 }
 
+/// The environment variable carrying the AES-256-GCM key that
+/// [`headers_to_column`] encrypts with: 32 raw bytes, standard base64 with
+/// canonical padding (`openssl rand -base64 32`). Unset or empty means no
+/// encryption — see [`headers_to_column`].
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) const HEADER_KEY_ENV: &str = "SYNAPSE_REGISTRY_ENCRYPTION_KEY";
+
+/// Raw key length AES-256 requires, in bytes.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+const HEADER_KEY_LEN: usize = 32;
+
+/// The form marker an encrypted `headers` column carries. A plaintext
+/// column is the bare JSON object it has always been, and the two can never
+/// be confused: `serde_json::to_string` of a map always begins with `{`.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+const HEADER_FORM_V1: &str = "v1:";
+
+/// Nonce width for [`Aes256Gcm`], taken from the cipher's own associated
+/// type rather than written out as `12`, so it cannot drift from whatever
+/// `generate_nonce` actually produces.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+const NONCE_LEN: usize = <<Aes256Gcm as AeadCore>::NonceSize as Unsigned>::USIZE;
+
+/// The AES-256-GCM key [`HEADER_KEY_ENV`] carries.
+///
+/// No `derive(Debug)`: this is key material, and the hand-written impl
+/// below is what keeps it out of a `{:?}` of anything that ever comes to
+/// hold one — the same rule `ScopedRegistration`'s redacting `Debug` follows
+/// for the credentials this key protects.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) struct HeaderKey([u8; HEADER_KEY_LEN]);
+
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+impl std::fmt::Debug for HeaderKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeaderKey([REDACTED])")
+    }
+}
+
+/// Parse [`HEADER_KEY_ENV`] out of `env` — the pure half, taking the
+/// environment as a plain map so both the "configured" and "absent"
+/// branches are testable without mutating the real process environment,
+/// exactly as `tasks::lease::replica_id_from` splits from `replica_id`.
+///
+/// `Ok(None)` is "no key configured" (unset, empty, or whitespace), the
+/// zero-change default. `Err` is "a key was configured and this build
+/// cannot use it", which must fail rather than degrade to `None`: an
+/// operator who sets a malformed key has asked for encryption, and quietly
+/// writing cleartext instead would be the one outcome they were trying to
+/// avoid.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn header_key_from(
+    env: &HashMap<String, String>,
+) -> Result<Option<HeaderKey>, RegistrationStoreError> {
+    env.get(HEADER_KEY_ENV)
+        .map(|raw| raw.trim())
+        .filter(|raw| !raw.is_empty())
+        .map(parse_header_key)
+        .transpose()
+}
+
+/// Decode one non-empty [`HEADER_KEY_ENV`] value.
+///
+/// Neither error arm quotes the value: a key that decoded to the wrong
+/// length is still key material, and base64's own `DecodeError` names the
+/// offending symbol, which is a byte of the configured value. The decoded
+/// length is reported because it is the one fact an operator needs and
+/// cannot infer, and because a wrong length is already not a usable key.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+fn parse_header_key(raw: &str) -> Result<HeaderKey, RegistrationStoreError> {
+    B64.decode(raw)
+        .map_err(|_| {
+            RegistrationStoreError::Backend(format!(
+                "{HEADER_KEY_ENV} is not standard base64 with canonical padding (generate one \
+                 with `openssl rand -base64 32`)"
+            ))
+        })
+        .and_then(|bytes| {
+            <[u8; HEADER_KEY_LEN]>::try_from(bytes.as_slice()).map_err(|_| {
+                RegistrationStoreError::Backend(format!(
+                    "{HEADER_KEY_ENV} decoded to {} bytes; AES-256-GCM needs exactly \
+                     {HEADER_KEY_LEN}",
+                    bytes.len()
+                ))
+            })
+        })
+        .map(HeaderKey)
+}
+
+/// The key this process is configured with, parsed once.
+///
+/// Reads the real process environment, so it is the authority at runtime;
+/// [`check_header_encryption`] parses the same variable out of the map
+/// `main.rs` hands `connect_store_from_env` purely so a malformed key fails
+/// *boot* instead of first write. The two agree because that map is
+/// `std::env::vars().collect()`.
+///
+/// The parse result — not just the key — is cached, so a malformed key is
+/// reported on every call rather than only the first.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+fn configured_header_key() -> Result<Option<&'static HeaderKey>, RegistrationStoreError> {
+    static HEADER_KEY: OnceLock<Result<Option<HeaderKey>, String>> = OnceLock::new();
+    HEADER_KEY
+        .get_or_init(|| {
+            header_key_from(&std::env::vars().collect()).map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map(Option::as_ref)
+        .map_err(|error| RegistrationStoreError::Backend(error.clone()))
+}
+
+/// Encode a registration's outbound `headers` for storage — the single
+/// write-side seam **both** durable backends go through, for the same
+/// reason [`to_text`] is: one migration file feeds two backends, and that
+/// is only sound while the two encode identically, which two copies of this
+/// would not guarantee.
+///
+/// **What this protects, and since when.** `headers` exists to carry a
+/// customer's own `Authorization: Bearer …` to their own MCP server, and
+/// until this function it was `serde_json::to_string`'d straight into the
+/// column. That is not a gap BYO-MCP is about to open: it has been open
+/// since the store shipped, and `deregister_scoped` widens it on every
+/// delete, copying `url`, `policy` **and `headers`** forward into a
+/// `Visibility::Shadowed` tombstone with `expires_at: None` — a row the
+/// expiry sweep's allow-list deliberately never removes (see
+/// [`sweepable_visibilities`]). Every deregistration has therefore left a
+/// live credential at rest, permanently. `Visibility::Disabled` rows keep
+/// theirs too, by design, so a resume can dial the server again.
+///
+/// **Opt-in, not mandatory.** With [`HEADER_KEY_ENV`] unset this writes
+/// exactly the bytes it wrote before — the bare JSON object — and the only
+/// difference an existing deployment sees in normal operation is one
+/// warning at boot from [`check_header_encryption`]. (The one other
+/// difference is on a path no healthy deployment takes: a column that fails
+/// to *decode* now names its row, see [`headers_error_for_row`].)
+/// Requiring the key would break every
+/// deployment on upgrade, which is worse than the exposure it closes;
+/// setting the key is a configuration change with no migration, because
+/// [`headers_from_column`] reads both forms.
+///
+/// With a key set: AES-256-GCM, a fresh nonce per write, stored as
+/// `v1:<base64(nonce ‖ ciphertext ‖ tag)>`. The nonce is per-write and not
+/// derived from the row, so re-upserting the same headers at the same
+/// `(scope, name)` produces a different column each time — two rows with
+/// equal credentials are not equal ciphertext.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn headers_to_column(
+    headers: &HashMap<String, String>,
+) -> Result<String, RegistrationStoreError> {
+    headers_to_column_with(configured_header_key()?, headers)
+}
+
+/// [`headers_to_column`]'s body with the key passed in — see
+/// [`header_key_from`] for why the env-reading half is split off.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn headers_to_column_with(
+    key: Option<&HeaderKey>,
+    headers: &HashMap<String, String>,
+) -> Result<String, RegistrationStoreError> {
+    serde_json::to_string(headers)
+        .map_err(|e| RegistrationStoreError::Backend(format!("serialize headers: {e}")))
+        .and_then(|json| match key {
+            None => Ok(json),
+            Some(key) => encrypt_headers(key, &json),
+        })
+}
+
+/// AES-256-GCM `json` under `key`, as
+/// `v1:<base64(nonce ‖ ciphertext ‖ tag)>` — `aead`'s `encrypt` appends the
+/// authentication tag to the ciphertext it returns, so the two are framed
+/// together and `decrypt` splits them back apart itself.
+///
+/// The error names nothing: an encrypt failure here is a cipher-level fault
+/// with no detail an operator could act on, and the only values in scope
+/// are the plaintext and the key.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+fn encrypt_headers(key: &HeaderKey, json: &str) -> Result<String, RegistrationStoreError> {
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key.0))
+        .encrypt(&nonce, json.as_bytes())
+        .map_err(|_| {
+            RegistrationStoreError::Backend("encrypting registration headers failed".to_string())
+        })
+        .map(|ciphertext| {
+            let framed: Vec<u8> = nonce.iter().copied().chain(ciphertext).collect();
+            format!("{HEADER_FORM_V1}{}", B64.encode(framed))
+        })
+}
+
+/// Decode a stored `headers` column, in either form — the read-side twin of
+/// [`headers_to_column`], and likewise the only such decoder either backend
+/// has.
+///
+/// A value carrying the `v1:` marker is decrypted; anything else is the bare
+/// JSON object this store wrote before encryption existed and is parsed as
+/// it always was. That is the whole of the backward-compatibility
+/// guarantee: rows written before this function keep reading, with or
+/// without a key configured.
+///
+/// Every row class reaches here, not just live ones — a `Shadowed`
+/// tombstone and a `Disabled` pause both retain their headers (see
+/// [`headers_to_column`]), so both must round-trip.
+///
+/// **A `v1:` row with no key, or the wrong key, is an `Err`, deliberately,
+/// and that has a consequence worth stating.** On the scope-exact reads it
+/// surfaces to the caller. On `list_all` — the boot path —
+/// [`skip_undecodable_row`] drops the row and hydration continues without
+/// it, and for a masking row that *removes a mask*: the scope then resolves
+/// at its parent's differently-credentialed registration, the same hazard
+/// [`visibility_from_str`] inverts its own leniency to avoid. So removing
+/// or rotating [`HEADER_KEY_ENV`] after rows have been written under it is
+/// not a safe operation, and nothing here can make it one: the plaintext is
+/// unrecoverable, and the obvious alternative — hydrating the row with an
+/// empty headers map to keep the mask — would, for a `Visible` row, dial a
+/// live upstream unauthenticated instead. The error says which variable,
+/// and `skip_undecodable_row`'s warning names the row.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn headers_from_column(
+    column: &str,
+) -> Result<HashMap<String, String>, RegistrationStoreError> {
+    headers_from_column_with(configured_header_key()?, column)
+}
+
+/// [`headers_from_column`]'s body with the key passed in — see
+/// [`header_key_from`].
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn headers_from_column_with(
+    key: Option<&HeaderKey>,
+    column: &str,
+) -> Result<HashMap<String, String>, RegistrationStoreError> {
+    match column.strip_prefix(HEADER_FORM_V1) {
+        // `strip_prefix`, never a `contains`: the marker is a property of
+        // how the *column* was written, and a header value that happens to
+        // read `v1:…` is ordinary data inside a JSON object that still
+        // begins with `{`.
+        None => serde_json::from_str(column)
+            .map_err(|e| RegistrationStoreError::Backend(format!("parse headers: {e}"))),
+        Some(encoded) => key
+            .ok_or_else(|| {
+                RegistrationStoreError::Backend(format!(
+                    "registration headers are encrypted but {HEADER_KEY_ENV} is unset"
+                ))
+            })
+            .and_then(|key| decrypt_headers(key, encoded)),
+    }
+}
+
+/// Decrypt the base64 payload of a `v1:` column.
+///
+/// **Every failure arm collapses to one message that quotes nothing.** The
+/// inputs in scope are ciphertext, key and — on the last arm — recovered
+/// plaintext, and none of the three may appear in an error: not base64's
+/// `DecodeError` (it names the offending symbol, a byte of the column), not
+/// AEAD's (it carries no detail anyway), and not `serde_json`'s on the
+/// decrypted bytes (its `invalid type`/`expected` messages can echo a
+/// fragment of the value). Which arm failed is not a distinction an operator
+/// can act on differently; the row identity, which they can, is attached by
+/// [`headers_error_for_row`] at each backend's call site.
+///
+/// The last arm is unreachable for anything this build wrote: GCM
+/// authenticates, so a verifying tag means the plaintext is byte-for-byte
+/// the `serde_json::to_string` of a `HashMap<String, String>`. It exists
+/// for a `v1:` payload some *other* build framed differently, which the tag
+/// would not catch if it also held the key.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+fn decrypt_headers(
+    key: &HeaderKey,
+    encoded: &str,
+) -> Result<HashMap<String, String>, RegistrationStoreError> {
+    let opaque = || {
+        RegistrationStoreError::Backend(format!(
+            "decrypting registration headers failed: the stored value was written under a \
+             different {HEADER_KEY_ENV}, or is not a v1 ciphertext this build produced"
+        ))
+    };
+    B64.decode(encoded)
+        .map_err(|_| opaque())
+        .and_then(|framed| {
+            // `>`, not `>=`: a payload of exactly a nonce carries no
+            // ciphertext at all, and `split_at` would hand `decrypt` an
+            // empty body rather than this build's own clearer refusal.
+            (framed.len() > NONCE_LEN)
+                .then_some(framed)
+                .ok_or_else(opaque)
+        })
+        .and_then(|framed| {
+            let (nonce, ciphertext) = framed.split_at(NONCE_LEN);
+            Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key.0))
+                .decrypt(Nonce::from_slice(nonce), ciphertext)
+                .map_err(|_| opaque())
+        })
+        .and_then(|plaintext| serde_json::from_slice(&plaintext).map_err(|_| opaque()))
+}
+
+/// Name the row a `headers` decode failed on, without naming anything the
+/// column held.
+///
+/// [`headers_from_column`] is deliberately pure and sees only a column, so
+/// the identity comes from each backend's own `row_identity` — the same
+/// `tenant`/`workspace`/`name` triple [`skip_undecodable_row`] logs. Shared
+/// here, rather than formatted at each call site, so the two backends cannot
+/// disagree about what a decrypt failure looks like.
+///
+/// `InvalidScope` passes through untouched: it is not a per-row decode
+/// failure and has no identity to attach.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn headers_error_for_row(
+    identity: &str,
+    error: RegistrationStoreError,
+) -> RegistrationStoreError {
+    match error {
+        RegistrationStoreError::Backend(message) => {
+            RegistrationStoreError::Backend(format!("{message} (row {identity})"))
+        }
+        RegistrationStoreError::InvalidScope => RegistrationStoreError::InvalidScope,
+    }
+}
+
 /// Log and drop a row that failed to decode during an **unscoped** read
 /// (`list_all`) instead of failing the whole read.
 ///
@@ -145,20 +481,32 @@ pub(crate) fn parse_ts(s: &str) -> Result<DateTime<Utc>, RegistrationStoreError>
 /// - a *row-level decode* failure is recoverable, because the rest of the
 ///   table is still good.
 ///
-/// `to_text`'s clamp means nothing this build writes can land here. What
-/// can is a row an *older* build persisted before the clamp existed — which
-/// is precisely the situation that needs a replica able to boot and an
-/// operator able to find the row, and `identity` (tenant, workspace, name,
-/// all plain `TEXT` that decodes even when `expires_at` does not) is what
-/// lets them find it.
+/// **Two kinds of row reach here, and they want opposite advice.**
 ///
-/// Such a legacy row is usually not the operator's problem for long: the
-/// background expiry sweep deletes it by the very comparison that makes it
-/// dangerous, since `'+'` sorts below every digit and so
-/// `expires_at <= <now>` matches it. With
-/// `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS=0` that sweep never runs, and then
-/// the row is permanent and only a hand-written `DELETE` removes it — which
-/// is the case the warning below is really written for.
+/// 1. *A bad `expires_at`.* `to_text`'s clamp means nothing this build
+///    writes can land here; what can is a row an *older* build persisted
+///    before the clamp existed. Such a row is usually not the operator's
+///    problem for long, because the background expiry sweep deletes it by
+///    the very comparison that makes it dangerous: `'+'` sorts below every
+///    digit, so `expires_at <= <now>` matches it. With
+///    `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS=0` that sweep never runs and only
+///    a hand-written `DELETE` removes it.
+/// 2. *An unreadable `headers` column* — new with at-rest encryption, and
+///    the reason the warning below no longer promises the sweep will tidy
+///    up. A `v1:` column read with no key, or with a rotated one, fails
+///    [`headers_from_column`]; and that lands here *disproportionately on
+///    masking rows*, since a `Shadowed` tombstone and a `Disabled` pause
+///    both retain their headers. For those rows the sweep is not a cleanup
+///    path at all: [`sweepable_visibilities`]'s allow-list excludes every
+///    masking visibility by design, and a tombstone carries
+///    `expires_at: None` besides. Worse, dropping one *removes a mask*, so
+///    the scope resolves at its parent's differently-credentialed
+///    registration — the hazard [`visibility_from_str`] inverts its own
+///    leniency to avoid. The fix is to restore the key, not to wait.
+///
+/// Either way the replica boots and `identity` (tenant, workspace, name,
+/// all plain `TEXT` that decodes even when `expires_at` or `headers` does
+/// not) is what lets an operator find the row.
 ///
 /// Scope-**exact** reads (`get`, `list_for_scope`) are deliberately left
 /// strict: there the caller asked about one row by name, and silently
@@ -181,9 +529,11 @@ pub(crate) fn skip_undecodable_row(
             tracing::warn!(
                 row = %identity,
                 %error,
-                "skipping an undecodable MCP registration row; it will not be hydrated. The \
-                 expiry sweep normally removes such a row on its own; with \
-                 SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS=0 it is permanent and must be DELETEd by hand"
+                "skipping an undecodable MCP registration row; it will not be hydrated, and if \
+                 it masked a parent scope that mask is gone until it is readable again. An \
+                 expired row with an unreadable timestamp is swept automatically unless \
+                 SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS=0; an unreadable headers column is not — \
+                 restore SYNAPSE_REGISTRY_ENCRYPTION_KEY, or DELETE the row by hand"
             );
         })
         .ok()
@@ -473,6 +823,47 @@ pub async fn connect_store(
     }
 }
 
+/// Boot-time half of header encryption: fails when
+/// [`HEADER_KEY_ENV`] is set to something this build cannot use, and warns
+/// — once, here, naming the exposure — when it is not set at all.
+///
+/// Called from [`connect_store_from_env`] only after a backend has actually
+/// been named, because a process with no durable registration store has
+/// nothing at rest to encrypt and would be warned about nothing.
+///
+/// The parse is deliberately eager and duplicated with
+/// [`configured_header_key`]'s lazy one. Without it a malformed key would
+/// first surface on whichever request happened to write a registration,
+/// long after the operator who set it stopped watching; with it, the
+/// process refuses to start. [`configured_header_key`] remains the runtime
+/// authority — see its doc for why the two cannot disagree in a real
+/// process.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+fn check_header_encryption(env: &HashMap<String, String>) -> anyhow::Result<()> {
+    match header_key_from(env).map_err(|error| anyhow::anyhow!("{error}"))? {
+        Some(_) => Ok(()),
+        None => {
+            tracing::warn!(
+                "{HEADER_KEY_ENV} is not set: MCP registration headers — the outbound \
+                 Authorization a tenant's own MCP server is dialled with — are stored as \
+                 cleartext JSON. Deregistration keeps them too, in a tombstone the expiry \
+                 sweep never removes. Set it to 32 base64 bytes (`openssl rand -base64 32`) \
+                 to encrypt rows written from then on; rows already written stay readable \
+                 either way"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// No registration backend is compiled in, so [`connect_store`] will refuse
+/// the configuration a moment later regardless — there is no store, nothing
+/// at rest, and nothing to warn about.
+#[cfg(not(any(feature = "registrations-sqlite", feature = "registrations-postgres")))]
+fn check_header_encryption(_env: &std::collections::HashMap<String, String>) -> anyhow::Result<()> {
+    Ok(())
+}
+
 /// Reads `SYNAPSE_REGISTRY_BACKEND`/`SYNAPSE_REGISTRY_DSN` directly from the
 /// process environment and connects the named backend — `main.rs`'s call
 /// site, added by Task 7 (see this module's own doc for why this reads raw
@@ -491,6 +882,7 @@ pub async fn connect_store_from_env(
         None => Ok(None),
         Some(backend_raw) => {
             let backend = RegistryBackend::from_env_value(backend_raw)?;
+            check_header_encryption(env)?;
             let dsn = non_empty("SYNAPSE_REGISTRY_DSN")
                 .ok_or_else(|| {
                     anyhow::anyhow!(
@@ -587,6 +979,229 @@ mod tests {
                     "an unrecognised visibility {raw:?} must fail closed to masking"
                 );
             });
+    }
+
+    /// A distinct 32-byte key per `byte`, built the way a deployment's is:
+    /// through [`header_key_from`] over a constructed environment map, so
+    /// every test below exercises the real base64 parse rather than a
+    /// hand-assembled `HeaderKey` the production path never produces.
+    fn key_of(byte: u8) -> HeaderKey {
+        let env = HashMap::from([(
+            HEADER_KEY_ENV.to_string(),
+            B64.encode([byte; HEADER_KEY_LEN]),
+        )]);
+        header_key_from(&env)
+            .expect("32 base64-encoded bytes must parse as a key")
+            .expect("a non-empty value must yield a key")
+    }
+
+    /// The backward-compatibility guarantee that makes this shippable: a
+    /// column written before encryption existed — the bare JSON object —
+    /// still reads, **with a key configured**, and reads identically with
+    /// none. A deployment adopts encryption by setting the key, with no
+    /// migration.
+    #[test]
+    fn a_plaintext_column_written_before_encryption_still_reads() {
+        let legacy = r#"{"authorization":"Bearer legacy-token"}"#;
+        let expected = HashMap::from([(
+            "authorization".to_string(),
+            "Bearer legacy-token".to_string(),
+        )]);
+
+        assert_eq!(
+            headers_from_column_with(Some(&key_of(0xA1)), legacy).expect(
+                "a row written before encryption must keep reading once a key is configured"
+            ),
+            expected,
+            "a plaintext column must decode to its own contents, key or no key"
+        );
+        assert_eq!(
+            headers_from_column_with(None, legacy)
+                .expect("and must read unchanged with no key at all"),
+            expected
+        );
+    }
+
+    /// An encrypted column round-trips, and the stored text gives up
+    /// nothing: not a header name, not a value, and not even the shape of a
+    /// JSON object. The per-write nonce is asserted too — two writes of the
+    /// same map must not produce the same column, or equal credentials
+    /// would be recognisable as equal ciphertext across rows.
+    #[test]
+    fn an_encrypted_column_round_trips_and_is_not_readable_as_plaintext() {
+        let key = key_of(0xB2);
+        let headers = HashMap::from([
+            ("authorization".to_string(), "Bearer hunter2".to_string()),
+            ("x-tenant-key".to_string(), "sekrit-value".to_string()),
+        ]);
+
+        let column = headers_to_column_with(Some(&key), &headers).expect("encrypting must succeed");
+
+        assert!(
+            column.starts_with(HEADER_FORM_V1),
+            "an encrypted column must carry the form marker: {column}"
+        );
+        ["authorization", "hunter2", "x-tenant-key", "sekrit-value"]
+            .iter()
+            .for_each(|secret| {
+                assert!(
+                    !column.contains(secret),
+                    "the stored column must not contain {secret:?}"
+                );
+            });
+        assert!(
+            serde_json::from_str::<HashMap<String, String>>(&column).is_err(),
+            "an encrypted column must not parse as the plaintext JSON object it replaces"
+        );
+        assert_eq!(
+            headers_from_column_with(Some(&key), &column).expect("decrypting must succeed"),
+            headers,
+            "the same key must recover exactly what was written"
+        );
+        assert_ne!(
+            column,
+            headers_to_column_with(Some(&key), &headers).expect("encrypting must succeed"),
+            "the nonce is generated per write, so two writes of one map must differ"
+        );
+    }
+
+    /// Decrypting under the wrong key is an error that names the
+    /// configuration an operator can act on — and nothing else. Never a
+    /// partial map, never an empty one, and never any part of the
+    /// ciphertext, the plaintext or the key.
+    ///
+    /// The no-key case is here too: a `v1:` column read by a process that
+    /// lost its key must say so, not fall through to parsing ciphertext as
+    /// JSON.
+    #[test]
+    fn a_row_written_under_a_different_key_fails_clearly_rather_than_corrupting() {
+        let headers = HashMap::from([(
+            "authorization".to_string(),
+            "Bearer only-under-key-a".to_string(),
+        )]);
+        let column = headers_to_column_with(Some(&key_of(0x01)), &headers)
+            .expect("encrypting under key A must succeed");
+        let payload = column
+            .strip_prefix(HEADER_FORM_V1)
+            .expect("an encrypted column carries the form marker");
+
+        [
+            headers_from_column_with(Some(&key_of(0x02)), &column)
+                .expect_err("decrypting under key B must fail, not return a partial map"),
+            headers_from_column_with(None, &column)
+                .expect_err("a v1 column with no key configured must fail, not parse as JSON"),
+        ]
+        .iter()
+        .for_each(|error| {
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains(HEADER_KEY_ENV),
+                "the failure must name the variable an operator sets: {rendered}"
+            );
+            ["only-under-key-a", "authorization", payload]
+                .iter()
+                .for_each(|secret| {
+                    assert!(
+                        !rendered.contains(secret),
+                        "a decrypt failure must not quote {secret:?}: {rendered}"
+                    );
+                });
+        });
+    }
+
+    /// A configured key this build cannot use is an error, never a silent
+    /// fall back to writing cleartext — an operator who set it asked for
+    /// encryption. Unset, empty and whitespace stay the zero-change
+    /// default. No arm quotes the configured value.
+    #[test]
+    fn a_malformed_encryption_key_is_rejected_rather_than_ignored() {
+        [
+            "not base64 at all!!".to_string(),
+            B64.encode([7u8; 16]),
+            B64.encode([7u8; 64]),
+        ]
+        .iter()
+        .for_each(|raw| {
+            let env = HashMap::from([(HEADER_KEY_ENV.to_string(), raw.clone())]);
+            let rendered = header_key_from(&env)
+                .map(|key| format!("{key:?}"))
+                .expect_err("a key this build cannot use must not resolve to Ok")
+                .to_string();
+            assert!(
+                rendered.contains(HEADER_KEY_ENV),
+                "the failure must name the variable: {rendered}"
+            );
+            assert!(
+                !rendered.contains(raw.as_str()),
+                "the failure must not quote the configured key material: {rendered}"
+            );
+        });
+
+        ["", "   "].iter().for_each(|blank| {
+            let env = HashMap::from([(HEADER_KEY_ENV.to_string(), blank.to_string())]);
+            assert!(
+                header_key_from(&env)
+                    .expect("a blank value is the unconfigured default, not an error")
+                    .is_none(),
+                "{blank:?} must mean no key, exactly as an absent variable does"
+            );
+        });
+        assert!(header_key_from(&HashMap::new())
+            .expect("an absent variable is the zero-change default")
+            .is_none());
+    }
+
+    /// `HeaderKey`'s hand-written `Debug` keeps key material out of any
+    /// `{:?}`, the same rule `ScopedRegistration`'s redacting impl follows
+    /// for the credentials this key protects.
+    #[test]
+    fn a_key_never_renders_its_bytes_in_debug() {
+        let rendered = format!("{:?}", key_of(0x7F));
+        assert_eq!(rendered, "HeaderKey([REDACTED])");
+        assert!(
+            !rendered.contains("127") && !rendered.contains("7f"),
+            "no byte of the key may appear: {rendered}"
+        );
+    }
+
+    /// Boot refuses a key it cannot use and merely warns about an absent
+    /// one — the opt-in rule: requiring the key would break every existing
+    /// deployment on upgrade.
+    #[test]
+    fn boot_rejects_a_malformed_key_and_accepts_an_absent_one() {
+        let with = |raw: &str| HashMap::from([(HEADER_KEY_ENV.to_string(), raw.to_string())]);
+
+        assert!(
+            check_header_encryption(&with("not-a-key!")).is_err(),
+            "a malformed key must fail boot rather than surface on a later write"
+        );
+        assert!(
+            check_header_encryption(&with(&B64.encode([3u8; HEADER_KEY_LEN]))).is_ok(),
+            "a usable key must boot"
+        );
+        assert!(
+            check_header_encryption(&HashMap::new()).is_ok(),
+            "an absent key must boot — it is the zero-change default, warned about, not refused"
+        );
+    }
+
+    /// And that refusal is actually wired into the boot path, not merely
+    /// available to it: `connect_store_from_env` must reject a malformed
+    /// key for a configured backend before it ever connects.
+    #[tokio::test]
+    async fn connect_store_from_env_refuses_a_malformed_encryption_key() {
+        let env = std::collections::HashMap::from([
+            ("SYNAPSE_REGISTRY_BACKEND".to_string(), "sqlite".to_string()),
+            (
+                "SYNAPSE_REGISTRY_DSN".to_string(),
+                "sqlite::memory:".to_string(),
+            ),
+            (HEADER_KEY_ENV.to_string(), "not-a-key!".to_string()),
+        ]);
+        assert!(
+            connect_store_from_env(&env).await.is_err(),
+            "a backend must not connect against a key this build cannot use"
+        );
     }
 
     /// `connect_store` actually connects the sqlite arm end to end, not

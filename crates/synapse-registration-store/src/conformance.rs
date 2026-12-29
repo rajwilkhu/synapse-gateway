@@ -73,6 +73,16 @@
 //! `Disabled` row alongside its expired-tombstone one, since both visibilities
 //! mask their parent scope and so share the same exemption from the sweep.
 //!
+//! A sixteenth case, `a_header_map_with_awkward_names_and_values_round_trips`,
+//! came with at-rest encryption of the `headers` column: a backend may now
+//! store that one column in a form of its own choosing (`synapse-gateway`'s two
+//! durable backends write a `v1:`-prefixed AES-256-GCM value when
+//! `SYNAPSE_REGISTRY_ENCRYPTION_KEY` is set, and the bare JSON object when it
+//! is not), and every case above writes a single header with an unremarkable
+//! ASCII name and value — which cannot tell a faithful encoding from one that
+//! merely survives easy input. See that case for which entry is load-bearing
+//! and why.
+//!
 //! `concurrent_upserts_of_one_scope_yield_one_row_and_one_winner` uses a
 //! `tokio::sync::Barrier` to line every racer up at the same starting line and
 //! `tokio::spawn` to put them on the runtime's task scheduler. It only proves what
@@ -1330,6 +1340,84 @@ pub async fn an_absent_policy_and_an_empty_headers_map_round_trip(
     );
 }
 
+/// A `headers` map round-trips **whatever form the backend stores it in**,
+/// including entries chosen to break a careless encoding.
+///
+/// This exists because a backend is free to transform this one column —
+/// `synapse-gateway`'s two durable backends encrypt it at rest when
+/// `SYNAPSE_REGISTRY_ENCRYPTION_KEY` is configured, writing a
+/// `v1:`-prefixed value instead of the JSON object they otherwise write —
+/// and every other case in this suite writes one header with an
+/// unremarkable ASCII name and value, so none of them could tell a faithful
+/// encoding from one that happened to survive easy input.
+///
+/// The load-bearing entry is the value that reads `v1:…` itself: a form
+/// marker belongs to how the *column* was written and must never be
+/// inferred from anything inside a header value. A backend that sniffed for
+/// its marker anywhere in the column rather than at its start would pass
+/// every case above and fail here. The rest cover what any column encoding
+/// can get wrong: an empty value (distinct from an absent entry), non-ASCII
+/// bytes, JSON's own metacharacters, and a value long enough that a
+/// fixed-width column or a truncating encode would show.
+pub async fn a_header_map_with_awkward_names_and_values_round_trips(
+    store: Arc<dyn RegistrationStore>,
+) {
+    let scope = McpScope::tenant("conformance-awkward-headers-tenant");
+    let headers = HashMap::from([
+        (
+            "Authorization".to_string(),
+            "Bearer v1:looks-like-a-form-marker".to_string(),
+        ),
+        ("X-Empty-Value".to_string(), String::new()),
+        ("X-Unicode".to_string(), "ünïcøde-ペイロード".to_string()),
+        (
+            "X-Metacharacters".to_string(),
+            "a \"quoted\" value, a \\ backslash and a \n newline".to_string(),
+        ),
+        ("X-Long".to_string(), "t".repeat(4096)),
+    ]);
+    let reg = ScopedRegistration {
+        scope: scope.clone(),
+        name: "awkward-headers-server".to_string(),
+        url: "https://awkward-headers.internal/mcp".to_string(),
+        policy: Some("strict-tools".to_string()),
+        headers: headers.clone(),
+        visibility: Visibility::Visible,
+        source: RegistrationSource::Runtime,
+        expires_at: None,
+    };
+    store
+        .upsert(&reg)
+        .await
+        .expect("upsert with awkward header names and values");
+
+    let fetched = store
+        .get(&scope, "awkward-headers-server")
+        .await
+        .expect("get")
+        .expect("row must exist after upsert");
+
+    // Compared key by key, and by count, rather than only as whole maps, so
+    // a failure names which entry the encoding mangled instead of printing
+    // two redacted maps that cannot be told apart (`ScopedRegistration`'s
+    // `Debug` renders every value as `[REDACTED]`).
+    headers.iter().for_each(|(name, value)| {
+        assert_eq!(
+            fetched.headers.get(name),
+            Some(value),
+            "header {name:?} must round-trip through whatever form the backend stores \
+             (length {} in, {:?} out)",
+            value.len(),
+            fetched.headers.get(name).map(String::len)
+        );
+    });
+    assert_eq!(
+        fetched.headers.len(),
+        headers.len(),
+        "the stored map must hold exactly the entries written, no more"
+    );
+}
+
 /// Runs every conformance case against `store` in turn. Requires a
 /// multi-threaded async runtime to call into (see the module doc above) for
 /// the concurrent case to actually prove what it claims.
@@ -1348,6 +1436,7 @@ pub async fn run_conformance_suite(store: Arc<dyn RegistrationStore>) {
     upsert_rejects_an_empty_string_tenant_or_workspace_component(Arc::clone(&store)).await;
     list_all_returns_every_row_at_every_scope(Arc::clone(&store)).await;
     an_absent_policy_and_an_empty_headers_map_round_trip(Arc::clone(&store)).await;
+    a_header_map_with_awkward_names_and_values_round_trips(Arc::clone(&store)).await;
     // Last, deliberately: this is the only case that calls `delete_expired`
     // besides `delete_expired_removes_only_rows_past_now`, and the suite
     // shares one store across every case — running it at the end keeps its

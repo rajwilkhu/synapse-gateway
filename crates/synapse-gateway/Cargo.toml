@@ -44,6 +44,11 @@ futures = { workspace = true }
 async-trait = "0.1"
 bytes = { workspace = true }
 base64 = "0.22"
+# At-rest encryption of a registration's outbound `headers` column — see
+# `registry::headers_to_column`. Optional, and pulled in by both
+# `registrations-*` features (nothing else uses it), so a build with no
+# registration backend carries neither the crate nor its `aes` dependency.
+aes-gcm = { version = "0.10", optional = true }
 sha2 = "0.10"
 llm-guard = "0.2"
 tap = "1"
@@ -84,9 +89,15 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 
 [features]
-# `registrations-sqlite` is default for the same reason `ledger-sqlite` is,
-# and at no cost: both expand to exactly `["dep:sqlx", "sqlx/sqlite"]`, so
-# enabling it adds no dependency that a default build did not already carry.
+# `registrations-sqlite` is default for the same reason `ledger-sqlite` is.
+# It is no longer free, though: it expanded to exactly `["dep:sqlx",
+# "sqlx/sqlite"]` — every part of which a default build already carried via
+# `ledger-sqlite` — until at-rest header encryption added `dep:aes-gcm`, which
+# nothing else in this crate pulls in. A default build therefore now compiles
+# `aes-gcm` (and `aes`) where it previously compiled nothing extra for this
+# feature. Keeping the feature default-on is still the right trade for the
+# reason below, but the old "at no cost" claim is retired rather than quietly
+# left standing.
 # Without it, `SYNAPSE_REGISTRY_BACKEND=sqlite` fails at boot with "requested
 # but this binary was not compiled with the registrations-sqlite feature",
 # which makes the durable registration store unreachable by configuration
@@ -115,7 +126,7 @@ ledger-sqlite = ["dep:sqlx", "sqlx/sqlite"]
 ledger-postgres = ["dep:sqlx", "sqlx/postgres"]
 tasks-sqlite = ["dep:sqlx", "sqlx/sqlite"]
 tasks-postgres = ["dep:sqlx", "sqlx/postgres"]
-registrations-sqlite = ["dep:sqlx", "sqlx/sqlite"]
-registrations-postgres = ["dep:sqlx", "sqlx/postgres"]
+registrations-sqlite = ["dep:sqlx", "sqlx/sqlite", "dep:aes-gcm"]
+registrations-postgres = ["dep:sqlx", "sqlx/postgres", "dep:aes-gcm"]
 ledger-pubsub = ["dep:google-cloud-pubsub", "dep:google-cloud-googleapis"]
 ledger-sns = ["dep:aws-sdk-sns", "dep:aws-config"]

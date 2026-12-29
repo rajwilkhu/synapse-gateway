@@ -22,7 +22,11 @@
 //! version table to catch. The one-time cost is that every value this
 //! backend binds or reads is a `&str`/`String`, including `expires_at`:
 //! `to_text`/`parse_ts` below are the same RFC3339-round-trip pair
-//! `sqlite.rs` uses, not `sqlx`'s native `TIMESTAMPTZ` binding. That gives
+//! `sqlite.rs` uses, not `sqlx`'s native `TIMESTAMPTZ` binding
+//! (`headers_to_column`/`headers_from_column` are shared with it for the
+//! same reason, and for a sharper one: a backend that encrypted that column
+//! while the other did not would write a table neither could fully read).
+//! That gives
 //! up a native timestamp type's binary compactness and type-checked
 //! comparisons; it does not give up correctness, since both sides of every
 //! comparison (`expires_at <= $1` in `delete_expired`) go through the same
@@ -75,9 +79,10 @@ use synapse_registration_store::{
 };
 
 use super::{
-    col_to_scope_part, db_err, list_all_fetch_limit, parse_ts, scope_part_to_col,
-    skip_undecodable_row, source_from_str, source_to_str, sweepable_visibilities, to_text,
-    visibility_from_str, visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
+    col_to_scope_part, db_err, headers_error_for_row, headers_from_column, headers_to_column,
+    list_all_fetch_limit, parse_ts, scope_part_to_col, skip_undecodable_row, source_from_str,
+    source_to_str, sweepable_visibilities, to_text, visibility_from_str, visibility_to_str,
+    warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
 };
 
 /// `sqlite.rs`'s `row_identity`, for `PgRow` — see its doc.
@@ -107,8 +112,11 @@ fn row_to_registration(row: &PgRow) -> Result<ScopedRegistration, RegistrationSt
         name: row.try_get("name").map_err(db_err)?,
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
-        headers: serde_json::from_str(&headers_col)
-            .map_err(|e| RegistrationStoreError::Backend(format!("parse headers: {e}")))?,
+        // See `sqlite.rs`'s identical call: one shared seam decodes both
+        // stored forms, and a failure names the row and nothing of the
+        // column.
+        headers: headers_from_column(&headers_col)
+            .map_err(|e| headers_error_for_row(&row_identity(row), e))?,
         visibility: visibility_from_str(&visibility_col),
         source: source_from_str(&source_col)?,
         expires_at: expires_at_col.map(|s| parse_ts(&s)).transpose()?,
@@ -158,8 +166,10 @@ impl RegistrationStore for PostgresRegistrationStore {
         // insufficient.
         reg.scope.validate()?;
 
-        let headers = serde_json::to_string(&reg.headers)
-            .map_err(|e| RegistrationStoreError::Backend(format!("serialize headers: {e}")))?;
+        // The same shared write-side seam `sqlite.rs` uses — see
+        // `headers_to_column`; two backends encoding this column
+        // differently would write a table neither could fully read.
+        let headers = headers_to_column(&reg.headers)?;
 
         sqlx::query(
             "INSERT INTO mcp_registrations \
