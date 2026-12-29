@@ -61,6 +61,17 @@
 //! implementation that could drift laxer than the one `register_scoped`
 //! itself applies.
 //!
+//! On top of those, and **only on this surface**, a tenant-facing host
+//! policy ([`tenant_facing_host_policy`]) requires `https` and a publicly
+//! routable DNS name. That is strictly *stricter* than the shared
+//! validators, never laxer, so the invariant above still holds: everything
+//! `register_scoped` would refuse is still refused here, plus more. It
+//! cannot live in `validate_upstream_url` itself because every operator
+//! path shares that function and fleet seeds legitimately name
+//! `http://erp-mcp.internal:8080/mcp`. See that function's doc for why an
+//! unrestricted tenant-supplied host is an SSRF against the gateway's own
+//! network position.
+//!
 //! **No `ExtensionSurface::Mcp` evaluation here, deliberately.**
 //! `list_mcp_servers` runs one and then re-derives its tenant from the
 //! `RequestCtx` the extension hands back (`ExtensionVerdict::Allow(updated_ctx)`).
@@ -223,6 +234,66 @@ fn is_reserved_server_name(name: &str) -> bool {
     name == "servers"
 }
 
+/// Host suffixes a tenant-registered upstream may never name, matched
+/// against the lowercased host. `localhost` is checked separately, as a
+/// whole host rather than a suffix.
+const NON_PUBLIC_HOST_SUFFIXES: [&str; 4] = [".local", ".internal", ".svc", ".localhost"];
+
+/// The tenant-facing URL policy, applied **on top of**
+/// `validate_upstream_url` and **only** on this surface.
+///
+/// `validate_upstream_url` deliberately accepts `http://` and any host,
+/// because operator fleet seeds and CRDs legitimately point at
+/// `http://erp-mcp.internal:8080/mcp` inside the cluster — and every
+/// operator path shares that validator. A tenant-supplied URL is a
+/// different thing: the gateway dials it from the gateway's own network
+/// position with the gateway's identity headers injected, so an
+/// unrestricted host lets a tenant reach cloud metadata
+/// (`http://169.254.169.254/…`) or in-cluster services
+/// (`*.svc.cluster.local`) that the tenant could never reach itself. The
+/// restriction therefore lives here, at the one route that accepts a
+/// tenant's URL, rather than in the shared validator.
+///
+/// Two rules, matching the policy the marketplace's own `validateMcpServer`
+/// has enforced since BYO-MCP shipped:
+///
+/// - **`https` only.** A customer MCP server is on the public internet;
+///   plaintext would put its credential on the wire.
+/// - **A DNS name, not an IP literal, and not a non-public suffix.** An IP
+///   literal is refused outright rather than range-checked: the ranges worth
+///   blocking (loopback, link-local, RFC1918, CGNAT, IPv6 ULA and
+///   IPv4-mapped forms) are numerous and easy to get subtly wrong, while a
+///   legitimate customer server has a name.
+///
+/// **Known residual risk, deliberately not closed here:** this is a
+/// parse-time check, so a public DNS name that resolves to a private address
+/// still passes (DNS rebinding). Closing that needs enforcement at
+/// resolution time in the dialler, which is not this route's code. The
+/// marketplace's equivalent check has the same gap, so this is parity, not a
+/// regression.
+fn tenant_facing_host_policy(canonical_url: &str) -> Result<(), String> {
+    url::Url::parse(canonical_url)
+        .map_err(|e| format!("invalid upstream url: {e}"))
+        .and_then(|parsed| match parsed.scheme() {
+            "https" => match parsed.host() {
+                Some(url::Host::Domain(domain)) => Ok(domain.to_ascii_lowercase()),
+                Some(_) => Err("upstream url must name a DNS host, not an IP address".to_string()),
+                None => Err("upstream url must have a non-empty host".to_string()),
+            },
+            _ => Err("upstream url must use https on a tenant-registered server".to_string()),
+        })
+        .and_then(|host| {
+            match host == "localhost"
+                || NON_PUBLIC_HOST_SUFFIXES
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix))
+            {
+                true => Err(format!("upstream host {host:?} is not publicly routable")),
+                false => Ok(()),
+            }
+        })
+}
+
 /// Validate `req` with `synapse_mcp::registry`'s own validators and return
 /// the canonical upstream URL `validate_upstream_url` produced. The error is
 /// a human-readable reason safe to return to the caller: these validators
@@ -238,6 +309,7 @@ fn validated_upstream_url(req: &RegisterRequest) -> Result<String, String> {
                 .map_or(Ok(()), Err)
         })
         .and_then(|()| validate_upstream_url(&req.url).map_err(|e| e.to_string()))
+        .and_then(|url| tenant_facing_host_policy(&url).map(|()| url))
         .and_then(|url| {
             validate_outbound_headers(&req.headers)
                 .map(|()| url)
@@ -586,7 +658,7 @@ mod tests {
     fn register_request_debug_redacts_header_values() {
         let req = RegisterRequest {
             name: "crm".to_string(),
-            url: "https://crm.internal/mcp".to_string(),
+            url: "https://crm.example.com/mcp".to_string(),
             ttl_seconds: None,
             policy: None,
             headers: HashMap::from([("authorization".to_string(), "Bearer hunter2".to_string())]),
@@ -603,7 +675,7 @@ mod tests {
         // `RegisterRequest` at all, so there is nothing to ignore.
         let req: RegisterRequest = serde_json::from_value(json!({
             "name": "crm",
-            "url": "https://crm.internal/mcp",
+            "url": "https://crm.example.com/mcp",
             "tenant": "other",
             "scope": { "tenant": "other" },
         }))
@@ -615,14 +687,14 @@ mod tests {
     fn validation_is_delegated_to_the_registry_validators() {
         let base = RegisterRequest {
             name: "crm".to_string(),
-            url: "https://crm.internal/mcp".to_string(),
+            url: "https://crm.example.com/mcp".to_string(),
             ttl_seconds: None,
             policy: None,
             headers: HashMap::new(),
         };
         assert_eq!(
             validated_upstream_url(&base),
-            Ok("https://crm.internal/mcp".to_string())
+            Ok("https://crm.example.com/mcp".to_string())
         );
         assert!(validated_upstream_url(&RegisterRequest {
             name: "..".to_string(),
@@ -630,7 +702,7 @@ mod tests {
         })
         .is_err());
         assert!(validated_upstream_url(&RegisterRequest {
-            url: "ftp://crm.internal/mcp".to_string(),
+            url: "ftp://crm.example.com/mcp".to_string(),
             ..base.clone()
         })
         .is_err());
@@ -647,6 +719,69 @@ mod tests {
             ..base
         })
         .is_err());
+    }
+
+    /// The tenant-facing host policy, exercised with the literal strings an
+    /// SSRF attempt would use. `validate_upstream_url` accepts every one of
+    /// these — deliberately, for operator seeds — so each assertion here is
+    /// load-bearing on `tenant_facing_host_policy` alone, and each is
+    /// paired with the registry validator's acceptance to prove the two
+    /// disagree exactly where they are meant to.
+    #[test]
+    fn the_tenant_facing_policy_refuses_ssrf_shaped_upstreams() {
+        let refused = [
+            // Cloud instance metadata, the sharpest edge: reachable from the
+            // gateway's network position and from nowhere a tenant sits.
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/mcp",
+            // Loopback and private ranges, as IP literals.
+            "https://127.0.0.1/mcp",
+            "https://10.0.0.5/mcp",
+            "https://192.168.1.10/mcp",
+            "https://[::1]/mcp",
+            // In-cluster service discovery by name.
+            "https://kubernetes.default.svc/mcp",
+            "https://erp-mcp.internal/mcp",
+            "https://db.local/mcp",
+            "https://localhost/mcp",
+            "https://api.localhost/mcp",
+            // Plaintext to an otherwise fine public host: the credential
+            // would travel in the clear.
+            "http://mcp.example.com/mcp",
+        ];
+
+        refused.iter().for_each(|url| {
+            assert!(
+                validate_upstream_url(url).is_ok(),
+                "precondition: the shared validator is expected to accept {url:?}, \
+                 so this case only proves anything if it does"
+            );
+            assert!(
+                tenant_facing_host_policy(url).is_err(),
+                "tenant-facing policy must refuse {url:?}"
+            );
+        });
+
+        // Case-insensitivity: the suffix check lowercases first, so an
+        // uppercased host cannot slip past it.
+        assert!(tenant_facing_host_policy("https://ERP-MCP.INTERNAL/mcp").is_err());
+
+        // What a real customer server looks like, including a port and a
+        // host that merely *contains* a blocked suffix without ending in it.
+        [
+            "https://mcp.example.com/mcp",
+            "https://mcp.example.com:8443/mcp",
+            "https://internal.example.com/mcp",
+            "https://svc.example.com/mcp",
+        ]
+        .iter()
+        .for_each(|url| {
+            assert_eq!(
+                tenant_facing_host_policy(url),
+                Ok(()),
+                "tenant-facing policy must accept {url:?}"
+            );
+        });
     }
 
     #[test]

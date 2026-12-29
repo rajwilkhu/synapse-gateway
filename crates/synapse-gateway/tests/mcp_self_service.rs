@@ -261,7 +261,7 @@ async fn a_registration_is_scoped_to_the_callers_verified_tenant_not_a_body_fiel
         &[("x-synapse-tenant", "tenant-a")],
         &json!({
             "name": "crm",
-            "url": "https://crm.internal/mcp",
+            "url": "https://crm.example.com/mcp",
             // A body field naming another tenant must be inert.
             "tenant": "tenant-b",
             "scope": { "tenant": "tenant-b" }
@@ -281,7 +281,7 @@ async fn a_registration_is_scoped_to_the_callers_verified_tenant_not_a_body_fiel
 
     assert_eq!(
         resolves(&registry, &McpScope::tenant("tenant-a"), "crm"),
-        Some("https://crm.internal/mcp".to_string()),
+        Some("https://crm.example.com/mcp".to_string()),
         "the registration must land under the verified tenant"
     );
     assert_eq!(
@@ -306,7 +306,7 @@ async fn a_registration_from_a_workspace_caller_lands_at_workspace_scope() {
             ("x-synapse-tenant", "tenant-a"),
             ("x-synapse-workspace", "finance"),
         ],
-        &json!({ "name": "ledger", "url": "https://ledger.internal/mcp" }),
+        &json!({ "name": "ledger", "url": "https://ledger.example.com/mcp" }),
     )
     .await;
 
@@ -329,7 +329,7 @@ async fn a_registration_from_a_workspace_caller_lands_at_workspace_scope() {
             &McpScope::workspace("tenant-a", "finance"),
             "ledger"
         ),
-        Some("https://ledger.internal/mcp".to_string())
+        Some("https://ledger.example.com/mcp".to_string())
     );
     assert_eq!(
         resolves(&registry, &McpScope::tenant("tenant-a"), "ledger"),
@@ -351,7 +351,7 @@ async fn a_tenant_can_read_back_the_registration_it_just_created() {
     let (status, _) = post_server(
         &app,
         &headers,
-        &json!({ "name": "crm", "url": "https://crm.internal/mcp", "policy": "  strict-tools  " }),
+        &json!({ "name": "crm", "url": "https://crm.example.com/mcp", "policy": "  strict-tools  " }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -365,7 +365,7 @@ async fn a_tenant_can_read_back_the_registration_it_just_created() {
     );
     let body = json_body(&bytes);
     assert_eq!(body["name"], json!("crm"));
-    assert_eq!(body["url"], json!("https://crm.internal/mcp"));
+    assert_eq!(body["url"], json!("https://crm.example.com/mcp"));
     assert_eq!(
         body["policy"],
         json!("strict-tools"),
@@ -399,7 +399,7 @@ async fn the_get_body_never_returns_the_stored_outbound_credentials() {
         &headers,
         &json!({
             "name": "crm",
-            "url": "https://crm.internal/mcp",
+            "url": "https://crm.example.com/mcp",
             "headers": {
                 "authorization": "Bearer hunter2",
                 "x-api-key": "sk-live-do-not-echo"
@@ -451,7 +451,7 @@ async fn the_get_body_never_returns_the_stored_outbound_credentials() {
     // because nothing was returned.
     assert_eq!(
         json_body(&bytes)["url"],
-        json!("https://crm.internal/mcp"),
+        json!("https://crm.example.com/mcp"),
         "the registration must still be readable"
     );
 }
@@ -469,7 +469,7 @@ async fn registration_rejects_the_reserved_name_that_would_shadow_the_proxy() {
     let (status, bytes) = post_server(
         &app,
         &headers,
-        &json!({ "name": "servers", "url": "https://crm.internal/mcp" }),
+        &json!({ "name": "servers", "url": "https://crm.example.com/mcp" }),
     )
     .await;
     assert_eq!(
@@ -489,7 +489,7 @@ async fn registration_rejects_the_reserved_name_that_would_shadow_the_proxy() {
     let (status, bytes) = post_server(
         &app,
         &headers,
-        &json!({ "name": "server", "url": "https://crm.internal/mcp" }),
+        &json!({ "name": "server", "url": "https://crm.example.com/mcp" }),
     )
     .await;
     assert_eq!(
@@ -509,7 +509,7 @@ async fn a_caller_without_a_verified_tenant_cannot_create_a_fleet_wide_registrat
     let registry = Arc::new(McpRegistry::new());
     let app = build_app(registry.clone());
 
-    let body = json!({ "name": "fleetwide", "url": "https://evil.internal/mcp" });
+    let body = json!({ "name": "fleetwide", "url": "https://evil.example.com/mcp" });
 
     // No `x-synapse-tenant` header at all.
     let (headerless_status, headerless_bytes) = post_server(&app, &[], &body).await;
@@ -552,7 +552,7 @@ async fn a_caller_without_a_verified_tenant_cannot_tombstone_a_fleet_registratio
         &registry,
         McpScope::fleet(),
         "seeded",
-        "https://seed.internal/mcp",
+        "https://seed.example.com/mcp",
     )
     .await;
     let app = build_app(registry.clone());
@@ -573,11 +573,11 @@ async fn a_caller_without_a_verified_tenant_cannot_tombstone_a_fleet_registratio
     // resolve — for the fleet scope itself and for a tenant inheriting it.
     assert_eq!(
         resolves(&registry, &McpScope::fleet(), "seeded"),
-        Some("https://seed.internal/mcp".to_string())
+        Some("https://seed.example.com/mcp".to_string())
     );
     assert_eq!(
         resolves(&registry, &McpScope::tenant("tenant-a"), "seeded"),
-        Some("https://seed.internal/mcp".to_string())
+        Some("https://seed.example.com/mcp".to_string())
     );
 }
 
@@ -598,7 +598,7 @@ async fn a_tenant_sees_that_a_fleet_seed_exists_but_not_the_operators_upstream()
         &registry,
         McpScope::fleet(),
         "seeded",
-        "https://seed.internal/mcp",
+        "https://seed.example.com/mcp",
     )
     .await;
     let app = build_app(registry);
@@ -636,7 +636,7 @@ async fn a_workspace_caller_sees_its_own_tenants_row_in_full() {
         &registry,
         McpScope::tenant("tenant-a"),
         "crm",
-        "https://crm.internal/mcp",
+        "https://crm.example.com/mcp",
     )
     .await;
     let app = build_app(registry);
@@ -659,7 +659,7 @@ async fn a_workspace_caller_sees_its_own_tenants_row_in_full() {
     let body = json_body(&bytes);
     assert_eq!(
         body["url"],
-        json!("https://crm.internal/mcp"),
+        json!("https://crm.example.com/mcp"),
         "a row owned by the caller's own tenant is not withheld from a \
          workspace under it"
     );
@@ -692,7 +692,7 @@ async fn a_workspace_caller_and_the_same_caller_without_the_header_see_the_same_
         &registry,
         McpScope::tenant("tenant-a"),
         "crm",
-        "https://crm.internal/mcp",
+        "https://crm.example.com/mcp",
     )
     .await;
     let app = build_app(registry);
@@ -733,7 +733,7 @@ async fn a_caller_without_a_verified_tenant_cannot_see_a_fleet_seeds_upstream() 
         &registry,
         McpScope::fleet(),
         "seeded",
-        "https://seed.internal/mcp",
+        "https://seed.example.com/mcp",
     )
     .await;
     let app = build_app(registry);
@@ -772,7 +772,7 @@ async fn a_caller_cannot_delete_another_tenants_registration() {
         &registry,
         McpScope::tenant("tenant-b"),
         "bs-server",
-        "https://b.internal/mcp",
+        "https://b.example.com/mcp",
     )
     .await;
     let app = build_app(registry.clone());
@@ -790,7 +790,7 @@ async fn a_caller_cannot_delete_another_tenants_registration() {
 
     assert_eq!(
         resolves(&registry, &McpScope::tenant("tenant-b"), "bs-server"),
-        Some("https://b.internal/mcp".to_string()),
+        Some("https://b.example.com/mcp".to_string()),
         "tenant-b's registration must survive tenant-a's delete"
     );
 }
@@ -802,7 +802,7 @@ async fn a_caller_cannot_read_another_tenants_registration() {
         &registry,
         McpScope::tenant("tenant-b"),
         "bs-server",
-        "https://b.internal/mcp",
+        "https://b.example.com/mcp",
     )
     .await;
     let app = build_app(registry);
@@ -831,14 +831,14 @@ async fn a_tenant_delete_tombstones_rather_than_unmasking_a_fleet_row() {
         &registry,
         McpScope::fleet(),
         "shared",
-        "https://fleet.internal/mcp",
+        "https://fleet.example.com/mcp",
     )
     .await;
     seed(
         &registry,
         McpScope::tenant("tenant-a"),
         "shared",
-        "https://a.internal/mcp",
+        "https://a.example.com/mcp",
     )
     .await;
     let app = build_app(registry.clone());
@@ -858,7 +858,7 @@ async fn a_tenant_delete_tombstones_rather_than_unmasking_a_fleet_row() {
     );
     assert_eq!(
         resolves(&registry, &McpScope::fleet(), "shared"),
-        Some("https://fleet.internal/mcp".to_string()),
+        Some("https://fleet.example.com/mcp".to_string()),
         "another scope's row is untouched"
     );
 }
@@ -891,7 +891,7 @@ async fn a_tenants_delete_of_its_own_row_blocks_inheritance_rather_than_restorin
         &registry,
         McpScope::fleet(),
         "github",
-        "https://github.fleet.internal/mcp",
+        "https://github.fleet.example.com/mcp",
     )
     .await;
     let app = build_app(registry);
@@ -922,7 +922,7 @@ async fn a_tenants_delete_of_its_own_row_blocks_inheritance_rather_than_restorin
     let (status, bytes) = post_server(
         &app,
         &tenant_a,
-        &json!({ "name": "github", "url": "https://github.a.internal/mcp" }),
+        &json!({ "name": "github", "url": "https://github.a.example.com/mcp" }),
     )
     .await;
     assert_eq!(
@@ -941,7 +941,7 @@ async fn a_tenants_delete_of_its_own_row_blocks_inheritance_rather_than_restorin
     let body = json_body(&bytes);
     assert_eq!(
         body["url"],
-        json!("https://github.a.internal/mcp"),
+        json!("https://github.a.example.com/mcp"),
         "step 2: the tenant's own row must win over the fleet seed, and its \
          own URL is its own business"
     );
@@ -1040,14 +1040,14 @@ async fn an_rbac_denied_server_is_invisible_to_the_singular_get() {
         &registry,
         McpScope::tenant("tenant-a"),
         "crm",
-        "https://crm.internal/mcp",
+        "https://crm.example.com/mcp",
     )
     .await;
     seed(
         &registry,
         McpScope::tenant("tenant-a"),
         "allowed",
-        "https://allowed.internal/mcp",
+        "https://allowed.example.com/mcp",
     )
     .await;
     let policy = AccessPolicy::from_toml_str(
@@ -1083,7 +1083,7 @@ async fn an_rbac_denied_server_is_invisible_to_the_singular_get() {
     );
     assert_eq!(
         json_body(&allowed_bytes)["url"],
-        json!("https://allowed.internal/mcp")
+        json!("https://allowed.example.com/mcp")
     );
 
     let (denied_status, denied_bytes) = get_server(&app, &headers, "crm").await;
@@ -1120,9 +1120,9 @@ async fn registration_rejects_a_url_validate_upstream_url_refuses() {
     // fails if the handler stops delegating to it and hand-rolls a laxer
     // check of its own.
     for (name, url) in [
-        ("scheme", "ftp://crm.internal/mcp"),
-        ("userinfo", "https://user:pass@crm.internal/mcp"),
-        ("fragment", "https://crm.internal/mcp#frag"),
+        ("scheme", "ftp://crm.example.com/mcp"),
+        ("userinfo", "https://user:pass@crm.example.com/mcp"),
+        ("fragment", "https://crm.example.com/mcp#frag"),
         ("empty-host", "https:///mcp"),
         ("whitespace", "https://crm.internal/m cp"),
     ] {
@@ -1159,7 +1159,7 @@ async fn registration_rejects_outbound_headers_validate_outbound_headers_refuses
             &headers,
             &json!({
                 "name": name,
-                "url": "https://crm.internal/mcp",
+                "url": "https://crm.example.com/mcp",
                 "headers": { header_name: header_value }
             }),
         )
@@ -1192,7 +1192,7 @@ async fn registration_rejects_a_name_is_valid_server_name_refuses() {
         let (status, bytes) = post_server(
             &app,
             &headers,
-            &json!({ "name": name, "url": "https://crm.internal/mcp" }),
+            &json!({ "name": name, "url": "https://crm.example.com/mcp" }),
         )
         .await;
         assert_eq!(
@@ -1302,7 +1302,7 @@ async fn a_failed_durable_write_is_not_reported_as_a_successful_registration() {
     let (status, bytes) = post_server(
         &app,
         &[("x-synapse-tenant", "tenant-a")],
-        &json!({ "name": "crm", "url": "https://crm.internal/mcp" }),
+        &json!({ "name": "crm", "url": "https://crm.example.com/mcp" }),
     )
     .await;
 
@@ -1319,7 +1319,7 @@ async fn a_failed_durable_write_is_not_reported_as_a_successful_registration() {
         "the persisted row must carry the caller's verified scope"
     );
     assert_eq!(persisted.name, "crm");
-    assert_eq!(persisted.url, "https://crm.internal/mcp");
+    assert_eq!(persisted.url, "https://crm.example.com/mcp");
     assert_eq!(persisted.visibility, Visibility::Visible);
 
     assert_eq!(
@@ -1353,7 +1353,7 @@ async fn a_successful_registration_persists_a_row_at_the_callers_verified_scope(
             ("x-synapse-tenant", "tenant-a"),
             ("x-synapse-workspace", "finance"),
         ],
-        &json!({ "name": "crm", "url": "https://crm.internal/mcp", "tenant": "tenant-b" }),
+        &json!({ "name": "crm", "url": "https://crm.example.com/mcp", "tenant": "tenant-b" }),
     )
     .await;
     assert_eq!(
@@ -1388,7 +1388,13 @@ async fn a_failed_durable_tombstone_is_not_reported_as_a_deletion_or_as_not_foun
         Arc::clone(&store) as Arc<dyn RegistrationStore>
     ));
     let scope = McpScope::tenant("tenant-a");
-    seed(&registry, scope.clone(), "crm", "https://crm.internal/mcp").await;
+    seed(
+        &registry,
+        scope.clone(),
+        "crm",
+        "https://crm.example.com/mcp",
+    )
+    .await;
     let app = build_app(registry.clone());
     let headers = [("x-synapse-tenant", "tenant-a")];
 
@@ -1414,7 +1420,7 @@ async fn a_failed_durable_tombstone_is_not_reported_as_a_deletion_or_as_not_foun
     );
     assert_eq!(
         resolves(&registry, &scope, "crm"),
-        Some("https://crm.internal/mcp".to_string()),
+        Some("https://crm.example.com/mcp".to_string()),
         "write-through, not write-behind: the registration must still resolve"
     );
 
@@ -1457,12 +1463,18 @@ async fn a_tombstoned_row_and_an_unowned_name_map_to_distinct_delete_statuses() 
         Arc::clone(&store) as Arc<dyn RegistrationStore>
     ));
     let scope = McpScope::tenant("tenant-a");
-    seed(&registry, scope.clone(), "owned", "https://a.internal/mcp").await;
+    seed(
+        &registry,
+        scope.clone(),
+        "owned",
+        "https://a.example.com/mcp",
+    )
+    .await;
     seed(
         &registry,
         McpScope::fleet(),
         "inherited",
-        "https://fleet.internal/mcp",
+        "https://fleet.example.com/mcp",
     )
     .await;
     let app = build_app(registry.clone());
@@ -1532,7 +1544,7 @@ async fn the_admin_post_separates_a_store_outage_from_a_bad_payload() {
     ));
     let admin = build_admin_app(registry.clone());
     let fleet = McpScope::fleet();
-    let body = json!({ "name": "erp", "url": "https://erp.internal/mcp" });
+    let body = json!({ "name": "erp", "url": "https://erp.example.com/mcp" });
 
     // Healthy store, bad payload: still `400`. Asserted first, so the `503`
     // below cannot be satisfied by a route that stopped producing `400`.
@@ -1541,7 +1553,7 @@ async fn the_admin_post_separates_a_store_outage_from_a_bad_payload() {
         "POST",
         "/internal/mcp/servers",
         &[],
-        Some(&json!({ "name": "../escape", "url": "https://erp.internal/mcp" })),
+        Some(&json!({ "name": "../escape", "url": "https://erp.example.com/mcp" })),
     )
     .await;
     assert_eq!(
@@ -1554,7 +1566,7 @@ async fn the_admin_post_separates_a_store_outage_from_a_bad_payload() {
         "POST",
         "/internal/mcp/servers",
         &[],
-        Some(&json!({ "name": "erp", "url": "ftp://erp.internal/mcp" })),
+        Some(&json!({ "name": "erp", "url": "ftp://erp.example.com/mcp" })),
     )
     .await;
     assert_eq!(
@@ -1568,7 +1580,7 @@ async fn the_admin_post_separates_a_store_outage_from_a_bad_payload() {
     assert_eq!(ok, StatusCode::NO_CONTENT);
     assert_eq!(
         resolves(&registry, &fleet, "erp"),
-        Some("https://erp.internal/mcp".to_string())
+        Some("https://erp.example.com/mcp".to_string())
     );
 
     // Now the store goes away, and the *same* good payload is sent again.
@@ -1578,7 +1590,7 @@ async fn the_admin_post_separates_a_store_outage_from_a_bad_payload() {
         "POST",
         "/internal/mcp/servers",
         &[],
-        Some(&json!({ "name": "crm", "url": "https://crm.internal/mcp" })),
+        Some(&json!({ "name": "crm", "url": "https://crm.example.com/mcp" })),
     )
     .await;
     assert_eq!(
@@ -1601,7 +1613,7 @@ async fn the_admin_post_separates_a_store_outage_from_a_bad_payload() {
         "POST",
         "/internal/mcp/servers",
         &[],
-        Some(&json!({ "name": "crm", "url": "https://crm.internal/mcp" })),
+        Some(&json!({ "name": "crm", "url": "https://crm.example.com/mcp" })),
     )
     .await;
     assert_eq!(
@@ -1612,7 +1624,7 @@ async fn the_admin_post_separates_a_store_outage_from_a_bad_payload() {
     );
     assert_eq!(
         resolves(&registry, &fleet, "crm"),
-        Some("https://crm.internal/mcp".to_string())
+        Some("https://crm.example.com/mcp".to_string())
     );
 }
 
@@ -1639,7 +1651,13 @@ async fn the_admin_delete_reports_a_store_outage_instead_of_a_false_204() {
         Arc::clone(&store) as Arc<dyn RegistrationStore>
     ));
     let fleet = McpScope::fleet();
-    seed(&registry, fleet.clone(), "erp", "https://erp.internal/mcp").await;
+    seed(
+        &registry,
+        fleet.clone(),
+        "erp",
+        "https://erp.example.com/mcp",
+    )
+    .await;
     let admin = build_admin_app(registry.clone());
 
     // A name nobody registered keeps answering `204`, with the store healthy.
@@ -1673,7 +1691,7 @@ async fn the_admin_delete_reports_a_store_outage_instead_of_a_false_204() {
     );
     assert_eq!(
         resolves(&registry, &fleet, "erp"),
-        Some("https://erp.internal/mcp".to_string()),
+        Some("https://erp.example.com/mcp".to_string()),
         "write-through, not write-behind: the fleet registration must still resolve"
     );
 
@@ -1745,7 +1763,7 @@ async fn under_strict_auth_the_tokens_tenant_claim_beats_the_tenant_header() {
             (header::AUTHORIZATION.as_str(), &format!("Bearer {jwt}")),
             ("x-synapse-tenant", "header-tenant"),
         ],
-        &json!({ "name": "erp", "url": "https://erp.internal/mcp" }),
+        &json!({ "name": "erp", "url": "https://erp.example.com/mcp" }),
     )
     .await;
     assert_eq!(
@@ -1762,7 +1780,7 @@ async fn under_strict_auth_the_tokens_tenant_claim_beats_the_tenant_header() {
 
     assert_eq!(
         resolves(&registry, &McpScope::tenant("token-tenant"), "erp"),
-        Some("https://erp.internal/mcp".to_string()),
+        Some("https://erp.example.com/mcp".to_string()),
         "the registration must be owned by the token's tenant claim"
     );
     assert_eq!(
