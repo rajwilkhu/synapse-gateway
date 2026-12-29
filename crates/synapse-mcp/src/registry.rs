@@ -823,18 +823,21 @@ impl McpRegistry {
     /// are. A tombstone is never read back out by resolution (its only
     /// effect is to make [`McpRegistry::lookup_scope_level`] stop and
     /// return `None` before it ever inspects expiry), so an `expires_at` on
-    /// one has no consumer in memory — but it is far from harmless once
-    /// persisted: this trait's `delete_expired` and `hydrate`'s own expiry
-    /// filter are blind to `Visibility` (by design — see their own docs),
-    /// so a tombstone persisted with a real `expires_at` would eventually
-    /// be deleted or skipped by one of them, and a restart or a later
-    /// replica's `hydrate` would then see no row at all where the
-    /// tombstone used to be and fall through to a differently-credentialed
-    /// parent scope — silently undoing the very isolation this method
-    /// exists to guarantee. Clearing it here, at the one place a tombstone
-    /// is ever created from a live entry, is what keeps that failure mode
-    /// from being reachable at all, rather than relying solely on every
-    /// expiry path downstream remembering to special-case `Shadowed`.
+    /// one has no consumer in memory.
+    ///
+    /// Clearing it here is nonetheless the *primary* guard, not a
+    /// redundant one, and it is worth being precise about why. Both expiry
+    /// paths downstream — `RegistrationStore::delete_expired` and
+    /// [`McpRegistry::hydrate`]'s own filter — do now exempt a row whose
+    /// visibility masks its parent scope, `Shadowed` and `Disabled` alike
+    /// (see [`Visibility::is_expiry_exempt`] and each method's doc). They
+    /// did not when this guard was written, and the ordering still matters:
+    /// clearing `expires_at` at the one place a tombstone is created from a
+    /// live entry keeps the failure unreachable even for a store this
+    /// process shares with a replica running an older build, whose sweep
+    /// would delete the row and leave a restart falling through to a
+    /// differently-credentialed parent scope — silently undoing the very
+    /// isolation this method exists to guarantee.
     pub async fn deregister_scoped(&self, scope: &McpScope, name: &str) -> DeregisterOutcome {
         let key = scope_key(scope, name);
         let existing = self

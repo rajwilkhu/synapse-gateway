@@ -775,8 +775,13 @@ pub async fn concurrent_upserts_of_one_scope_yield_one_row_and_one_winner(
 // --- `Visibility::Shadowed`: a tombstone is present, not absent. ---
 
 /// A `Visibility::Shadowed` tombstone — with deliberately empty, unvalidated
-/// `url`/`headers`, the same way the registry stores one (see
-/// `synapse_mcp::registry::McpRegistry::register_scoped`) — round-trips as
+/// `url`/`headers`, which is what `register_scoped` *permits* for one (see
+/// `synapse_mcp::registry::McpRegistry::register_scoped`), though not what a
+/// deregistration writes: `deregister_scoped` copies the replaced entry's
+/// real `url`/`policy`/`headers` forward, so most tombstones in a live store
+/// carry a credential rather than an empty string. The empty shape is used
+/// here because it is the one a backend is most likely to mishandle, not
+/// because it is the common one — round-trips as
 /// `Some(registration)` with `visibility == Visibility::Shadowed`, distinct
 /// from the `None` a genuinely unregistered `(scope, name)` returns. Also
 /// proves the tombstone survives `list_for_scope`: a backend that filters

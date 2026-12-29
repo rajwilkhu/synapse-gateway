@@ -425,7 +425,16 @@ async fn a_disabled_registration_survives_a_restart_and_still_blocks_the_parent(
                     )]),
                     visibility: Visibility::Disabled,
                     source: RegistrationSource::Runtime,
-                    expires_at: Some(Utc::now() + chrono::Duration::seconds(3600)),
+                    // Already elapsed, not merely TTL'd. A *future* expiry
+                    // exercises the SQL sweep's exemption (the sweep below
+                    // runs at `now + 365d`) but leaves `hydrate`'s own filter
+                    // untested: `hydrate` samples `Utc::now()`, at which a
+                    // future expiry is not past, so its exemption disjunct
+                    // never carries the assertion. A past instant satisfies
+                    // both guards from one row — it is still
+                    // `<= far_future` for the sweep, and already expired for
+                    // `hydrate`.
+                    expires_at: Some(Utc::now() - chrono::Duration::seconds(10)),
                 })
                 .await
         );

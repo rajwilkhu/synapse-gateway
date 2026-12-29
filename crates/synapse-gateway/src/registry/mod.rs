@@ -271,18 +271,32 @@ pub(crate) fn visibility_from_str(s: &str) -> Result<Visibility, RegistrationSto
 /// than each listing the values itself, so the two cannot drift from each
 /// other on which states are exempt, and the spellings come from
 /// [`visibility_to_str`] rather than being written out again, so they
-/// cannot drift from what `upsert` actually wrote either. What holds all of
-/// it to the Rust-side predicate is the conformance suite: a masking row
-/// (tombstone or paused) with an already-past `expires_at` must still be
-/// there after a sweep, and
-/// `delete_expired_removes_only_rows_past_now` asserts that against every
-/// backend.
+/// cannot drift from what `upsert` actually wrote either.
+///
+/// **Nothing here is hand-counted.** The membership test is
+/// `Visibility::is_expiry_exempt` itself, applied over `Visibility::ALL`,
+/// and the length is `Visibility::EXPIRY_EXEMPT_COUNT`, computed from the
+/// same two. A visibility that becomes masking therefore changes this
+/// array's type, which is a compile error at both backends' `let [..] =`
+/// destructuring and forces their `NOT IN` placeholder lists to be
+/// corrected with it — rather than compiling on unchanged and sweeping the
+/// new state's rows out from under their parent scopes. The conformance
+/// suite's `delete_expired_removes_only_rows_past_now` is the runtime half
+/// of the same guarantee, asserted against every backend.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
-pub(crate) fn expiry_exempt_visibilities() -> [&'static str; 2] {
-    [
-        visibility_to_str(&Visibility::Shadowed),
-        visibility_to_str(&Visibility::Disabled),
-    ]
+pub(crate) fn expiry_exempt_visibilities() -> [&'static str; Visibility::EXPIRY_EXEMPT_COUNT] {
+    let mut exempt = Visibility::ALL
+        .iter()
+        .filter(|visibility| visibility.is_expiry_exempt())
+        .map(visibility_to_str);
+    // `from_fn` fills slot 0 upwards, so this consumes the filtered
+    // iterator in order; the `expect` is unreachable by construction, since
+    // `EXPIRY_EXEMPT_COUNT` counts exactly the elements this filter yields.
+    std::array::from_fn(|_| {
+        exempt
+            .next()
+            .expect("EXPIRY_EXEMPT_COUNT counts the exempt values this filter yields")
+    })
 }
 
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]

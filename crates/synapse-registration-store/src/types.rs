@@ -77,17 +77,36 @@ pub enum Visibility {
     /// `expires_at`), and its `url`/`headers` are dialled.
     Visible,
     /// A tombstone. The row exists only so that resolution stops here
-    /// instead of walking on to a parent scope; its `url`/`headers` are
-    /// deliberately empty, unvalidated, and never read back out. Created by
-    /// `synapse_mcp::registry::McpRegistry::deregister_scoped`, which also
-    /// clears `expires_at`. One-way: there is no operation that removes a
-    /// tombstone and restores inheritance from the parent.
+    /// instead of walking on to a parent scope, and its `url`/`headers` are
+    /// never read back **by resolution** — which is also why
+    /// `synapse_mcp::registry::McpRegistry::register_scoped` lets a caller
+    /// registering one directly leave them empty and unvalidated.
+    ///
+    /// Never read back is not the same as never stored, and the difference
+    /// matters for credentials. A tombstone created the ordinary way, by
+    /// `synapse_mcp::registry::McpRegistry::deregister_scoped`, **copies the
+    /// replaced entry's `url`, `policy` and `headers` forward verbatim** and
+    /// sets `expires_at: None`, so the credential of the registration it
+    /// replaced is persisted and, because the sweep deliberately never
+    /// touches a masking row, persisted indefinitely. That predates
+    /// [`Visibility::Disabled`]; a disabled row is not the first visibility
+    /// to hold a credential at rest, only the first whose credential is
+    /// meant to be read back out again.
+    ///
+    /// One-way: there is no operation that removes a tombstone and restores
+    /// inheritance from the parent.
     Shadowed,
     /// A **reversible** pause that keeps its credential. Like `Shadowed` it
-    /// masks the parent scope and never resolves; unlike `Shadowed` it
-    /// retains the real `url`, `policy` and `headers` of the registration
-    /// it paused, so a later `upsert` back to `Visible` restores a working
-    /// server without the customer re-supplying the key.
+    /// masks the parent scope and never resolves.
+    ///
+    /// The difference from `Shadowed` is not that a tombstone discards the
+    /// credential — one made by `deregister_scoped` copies it forward too
+    /// (see that variant's own doc) — but that a disabled row's `url`,
+    /// `policy` and `headers` are *live data with a reader*: a later
+    /// `upsert` back to `Visible` restores a working server without the
+    /// customer re-supplying the key, which is the entire point of the
+    /// state. On a tombstone those same fields are inert; nothing will ever
+    /// read them again.
     ///
     /// Because those fields are read back out — the moment the row is
     /// re-enabled, they go on the wire — a `Disabled` registration is
@@ -101,6 +120,61 @@ pub enum Visibility {
 }
 
 impl Visibility {
+    /// Every variant, in declaration order.
+    ///
+    /// Exists so that nothing downstream has to hand-write the variant list
+    /// a second time: `types.rs`'s own
+    /// `masking_visibilities_are_exactly_the_expiry_exempt_ones` iterates
+    /// it, and [`Visibility::EXPIRY_EXEMPT_COUNT`] is computed from it,
+    /// which is in turn what sizes the array both durable backends bind
+    /// into their sweep predicate.
+    ///
+    /// **What this does and does not enforce.** Stable Rust cannot prove an
+    /// array lists every variant of an enum (there is no
+    /// `variant_count`-style guarantee without a derive macro), so adding a
+    /// variant and forgetting this constant does not fail *here*. It fails
+    /// immediately next door: `synapse::registry::visibility_to_str` and
+    /// `McpRegistry::register_scoped_detailed` both match exhaustively, so
+    /// a new variant cannot reach a store or a registration without being
+    /// named in both — and whoever is already editing those is one line
+    /// from this list. What `ALL` buys is the *downstream* half, which no
+    /// exhaustive match covers: a new variant that masks its parent scope
+    /// changes `EXPIRY_EXEMPT_COUNT`, and that is a hard compile error in
+    /// both backends' destructuring of the sweep values.
+    pub const ALL: [Visibility; 3] = [
+        Visibility::Visible,
+        Visibility::Shadowed,
+        Visibility::Disabled,
+    ];
+
+    /// How many of [`Visibility::ALL`] are exempt from the expiry sweep,
+    /// computed rather than written down.
+    ///
+    /// This is the compile-time tie between the Rust predicate and the SQL
+    /// that cannot call it. Both durable backends destructure
+    /// `synapse::registry::expiry_exempt_visibilities()` — an array of this
+    /// length — into the values they bind, so a visibility that becomes
+    /// masking (or stops being so) breaks the build at both `let [.., ..] =`
+    /// sites and forces the `NOT IN` placeholder list to be corrected
+    /// alongside it. Without this the array was a hand-written `2` that
+    /// would have gone on compiling, silently sweeping the new state's rows
+    /// and un-masking their parent scopes.
+    ///
+    /// The `while`/`mut` shape below is not a style lapse: a `const` block
+    /// cannot use iterator combinators, and `filter().count()` is not
+    /// const-evaluable. The runtime code this feeds stays combinator-based.
+    pub const EXPIRY_EXEMPT_COUNT: usize = {
+        let mut count = 0;
+        let mut index = 0;
+        while index < Visibility::ALL.len() {
+            if Visibility::ALL[index].is_expiry_exempt() {
+                count += 1;
+            }
+            index += 1;
+        }
+        count
+    };
+
     /// Whether a row with this visibility **terminates** an ancestor-chain
     /// walk with "nothing resolves" rather than letting the walk continue
     /// to a parent scope.
@@ -117,7 +191,7 @@ impl Visibility {
     /// which checks this **before** it checks `expires_at`: a masking row's
     /// expiry has no consumer, and letting it be lazily pruned would
     /// un-mask the parent on a timer.
-    pub fn masks_parent_scope(&self) -> bool {
+    pub const fn masks_parent_scope(&self) -> bool {
         matches!(self, Visibility::Shadowed | Visibility::Disabled)
     }
 
@@ -139,7 +213,7 @@ impl Visibility {
     /// The two durable backends cannot call this from SQL and bind the
     /// exempt values literally instead; the conformance suite's
     /// `delete_expired_removes_only_rows_past_now` is what holds them to it.
-    pub fn is_expiry_exempt(&self) -> bool {
+    pub const fn is_expiry_exempt(&self) -> bool {
         self.masks_parent_scope()
     }
 }
@@ -385,22 +459,28 @@ mod tests {
         );
     }
 
-    /// Both masking states mask, `Visible` does not, and expiry exemption
-    /// tracks masking exactly — the invariant `is_expiry_exempt`'s doc
-    /// states, pinned so that a future variant added to one side and not
-    /// the other fails here rather than silently un-masking a parent scope
-    /// on a restart.
+    /// Both masking states mask, `Visible` does not, and the exempt set is
+    /// exactly the masking set.
+    ///
+    /// The per-variant assertions are the real content: `is_expiry_exempt`
+    /// is *defined as* `masks_parent_scope`, so comparing the two over
+    /// `Visibility::ALL` is a drift detector for that definition being
+    /// unpicked, not an independent check. Naming each variant's expected
+    /// answer is what would actually catch a wrong one. The loop iterates
+    /// `ALL` rather than a hand-written list so it cannot fall behind the
+    /// enum, and `EXPIRY_EXEMPT_COUNT` is asserted here too, since it is
+    /// what sizes the array the durable backends bind into their sweep.
     #[test]
     fn masking_visibilities_are_exactly_the_expiry_exempt_ones() {
         assert!(!Visibility::Visible.masks_parent_scope());
         assert!(Visibility::Shadowed.masks_parent_scope());
         assert!(Visibility::Disabled.masks_parent_scope());
 
-        for visibility in [
-            Visibility::Visible,
-            Visibility::Shadowed,
-            Visibility::Disabled,
-        ] {
+        assert!(!Visibility::Visible.is_expiry_exempt());
+        assert!(Visibility::Shadowed.is_expiry_exempt());
+        assert!(Visibility::Disabled.is_expiry_exempt());
+
+        for visibility in Visibility::ALL {
             assert_eq!(
                 visibility.is_expiry_exempt(),
                 visibility.masks_parent_scope(),
@@ -408,6 +488,16 @@ mod tests {
                  {visibility:?}"
             );
         }
+
+        assert_eq!(
+            Visibility::ALL
+                .iter()
+                .filter(|visibility| visibility.is_expiry_exempt())
+                .count(),
+            Visibility::EXPIRY_EXEMPT_COUNT,
+            "EXPIRY_EXEMPT_COUNT must equal the number of exempt variants in ALL — it sizes \
+             the array both durable backends destructure to build their sweep predicate"
+        );
     }
 
     #[test]
