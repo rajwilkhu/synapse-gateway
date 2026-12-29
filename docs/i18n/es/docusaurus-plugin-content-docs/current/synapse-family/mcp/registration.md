@@ -270,6 +270,7 @@ a ser duraderos y compartidos a través de él:
 | `SYNAPSE_REGISTRY_BACKEND` | — | `sqlite` o `postgres`. Sin definir o vacío no conecta ningún almacén: el valor por defecto sin cambios. |
 | `SYNAPSE_REGISTRY_DSN` | — | Cadena de conexión del almacén de registros, con su propio pool. Obligatoria en cuanto se define `SYNAPSE_REGISTRY_BACKEND`; nombrar un backend sin ella impide el arranque. |
 | `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS` | `60` | Cada cuántos segundos el barrido en segundo plano borra del almacén las filas caducadas. Registra `synapse_registry_expiry_sweep_total{outcome}`. |
+| `SYNAPSE_REGISTRY_RESYNC_SECS` | — (desactivado) | Cada cuántos segundos una réplica en ejecución relee el almacén, de modo que un registro hecho en otra réplica llegue a esta sin reiniciarla. Sin definir o `0` lo deja desactivado. Registra `synapse_registry_resync_total{outcome}`. |
 
 Cada backend está tras su propia feature de Cargo, no activada por defecto —`registrations-sqlite` y
 `registrations-postgres`—, y nombrar un backend con el que este binario no se compiló impide el

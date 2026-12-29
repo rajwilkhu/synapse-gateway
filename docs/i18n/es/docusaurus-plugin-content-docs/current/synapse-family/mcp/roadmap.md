@@ -17,15 +17,22 @@ loopback (`mcp_gateway_router`). Todavía no se soporta:
   Streamable HTTP; los servidores que solo implementan el transporte HTTP+SSE obsoleto no se
   pueden registrar.
 - **Recursos, prompts y otras capacidades MCP.** Solo se reenvían `tools/list` y `tools/call`.
-- **Propagación entre réplicas de los registros creados en caliente.** Con
+- **Propagación inmediata entre réplicas de los registros creados en caliente.** Con
   `SYNAPSE_REGISTRY_BACKEND` definido, un registro creado en caliente —mediante
   `POST /mcp/servers` o `POST /internal/mcp/servers`— es duradero, se comparte a través del almacén
-  de registros y sobrevive al reinicio de la réplica que lo recibió. Pero una réplica en ejecución
-  carga el almacén **solo al arrancar**: una recarga vuelve a reconciliar `config/mcp.toml` y los
-  CRDs sin releer el almacén, así que un registro (o una baja) hecho en una réplica se vuelve
-  visible para las demás únicamente cuando estas se reinician. Una consecuencia relacionada: como
+  de registros y sobrevive al reinicio de la réplica que lo recibió. Una réplica en ejecución
+  recoge lo que escribieron las demás solo con la frecuencia con la que relee el almacén, y una
+  recarga no es una de esas lecturas: vuelve a reconciliar `config/mcp.toml` y los CRDs sin tocar
+  el almacén. Define `SYNAPSE_REGISTRY_RESYNC_SECS` para releerlo periódicamente, lo que acota con
+  ese intervalo cuán desactualizada puede estar una réplica (una entrada declarativa sigue ganando
+  sobre una fila persistida con el mismo nombre, y una escritura que la réplica acaba de hacer
+  nunca se revierte); déjalo sin definir —el valor por defecto— y un registro (o una baja) hecho en
+  una réplica se vuelve visible para las demás únicamente cuando estas se reinician. En ningún caso
+  la propagación es instantánea, así que dos réplicas pueden discrepar durante un intervalo. Una
+  consecuencia relacionada, que la resincronización acota pero no elimina: como
   una baja decide si hay algo a lo que poner lápida leyendo la memoria de la propia réplica, dar de
-  baja a través de la réplica A una fila que la réplica B creó después de la última carga de A
+  baja a través de la réplica A una fila que la réplica B creó después de la última lectura del
+  almacén por parte de A
   responde «no registrado» y deja viva en el almacén la fila de B. Sin
   `SYNAPSE_REGISTRY_BACKEND`, los registros creados en caliente viven solo en memoria y se pierden
   al reiniciar. Define los servidores que deben ser idénticos en toda la flota mediante
@@ -37,10 +44,14 @@ loopback (`mcp_gateway_router`). Todavía no se soporta:
   fila: la reescribe como una lápida permanente (consulta
   [Registro](registration.md#tombstones)), así que repetir ciclos de alta y baja acumula filas que
   nada poda; el barrido de expiración (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`) nunca borra una lápida,
-  de forma deliberada. Todas las réplicas releen cada fila al arrancar, así que este crecimiento se
-  paga en el arranque de cada una. La lectura sin alcance que hace una réplica al arrancar se detiene
+  de forma deliberada. Todas las réplicas releen cada fila al arrancar —y en cada ciclo de
+  resincronización si `SYNAPSE_REGISTRY_RESYNC_SECS` está definido—, así que este crecimiento se
+  paga en el arranque de cada una, y de nuevo por intervalo. Esa lectura sin alcance se detiene
   en 50 000 filas y registra una advertencia indicando cuántas recuperó; los registros que queden
-  más allá de ese punto no se cargan y se resolverán en un alcance ancestro o no se resolverán. Hasta
+  más allá de ese punto no se cargan y se resolverán en un alcance ancestro o no se resolverán. Una
+  resincronización configurada registra además
+  `synapse_registry_resync_total{outcome="truncated"}` cuando un ciclo alcanza ese tope, de modo
+  que una réplica cargada a medias se ve en las métricas y no solo en los logs. Hasta
   que existan cuotas, acota esto con política del operador en el borde.
 - **OAuth delegado de usuario hacia servidores MCP upstream.** No hay flujo de consentimiento de
   usuario, intercambio de código de autorización, almacén de tokens por usuario ni gestión de

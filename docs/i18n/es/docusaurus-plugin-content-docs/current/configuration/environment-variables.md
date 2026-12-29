@@ -129,18 +129,22 @@ atribución.
 
 Consulta [Registro MCP](../synapse-family/mcp/registration.md#durable-registration-store) para el
 modelo de alcances que estas variables hacen duradero, y la
-[hoja de ruta de MCP](../synapse-family/mcp/roadmap.md) para lo que *no* hacen entre réplicas.
+[hoja de ruta de MCP](../synapse-family/mcp/roadmap.md) para lo que sí y lo que no es entre réplicas.
 
 | Variable | Valor por defecto | Descripción |
 |---|---|---|
 | `SYNAPSE_REGISTRY_BACKEND` | — | Almacén duradero para los registros de servidores MCP con alcance por tenant: `sqlite` o `postgres`. Sin definir o vacío no conecta ningún almacén y el registro se queda solo en memoria, exactamente como antes: los registros creados en caliente se pierden al reiniciar. Un valor que nombre un backend con el que este binario no se compiló (`registrations-sqlite` / `registrations-postgres`, ninguna de ellas feature por defecto) detiene el gateway al arrancar. |
 | `SYNAPSE_REGISTRY_DSN` | — | Cadena de conexión del almacén de registros, con su propio pool, independiente de los de `SYNAPSE_LEDGER_*` y `SYNAPSE_TASKS_*`. Obligatoria en cuanto se define `SYNAPSE_REGISTRY_BACKEND`: nombrar un backend sin un DSN no vacío detiene el gateway al arrancar en lugar de ejecutarse en silencio sin almacén. Ambos backends crean su esquema al conectar, así que no hay un paso de migración aparte. |
 | `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS` | `60` | Cada cuántos segundos un worker en segundo plano borra del almacén las filas de registro caducadas. Solo se arranca cuando hay un almacén conectado. `0` desactiva el barrido por completo; un valor que no sea un entero no negativo cae en silencio al valor por defecto en lugar de impedir el arranque. Registra `synapse_registry_expiry_sweep_total{outcome}`. |
+| `SYNAPSE_REGISTRY_RESYNC_SECS` | — (desactivado) | Cada cuántos segundos una réplica en ejecución relee el almacén, de modo que un registro, una pausa o una baja hechos en otra réplica lleguen a esta **sin reiniciarla**. Sin definir, vacío, `0` o cualquier valor que no sea un entero no negativo lo deja desactivado, que es el comportamiento previo; solo se arranca cuando hay un almacén conectado. Registra `synapse_registry_resync_total{outcome}`, incluido `outcome="truncated"` junto al resultado de ese ciclo cuando la lectura alcanzó el tope de 50 000 filas. |
 
-Los registros se cargan del almacén a memoria **una sola vez, al arrancar**, antes de reconciliar
+Los registros se cargan del almacén a memoria al arrancar, antes de reconciliar
 `config/mcp.toml` y los CRDs `SynapseMcpServer`, de modo que una entrada declarativa anula de forma
 determinista una fila persistida obsoleta con el mismo nombre. Una recarga en caliente vuelve a
-reconciliar las fuentes declarativas pero nunca relee el almacén.
+reconciliar las fuentes declarativas pero nunca relee el almacén. `SYNAPSE_REGISTRY_RESYNC_SECS`
+añade una relectura periódica que sí lo hace: mantiene a las entradas declarativas ganando sobre las
+filas persistidas con el mismo nombre y nunca revierte una escritura que esta réplica acaba de
+hacer.
 
 ## Tareas A2A duraderas {#a2a-durable-tasks}
 

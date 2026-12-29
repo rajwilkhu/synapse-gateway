@@ -46,22 +46,39 @@
 //! winning over a stale persisted one, rather than flip-flopping between
 //! them.
 //!
-//! **A known cross-replica gap, not fixed here.** [`McpRegistry::deregister_scoped`]
+//! **Converging a running replica.** [`McpRegistry::resync`] re-reads the
+//! store into memory *while the process runs*, which is what lets a
+//! registration made on replica B reach replica A without A restarting;
+//! `synapse-gateway`'s `spawn_registration_resync`
+//! (`SYNAPSE_REGISTRY_RESYNC_SECS`) is the periodic caller. It is not a
+//! second `hydrate`: hydration owns an empty map and may insert
+//! unconditionally, whereas a re-sync merges into a live one and must
+//! therefore leave two kinds of entry alone — a declarative fleet row
+//! [`McpRegistry::reconcile_declarative`] put there, and a write this
+//! replica made while the re-sync's own read was already in flight. See
+//! that method's doc for both.
+//!
+//! **A known cross-replica gap, narrowed but not closed.**
+//! [`McpRegistry::deregister_scoped`]
 //! decides whether there is anything to tombstone by reading **this
-//! replica's own memory**, not the store. If replica B writes a row after
-//! replica A last hydrated, and an operator then deregisters that
+//! replica's own memory**, not the store. If replica B writes a row that
+//! replica A has not yet read, and an operator then deregisters that
 //! `(scope, name)` through replica A, A finds nothing in its memory, no-ops,
 //! and reports [`DeregisterOutcome::NotRegistered`] — while the store still
-//! holds B's `Visible` row, which A's (or a third replica's) next `hydrate`
-//! resurrects. The outcome enum narrows the symptom (A no longer claims to
-//! have tombstoned anything) without fixing the cause: A still answers
-//! "nothing registered here" about a row that is registered and live.
-//! Closing this
+//! holds B's `Visible` row, which A's (or a third replica's) next read of
+//! the store resurrects. The outcome enum narrows the symptom (A no longer
+//! claims to have tombstoned anything) without fixing the cause: A still
+//! answers "nothing registered here" about a row that is registered and
+//! live. [`McpRegistry::resync`] bounds *how long* A can be wrong about
+//! that — one re-sync interval, rather than until A restarts — but does
+//! not make the deregistration itself store-exact, and bounds nothing at
+//! all where the periodic re-sync is disabled. Closing it
 //! needs either a design decision to make `deregister_scoped` store-exact
 //! (an extra read per call) or some other cross-replica invalidation
 //! mechanism; it is out of this task's scope.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -262,6 +279,16 @@ fn scope_key(scope: &McpScope, name: &str) -> ScopeKey {
     )
 }
 
+/// Whether `key` names the fleet scope — both scope components absent.
+///
+/// Shared by [`McpRegistry::reconcile_declarative`] (which may only prune
+/// and replace fleet rows) and [`keeps_memory_over_store`] (which may only
+/// preserve a declarative row at that same scope), so the two cannot
+/// disagree about which keys declarative config owns.
+fn is_fleet_key(key: &ScopeKey) -> bool {
+    key.0.is_none() && key.1.is_none()
+}
+
 /// The ancestor chain, most specific first, that resolution walks for
 /// `scope`: workspace → tenant → fleet. Returns `None` for the invalid scope
 /// (`tenant: None, workspace: Some(_)`) so that an invalid scope can never
@@ -369,6 +396,42 @@ pub enum RegisterOutcome {
 struct ScopedEntry {
     upstream: RegisteredUpstream,
     visibility: Visibility,
+    /// The value [`McpRegistry::next_local_write`] stamped on this entry
+    /// when **this replica's own mutator** last wrote it, and `0` for an
+    /// entry that came from the store ([`McpRegistry::hydrate`],
+    /// [`McpRegistry::resync`]) or from declarative config.
+    ///
+    /// Exists for exactly one comparison, in [`McpRegistry::apply_resync`]:
+    /// a re-sync captures the counter before its read and skips any key
+    /// stamped above that value, which is how a write that landed *during*
+    /// the read is not rolled back by the snapshot that predates it.
+    /// A wall-clock instant would not do: `expires_at` is already the only
+    /// time this type compares, and two writes inside one clock tick would
+    /// be indistinguishable.
+    local_write_seq: u64,
+}
+
+/// Build the map entry for `reg`, stamped with `local_write_seq` (see
+/// [`ScopedEntry::local_write_seq`]).
+///
+/// A free function, not a method, so [`McpRegistry::apply_resync`] and
+/// [`McpRegistry::reconcile_declarative`] can build entries while already
+/// holding the write lock, instead of each repeating the field mapping.
+fn entry_from(reg: ScopedRegistration, local_write_seq: u64) -> (ScopeKey, ScopedEntry) {
+    let key = scope_key(&reg.scope, &reg.name);
+    let entry = ScopedEntry {
+        upstream: RegisteredUpstream {
+            name: reg.name,
+            url: reg.url,
+            policy: reg.policy,
+            headers: reg.headers,
+            source: reg.source,
+            expires_at: reg.expires_at,
+        },
+        visibility: reg.visibility,
+        local_write_seq,
+    };
+    (key, entry)
 }
 
 /// Registry of upstream MCP servers, keyed by `(scope, name)`. Registering a
@@ -379,6 +442,13 @@ struct ScopedEntry {
 pub struct McpRegistry {
     servers: RwLock<HashMap<ScopeKey, ScopedEntry>>,
     store: Option<Arc<dyn RegistrationStore>>,
+    /// Monotonic count of writes **this replica's own mutators** have
+    /// applied to `servers`, stamped onto each entry they write. Read
+    /// before a re-sync's store read and compared against those stamps
+    /// afterwards — see [`ScopedEntry::local_write_seq`] and
+    /// [`McpRegistry::apply_resync`]. Never reset, and meaningless across
+    /// processes.
+    local_writes: AtomicU64,
 }
 
 impl McpRegistry {
@@ -390,6 +460,7 @@ impl McpRegistry {
         Self {
             servers: RwLock::new(HashMap::new()),
             store: None,
+            local_writes: AtomicU64::new(0),
         }
     }
 
@@ -397,11 +468,13 @@ impl McpRegistry {
     /// write through to it before mutating memory, and `hydrate` loads
     /// every row it already holds. Starts with an empty in-memory map —
     /// call [`McpRegistry::hydrate`] once at boot to populate it from
-    /// `store`.
+    /// `store`, and [`McpRegistry::resync`] afterwards (periodically, if
+    /// anything) to pick up what other replicas have written since.
     pub fn with_store(store: Arc<dyn RegistrationStore>) -> Self {
         Self {
             servers: RwLock::new(HashMap::new()),
             store: Some(store),
+            local_writes: AtomicU64::new(0),
         }
     }
 
@@ -616,27 +689,40 @@ impl McpRegistry {
         }
     }
 
-    /// Unconditionally insert `reg` into the in-memory map, replacing any
-    /// prior entry at the same `(scope, name)` (hot-swap). No validation,
-    /// no store I/O — callers (`register_scoped`, `hydrate`) are
-    /// responsible for both.
+    /// Unconditionally insert `reg` into the in-memory map as a write
+    /// **this replica made**, replacing any prior entry at the same
+    /// `(scope, name)` (hot-swap) and stamping it so a concurrent re-sync
+    /// cannot roll it back (see [`ScopedEntry::local_write_seq`]). No
+    /// validation, no store I/O — `register_scoped` is responsible for
+    /// both. Rows coming *from* the store go through
+    /// [`McpRegistry::insert_from_store`] instead, which is the whole
+    /// reason these are two methods.
     fn insert_scoped(&self, reg: ScopedRegistration) {
-        let key = scope_key(&reg.scope, &reg.name);
-        let entry = ScopedEntry {
-            upstream: RegisteredUpstream {
-                name: reg.name,
-                url: reg.url,
-                policy: reg.policy,
-                headers: reg.headers,
-                source: reg.source,
-                expires_at: reg.expires_at,
-            },
-            visibility: reg.visibility,
-        };
+        let (key, entry) = entry_from(reg, self.next_local_write());
         self.servers
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, entry);
+    }
+
+    /// Insert a row read back **out of the store** — not a local write, so
+    /// it is stamped `0` and a later re-sync may freely replace it with
+    /// whatever the store then holds. Used by [`McpRegistry::hydrate`];
+    /// [`McpRegistry::apply_resync`] stamps the same way but inserts under
+    /// its own already-held lock.
+    fn insert_from_store(&self, reg: ScopedRegistration) {
+        let (key, entry) = entry_from(reg, 0);
+        self.servers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, entry);
+    }
+
+    /// The next local-write stamp. `fetch_add` returns the prior value, so
+    /// the first local write is stamped `1` and never `0` — `0` is
+    /// reserved for store-sourced entries.
+    fn next_local_write(&self) -> u64 {
+        self.local_writes.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Load every row [`McpRegistry::with_store`]'s store already holds
@@ -644,6 +730,8 @@ impl McpRegistry {
     /// store-backed registry, so a freshly started process (or a second
     /// replica over the same store) sees every registration a prior
     /// process wrote, not just the ones made since this process started.
+    /// [`McpRegistry::resync`] is the same read applied to a map that is
+    /// already in use; the differences between them are listed there.
     ///
     /// A row already past its `expires_at` as of now is skipped rather than
     /// hydrated and immediately re-expired on the next read — **except** a
@@ -702,15 +790,114 @@ impl McpRegistry {
                 let rows = store.list_all().await?;
                 Ok(rows
                     .into_iter()
-                    .filter(|reg| {
-                        reg.visibility.is_expiry_exempt() || !is_registration_expired(reg, now)
-                    })
+                    .filter(|reg| is_current_as_of(reg, now))
                     .fold(0usize, |hydrated, reg| {
-                        self.insert_scoped(reg);
+                        self.insert_from_store(reg);
                         hydrated + 1
                     }))
             }
         }
+    }
+
+    /// Re-read the store into the in-memory map **while the process runs**,
+    /// returning how many rows were applied. This is what makes a
+    /// registration (or a pause, or a tombstone) written on one replica
+    /// reach the others without restarting them;
+    /// `synapse-gateway`'s `spawn_registration_resync`
+    /// (`SYNAPSE_REGISTRY_RESYNC_SECS`) is the periodic caller, and a
+    /// storeless registry answers `Ok(0)` without reading anything, exactly
+    /// as [`McpRegistry::hydrate`] does.
+    ///
+    /// The read is identical to hydration's — `list_all`, filtered by the
+    /// same expiry rule, which **exempts a masking row whatever its
+    /// `expires_at`** ([`Visibility::is_expiry_exempt`]; see
+    /// [`is_current_as_of`], the one predicate both share). Dropping an
+    /// elapsed mask here would be the same defect as dropping it at boot,
+    /// arriving on a timer instead of at a restart: the scope falls through
+    /// to its parent's differently-credentialed upstream while the tenant
+    /// believes the server is paused or gone.
+    ///
+    /// **Two kinds of entry are deliberately left alone**, and they are the
+    /// whole difference between this and a second `hydrate` — which owns an
+    /// empty map and may therefore insert unconditionally:
+    ///
+    /// 1. *A declarative fleet row.* `ReloadCoordinator` hydrates, then
+    ///    calls [`McpRegistry::reconcile_declarative`], and never
+    ///    re-hydrates — which is precisely what makes a `config/mcp.toml`
+    ///    or CRD entry beat a persisted `Runtime` row of the same name.
+    ///    Re-reading that row into memory would resurrect exactly what the
+    ///    reconcile overrode, silently, on every tick. So a row is skipped
+    ///    when memory already holds a `Declarative`-sourced entry at the
+    ///    same **fleet** key ([`is_fleet_key`], shared with the reconcile
+    ///    so the two cannot disagree about which keys declarative config
+    ///    owns). A `Declarative`-sourced entry at a tenant or workspace key
+    ///    can only have come from the store itself, so it is *not*
+    ///    protected: pinning it would mean a store update to that row never
+    ///    propagated anywhere.
+    /// 2. *A write this replica made during the read.* `list_all` is a
+    ///    snapshot, and a `register_scoped` that lands after it was taken
+    ///    leaves memory legitimately ahead of those rows. Applying them
+    ///    would roll back a write the caller was already told had
+    ///    succeeded. The counter sampled before the read and compared
+    ///    against each entry's stamp afterwards
+    ///    ([`ScopedEntry::local_write_seq`]) is what distinguishes those
+    ///    writes from ones that completed *before* the snapshot — which
+    ///    are, by write-through, already in it.
+    ///
+    /// **It never removes anything**, which is the other deliberate
+    /// difference. A row absent from `list_all` is not evidence it is gone:
+    /// the read is capped (`MAX_LIST_ALL_ROWS` in the gateway's backends,
+    /// 50_000, with truncation reported only by a log line) and skips
+    /// individual rows it cannot decode. Pruning on that basis would delete
+    /// live registrations — and live *masks* — from memory because the
+    /// table grew or one column went unreadable. Nothing is lost by this:
+    /// a deregistration is stored as a `Shadowed` row rather than a
+    /// deletion, so revocation propagates as an upsert that this method
+    /// does apply, and the only true deletions are `delete_expired`'s,
+    /// whose rows the expiry filter would drop anyway.
+    ///
+    /// **Convergence is eventual, not immediate**, and the race above is
+    /// why: where two replicas write the same `(scope, name)` inside one
+    /// re-sync window, memory here can disagree with the store until the
+    /// next tick, whose snapshot postdates both writes. That is the same
+    /// last-writer-wins contract `register_scoped` already documents, not a
+    /// new concurrency model.
+    pub async fn resync(&self) -> Result<usize, RegistrationStoreError> {
+        match &self.store {
+            None => Ok(0),
+            Some(store) => {
+                // Sampled *before* the read, so any local write racing it
+                // is stamped above this value. Reversing these two lines is
+                // the bug this ordering exists to prevent.
+                let base = self.local_writes.load(Ordering::SeqCst);
+                let now = Utc::now();
+                let rows = store.list_all().await?;
+                Ok(self.apply_resync(rows, base, now))
+            }
+        }
+    }
+
+    /// [`McpRegistry::resync`]'s merge, under one write lock so that no
+    /// read observes the map half-applied. `base` is the local-write
+    /// counter as of before the store read; `now` is sampled once by the
+    /// caller so this pass cannot race against itself.
+    fn apply_resync(&self, rows: Vec<ScopedRegistration>, base: u64, now: DateTime<Utc>) -> usize {
+        let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
+        rows.into_iter()
+            .filter(|reg| is_current_as_of(reg, now))
+            .fold(0usize, |applied, reg| {
+                let (key, entry) = entry_from(reg, 0);
+                match guard
+                    .get(&key)
+                    .is_some_and(|existing| keeps_memory_over_store(&key, existing, base))
+                {
+                    true => applied,
+                    false => {
+                        guard.insert(key, entry);
+                        applied + 1
+                    }
+                }
+            })
     }
 
     /// Reconcile declarative MCP registrations atomically under a single write lock,
@@ -742,28 +929,29 @@ impl McpRegistry {
                 }
                 let normalized_url = validate_upstream_url(&reg.url).ok()?;
                 validate_outbound_headers(&reg.headers).ok()?;
-                let key = scope_key(&McpScope::fleet(), &reg.name);
-                Some((
-                    key,
-                    ScopedEntry {
-                        upstream: RegisteredUpstream {
-                            name: reg.name,
-                            url: normalized_url,
-                            policy: normalize_policy(reg.policy),
-                            headers: reg.headers,
-                            source: RegistrationSource::Declarative,
-                            expires_at: expiry_from_ttl(reg.ttl),
-                        },
+                // Stamped `0`, like a store-sourced row: these entries are
+                // re-derived from GitOps config on every reload, and
+                // `apply_resync` preserves them by their `Declarative`
+                // source at a fleet key rather than by a write stamp.
+                Some(entry_from(
+                    ScopedRegistration {
+                        scope: McpScope::fleet(),
+                        name: reg.name,
+                        url: normalized_url,
+                        policy: normalize_policy(reg.policy),
+                        headers: reg.headers,
                         visibility: Visibility::Visible,
+                        source: RegistrationSource::Declarative,
+                        expires_at: expiry_from_ttl(reg.ttl),
                     },
+                    0,
                 ))
             })
             .collect();
         let desired_names: HashSet<&str> = valid.iter().map(|(key, _)| key.2.as_str()).collect();
         let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
         guard.retain(|key, entry| {
-            let is_fleet_scope = key.0.is_none() && key.1.is_none();
-            !is_fleet_scope
+            !is_fleet_key(key)
                 || entry.upstream.source != RegistrationSource::Declarative
                 || desired_names.contains(key.2.as_str())
         });
@@ -894,11 +1082,19 @@ impl McpRegistry {
                 };
                 match persisted {
                     true => {
+                        // Stamped like any other local write, so a re-sync
+                        // whose read predates this tombstone cannot
+                        // un-mask it — the one direction of rollback that
+                        // would re-expose a parent scope's upstream.
+                        let stamp = self.next_local_write();
                         self.servers
                             .write()
                             .unwrap_or_else(PoisonError::into_inner)
                             .entry(key)
-                            .and_modify(|entry| entry.visibility = Visibility::Shadowed);
+                            .and_modify(|entry| {
+                                entry.visibility = Visibility::Shadowed;
+                                entry.local_write_seq = stamp;
+                            });
                         DeregisterOutcome::Tombstoned
                     }
                     false => DeregisterOutcome::StoreUnavailable,
@@ -1202,6 +1398,43 @@ fn is_expired(entry: &RegisteredUpstream, now: DateTime<Utc>) -> bool {
 /// prevent.
 pub fn is_registration_expired(reg: &ScopedRegistration, now: DateTime<Utc>) -> bool {
     is_expiry_past(reg.expires_at, now)
+}
+
+/// Whether a row read back out of the store is still current as of `now`
+/// and so belongs in the in-memory map — the single predicate
+/// [`McpRegistry::hydrate`] and [`McpRegistry::resync`] share.
+///
+/// A masking row is current **whatever its `expires_at`**. That exemption
+/// is [`Visibility::is_expiry_exempt`]'s, deliberately called rather than
+/// re-spelled as a `matches!` on the masking variants: five readers across
+/// three crates share that one definition precisely so a sixth cannot
+/// narrow it by accident, and a mask dropped for being expired is not a
+/// stale row tidied up — it is a mask removed, after which the scope
+/// resolves at its parent's differently-credentialed upstream while the
+/// tenant believes the server is paused or gone.
+///
+/// Extracted when `resync` became the second caller: two copies of this
+/// disjunction, one per read path, is exactly how that exemption would
+/// come back half-present.
+fn is_current_as_of(reg: &ScopedRegistration, now: DateTime<Utc>) -> bool {
+    reg.visibility.is_expiry_exempt() || !is_registration_expired(reg, now)
+}
+
+/// Whether [`McpRegistry::apply_resync`] must leave `existing` in place
+/// rather than overwrite it with the row the store returned for `key`.
+///
+/// Two reasons, and only these two — see [`McpRegistry::resync`] for why
+/// each one exists and why a third would be wrong:
+///
+/// - `existing` is the declarative fleet row `reconcile_declarative` put
+///   there, which the store's own row must not resurrect;
+/// - `existing` was written by this replica *after* `base` was sampled,
+///   i.e. while the store read that produced this row was already in
+///   flight, so the row is known-stale with respect to it.
+fn keeps_memory_over_store(key: &ScopeKey, existing: &ScopedEntry, base: u64) -> bool {
+    let is_declarative_fleet_row =
+        is_fleet_key(key) && existing.upstream.source == RegistrationSource::Declarative;
+    is_declarative_fleet_row || existing.local_write_seq > base
 }
 
 #[cfg(test)]

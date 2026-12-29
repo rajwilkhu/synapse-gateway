@@ -258,6 +258,7 @@ and shared through it:
 | `SYNAPSE_REGISTRY_BACKEND` | — | `sqlite` or `postgres`. Unset or empty attaches no store — the zero-change default. |
 | `SYNAPSE_REGISTRY_DSN` | — | Connection string for the registration store, its own pool. Required once `SYNAPSE_REGISTRY_BACKEND` is set; naming a backend without one fails startup. |
 | `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS` | `60` | How often, in seconds, the background sweep deletes expired rows from the store. Records `synapse_registry_expiry_sweep_total{outcome}`. |
+| `SYNAPSE_REGISTRY_RESYNC_SECS` | — (off) | How often, in seconds, a running replica re-reads the store, so a registration made on another replica reaches this one without restarting it. Unset or `0` leaves it off. Records `synapse_registry_resync_total{outcome}`. |
 
 Each backend sits behind its own non-default Cargo feature — `registrations-sqlite` and
 `registrations-postgres` — and naming a backend this binary was not compiled with fails startup with

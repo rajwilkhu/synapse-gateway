@@ -90,11 +90,14 @@ supported:
   at its own `/mcp/<server>` path.
 - **SSE back-compat** for upstream servers that speak only the legacy HTTP+SSE transport.
 - **Resources, prompts, and other MCP capabilities** beyond `tools/list` and `tools/call`.
-- **Cross-replica propagation of runtime registrations.** With `SYNAPSE_REGISTRY_BACKEND` set,
+- **Immediate cross-replica propagation of runtime registrations.** With
+  `SYNAPSE_REGISTRY_BACKEND` set,
   registrations made through `POST /mcp/servers` or `POST /internal/mcp/servers` are durable and
-  shared through the registration store and survive a restart, but a running replica loads that
-  store only at boot — not on a reload — so a registration made on one replica becomes visible to
-  the others when they restart. Without the variable set, runtime registrations are in memory only.
+  shared through the registration store and survive a restart. A running replica re-reads that
+  store at boot and, where `SYNAPSE_REGISTRY_RESYNC_SECS` is set, on that interval — never on a
+  reload — so a registration made on one replica reaches the others within one interval, or only
+  when they restart if the re-sync is left off (the default). Without the backend variable set,
+  runtime registrations are in memory only.
 - **Delegated user OAuth to upstream MCP servers.** No user-consent flow, authorization-code
   exchange, per-user token store, or refresh handling; an OAuth-protected upstream needs a static
   credential in a registration's `headers`.

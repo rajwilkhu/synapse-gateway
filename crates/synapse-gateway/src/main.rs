@@ -378,22 +378,44 @@ async fn main() -> Result<()> {
             ));
         }
     }
-    // Task 7: give `RegistrationStore::delete_expired` a real caller —
-    // only when a store is actually attached (`registry_store` is `None`
-    // by default, the zero-change case). `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`
-    // is read directly from the environment, same as `registry_store`
-    // itself above; defaults to 60s.
-    watcher_handles.extend(registry_store.map(|store| {
+    // Task 7: give `RegistrationStore::delete_expired` a real caller, and
+    // Task 5: give the registry a periodic re-read of that store so a
+    // registration made on another replica reaches this one without a
+    // restart. Both only when a store is actually attached
+    // (`registry_store` is `None` by default, the zero-change case), and
+    // both read their interval directly from the environment, same as
+    // `registry_store` itself above.
+    //
+    // The two defaults differ deliberately. The sweep falls back to 60s
+    // because deleting rows nothing can resolve any more is maintenance
+    // that every store wants. The re-sync defaults to **off**: it changes
+    // what a running replica serves, so an existing deployment keeps
+    // behaving exactly as it did until an operator asks for convergence by
+    // setting `SYNAPSE_REGISTRY_RESYNC_SECS`. `0` disables it either way,
+    // matching the sweep's own guard.
+    watcher_handles.extend(registry_store.into_iter().flat_map(|store| {
         let sweep_interval = non_empty("SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS")
             .and_then(|v| v.parse::<u64>().ok())
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(60));
-        synapse::registry::spawn_expiry_sweep(
-            store,
-            sweep_interval,
-            metrics.clone(),
-            shutdown_rx.clone(),
-        )
+        let resync_interval = non_empty("SYNAPSE_REGISTRY_RESYNC_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::ZERO);
+        [
+            synapse::registry::spawn_expiry_sweep(
+                store,
+                sweep_interval,
+                metrics.clone(),
+                shutdown_rx.clone(),
+            ),
+            synapse::registry::spawn_registration_resync(
+                coordinator.mcp_registry().clone(),
+                resync_interval,
+                metrics.clone(),
+                shutdown_rx.clone(),
+            ),
+        ]
     }));
 
     tracing::info!(

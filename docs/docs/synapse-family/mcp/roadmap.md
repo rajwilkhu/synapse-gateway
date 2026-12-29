@@ -17,15 +17,22 @@ supported:
   servers that implement only the deprecated HTTP+SSE transport cannot be registered.
 - **Resources, prompts, and other MCP capabilities.** Only `tools/list` and `tools/call` are
   proxied.
-- **Cross-replica propagation of runtime registrations.** With `SYNAPSE_REGISTRY_BACKEND` set, a
+- **Immediate cross-replica propagation of runtime registrations.** With
+  `SYNAPSE_REGISTRY_BACKEND` set, a
   registration made at runtime — through `POST /mcp/servers` or `POST /internal/mcp/servers` — is
   durable and shared through the registration store, and survives a restart of the replica that
-  received it. But a running replica loads the store **only at boot**: a reload re-reconciles
-  `config/mcp.toml` and CRDs without re-reading the store, so a registration (or a deregistration)
-  made on one replica becomes visible to the others only when they restart. A related consequence:
+  received it. A running replica picks up what the others wrote only as fast as it re-reads the
+  store, and a reload is not one of those reads: it re-reconciles `config/mcp.toml` and CRDs
+  without touching the store. Set `SYNAPSE_REGISTRY_RESYNC_SECS` to re-read it periodically, which
+  bounds how stale a replica can be by that interval (a declarative entry keeps winning over a
+  persisted row of the same name, and a write the replica has just made is never rolled back);
+  leave it unset — the default — and a registration or deregistration made on one replica
+  becomes visible to the others only when they restart. Propagation is never instant either way,
+  so two replicas can disagree for up to one interval. A related consequence, which the re-sync
+  bounds but does not remove:
   because a deregistration decides whether there is anything to tombstone by reading the replica's
-  own memory, deregistering through replica A a row that replica B created after A last loaded
-  answers "not registered" and leaves B's row live in the store. Without
+  own memory, deregistering through replica A a row that replica B created after A last read the
+  store answers "not registered" and leaves B's row live in the store. Without
   `SYNAPSE_REGISTRY_BACKEND`, runtime registrations are in memory only and are lost on restart.
   Seed servers that must be identical fleet-wide via `config/mcp.toml` (`SYNAPSE_MCP_PATH`) or a
   `SynapseMcpServer` CRD, which every replica re-reads on boot and on every reload.
@@ -35,10 +42,14 @@ supported:
   a permanent tombstone (see [Registration](registration.md#tombstones)) — so repeated
   register/deregister cycles accumulate rows that nothing prunes; the expiry sweep
   (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`) deliberately never deletes a tombstone. Every row is read
-  back by every replica at every boot, so growth here is paid at startup on each one. A replica's
-  unscoped boot-time read stops at 50,000 rows and logs a warning naming how many it fetched;
+  back by every replica at every boot — and on every re-sync tick where
+  `SYNAPSE_REGISTRY_RESYNC_SECS` is set — so growth here is paid at startup on each one, and again
+  per interval. That unscoped read stops at 50,000 rows and logs a warning naming how many it
+  fetched;
   registrations beyond that point are not loaded and will resolve at an ancestor scope or not at
-  all. Until quotas exist, bound this by operator policy at the edge.
+  all. A configured re-sync also records `synapse_registry_resync_total{outcome="truncated"}` when
+  a tick hits that cap, so a partially-loaded replica is visible in metrics rather than only in
+  logs. Until quotas exist, bound this by operator policy at the edge.
 - **Delegated user OAuth to upstream MCP servers.** There is no user-consent flow,
   authorization-code exchange, per-user token store, or refresh handling. An OAuth-protected
   upstream still needs a static credential supplied in a registration's `headers`; see

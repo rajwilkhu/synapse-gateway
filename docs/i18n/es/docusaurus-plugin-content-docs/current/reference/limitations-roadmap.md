@@ -99,12 +99,14 @@ no se admite:
 - **Compatibilidad con SSE** para servidores upstream que solo hablan el transporte HTTP+SSE
   heredado.
 - **Recursos, prompts y otras capacidades MCP** más allá de `tools/list` y `tools/call`.
-- **Propagación entre réplicas de los registros creados en caliente.** Con
+- **Propagación inmediata entre réplicas de los registros creados en caliente.** Con
   `SYNAPSE_REGISTRY_BACKEND` definido, los registros creados mediante `POST /mcp/servers` o
   `POST /internal/mcp/servers` son duraderos, se comparten a través del almacén de registros y
-  sobreviven a un reinicio, pero una réplica en ejecución carga ese almacén solo al arrancar —no en
-  una recarga—, así que un registro hecho en una réplica se vuelve visible para las demás cuando
-  estas se reinician. Sin esa variable, los registros creados en caliente viven solo en memoria.
+  sobreviven a un reinicio. Una réplica en ejecución relee ese almacén al arrancar y, si
+  `SYNAPSE_REGISTRY_RESYNC_SECS` está definido, con ese intervalo —nunca en una recarga—, así que
+  un registro hecho en una réplica llega a las demás dentro de un intervalo, o solo cuando estas se
+  reinician si la resincronización se deja desactivada (el valor por defecto). Sin la variable de
+  backend, los registros creados en caliente viven solo en memoria.
 - **OAuth delegado de usuario hacia servidores MCP upstream.** Sin flujo de consentimiento de
   usuario, intercambio de código de autorización, almacén de tokens por usuario ni gestión de
   refresco; un upstream protegido por OAuth necesita una credencial estática en los `headers` de un

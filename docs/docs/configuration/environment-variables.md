@@ -126,18 +126,21 @@ See [Tenant attribution](../guides/tenant-attribution.md) for the attribution he
 
 See [MCP registration](../synapse-family/mcp/registration.md#durable-registration-store) for the
 scope model these variables make durable, and the
-[MCP roadmap](../synapse-family/mcp/roadmap.md) for what they do *not* make cross-replica.
+[MCP roadmap](../synapse-family/mcp/roadmap.md) for what is and is not cross-replica.
 
 | Variable | Default | Description |
 |---|---|---|
 | `SYNAPSE_REGISTRY_BACKEND` | — | Durable store for tenant-scoped MCP server registrations: `sqlite` or `postgres`. Unset or empty attaches no store and the registry stays in memory only, exactly as before — runtime registrations are then lost on restart. A value naming a backend this binary was not compiled with (`registrations-sqlite` / `registrations-postgres`, neither of them default features) stops the gateway at startup. |
 | `SYNAPSE_REGISTRY_DSN` | — | Connection string for the registration store — its own pool, independent of `SYNAPSE_LEDGER_*`'s and `SYNAPSE_TASKS_*`'s. Required once `SYNAPSE_REGISTRY_BACKEND` is set: naming a backend with no non-empty DSN stops the gateway at startup rather than running silently storeless. Both backends create their schema on connect, so there is no separate migration step. |
 | `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS` | `60` | How often, in seconds, a background worker deletes expired registration rows from the store. Only started when a store is attached. `0` disables the sweep entirely; a value that is not a non-negative integer silently falls back to the default rather than failing startup. Records `synapse_registry_expiry_sweep_total{outcome}`. |
+| `SYNAPSE_REGISTRY_RESYNC_SECS` | — (off) | How often, in seconds, a running replica re-reads the store so a registration, pause, or deregistration made on another replica reaches this one **without restarting it**. Unset, empty, `0`, or any value that is not a non-negative integer leaves it off, which is the pre-existing behavior; only started when a store is attached. Records `synapse_registry_resync_total{outcome}`, including `outcome="truncated"` alongside that tick's own outcome when the read hit the 50,000-row cap. |
 
-Registrations are loaded from the store into memory **once, at boot**, before `config/mcp.toml` and
+Registrations are loaded from the store into memory at boot, before `config/mcp.toml` and
 `SynapseMcpServer` CRDs are reconciled — so a declarative entry deterministically overrides a stale
 persisted row of the same name. A hot-reload re-reconciles the declarative sources but never
-re-reads the store.
+re-reads the store. `SYNAPSE_REGISTRY_RESYNC_SECS` adds a periodic re-read that *does*; it keeps
+declarative entries winning over persisted rows of the same name, and never rolls back a write this
+replica has just made.
 
 ## A2A durable tasks {#a2a-durable-tasks}
 

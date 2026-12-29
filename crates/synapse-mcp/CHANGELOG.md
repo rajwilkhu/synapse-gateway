@@ -68,6 +68,15 @@
     before the first `reconcile_declarative`). Writes are write-through, never write-behind: a
     failed store write leaves memory unchanged. `McpRegistry::new` keeps the store `None`, so a
     storeless registry — including the standalone loopback router — is unchanged.
+  - Added `McpRegistry::resync` — the same unscoped read applied to a map that is already in use,
+    so a registration made on another replica becomes visible **without restarting this one**
+    (`synapse-gateway` drives it from `SYNAPSE_REGISTRY_RESYNC_SECS`). Unlike `hydrate` it merges
+    rather than loads: it leaves a declarative fleet row in place (that invariant is held at boot
+    only by `hydrate`-then-`reconcile_declarative` ordering, which a re-read would otherwise
+    undo), leaves a write this replica made while the read was in flight in place — a tombstone
+    included — keeps a masking row whatever its `expires_at`, and removes nothing, since a row
+    absent from a capped, row-skipping read is not evidence it is gone. Convergence is therefore
+    eventual, with the same last-writer-wins contract `register_scoped` already documents.
   - Re-exported `synapse_registration_store`'s `RegistrationSource`; `McpScope`,
     `ScopedRegistration`, and `Visibility` come from that crate directly.
 - **Declarative hot-reload reconciliation & header expansion (`registry`, `seed`)**:

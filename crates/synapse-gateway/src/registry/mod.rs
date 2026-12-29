@@ -97,7 +97,9 @@ use zeroize::Zeroizing;
 /// backend before it stops and warns.
 ///
 /// `list_all` is an unscoped `SELECT` read in full by **every replica at
-/// every boot**, and the rows behind it are tenant-driven: self-service
+/// every boot** — and, where `SYNAPSE_REGISTRY_RESYNC_SECS` is set, on
+/// every re-sync tick as well (`spawn_registration_resync`) — and the
+/// rows behind it are tenant-driven: self-service
 /// registration is not rate-limited or capped per scope, and every
 /// `DELETE` leaves a permanent `Shadowed` tombstone behind (see
 /// `docs/.../mcp/registration.md`'s roadmap note). Without a cap, one
@@ -110,7 +112,10 @@ use zeroize::Zeroizing;
 ///
 /// 50_000 is chosen to sit far above any plausible legitimate fleet while
 /// still bounding a single boot's allocation; the warning, not the number,
-/// is the part an operator acts on.
+/// is the part an operator acts on — and since a periodic re-sync re-pays
+/// that read on a timer, the warning is now accompanied by a metric
+/// (`registry_resync("truncated")`, via [`list_all_truncations`]) rather
+/// than being the only signal.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 pub(crate) const MAX_LIST_ALL_ROWS: i64 = 50_000;
 
@@ -569,8 +574,9 @@ pub(crate) fn headers_from_column_or_mask(
                 "MCP registration headers could not be decoded and this row does not mask its \
                  parent scope, so it is REFUSED rather than served with no credential: a \
                  visible registration with an empty header map would dial its upstream \
-                 unauthenticated. On the boot path the row is skipped and its scope resolves \
-                 at its parent. Remedy: restore SYNAPSE_REGISTRY_ENCRYPTION_KEY, re-register \
+                 unauthenticated. On an unscoped read — boot, or a periodic re-sync — the row \
+                 is skipped and its scope resolves at its parent, for as long as the column \
+                 stays unreadable. Remedy: restore SYNAPSE_REGISTRY_ENCRYPTION_KEY, re-register \
                  the row with its credential, or DELETE it by hand"
             );
             Err(headers_error_for_row(&identity, error))
@@ -616,6 +622,14 @@ pub(crate) fn headers_error_for_row(
 /// store from starting** — not degraded, dead. A process that starts having
 /// skipped one unreadable row, naming it in a warning, is a strictly better
 /// outcome than a process that never starts.
+///
+/// It is no longer *only* the boot path: `McpRegistry::resync` calls the
+/// same read on a timer (`spawn_registration_resync`), where an `Err`
+/// costs one tick rather than the process. That does not change the
+/// decision above — the boot caller is still the one that cannot survive an
+/// `Err` — but it does mean a row skipped here is skipped repeatedly, and
+/// the warning below recurs until the row is fixed rather than appearing
+/// once per restart.
 ///
 /// The distinction this keeps is deliberate and narrow:
 ///
@@ -706,14 +720,52 @@ pub(crate) fn is_list_all_truncated(fetched: usize, limit: i64) -> bool {
     fetched > limit.max(0) as usize
 }
 
+/// How many times an unscoped read has truncated in this process.
+///
+/// A process-global counter rather than a return value because the place
+/// that *knows* (a backend's `list_all`, deep inside a trait method whose
+/// signature is shared with every third-party implementation) and the place
+/// that can *report* (`spawn_registration_resync`, which holds the
+/// metrics handle) cannot be connected any other way without widening that
+/// trait. Monotonic, never reset: callers compare two readings rather than
+/// trusting an absolute value, so a boot-time truncation is reported on the
+/// first tick after it instead of being lost.
+///
+/// Gated on the union of its reader's and its writer's features, not on
+/// either alone: `spawn_registration_resync` reads it under `server` and
+/// only the `registrations-*` backends ever increment it, so a
+/// `server`-only build observes a counter that never moves, and
+/// `--no-default-features` compiles neither it nor its reader (where a
+/// narrower gate would leave dead code behind).
+#[cfg(any(
+    feature = "server",
+    feature = "registrations-sqlite",
+    feature = "registrations-postgres"
+))]
+static LIST_ALL_TRUNCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current reading of [`LIST_ALL_TRUNCATIONS`].
+#[cfg(any(
+    feature = "server",
+    feature = "registrations-sqlite",
+    feature = "registrations-postgres"
+))]
+pub(crate) fn list_all_truncations() -> u64 {
+    LIST_ALL_TRUNCATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Warn when an unscoped read had to truncate, so a partial hydration is
-/// never silent. See [`MAX_LIST_ALL_ROWS`] and [`is_list_all_truncated`].
+/// never silent, and bump [`LIST_ALL_TRUNCATIONS`] so the warning is not
+/// the *only* signal — a log line is not something a dashboard alerts on,
+/// and a replica missing some registrations otherwise looks healthy. See
+/// [`MAX_LIST_ALL_ROWS`] and [`is_list_all_truncated`].
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 pub(crate) fn warn_if_list_all_truncated(fetched: usize, limit: i64) {
     // A plain guard rather than a `match` on the predicate: clippy's
     // `match_like_matches_macro` rejects the two-arm form for a boolean, and
     // there is no second outcome to express.
     if is_list_all_truncated(fetched, limit) {
+        LIST_ALL_TRUNCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(
             limit,
             "MCP registration store holds more rows than an unscoped read will fetch; \
@@ -1100,6 +1152,78 @@ pub fn spawn_expiry_sweep(
     })
 }
 
+/// Periodically calls [`synapse_mcp::McpRegistry::resync`] so a
+/// registration made on one replica reaches this one **without restarting
+/// it** — the gap `hydrate`-at-boot alone leaves open. Mirrors
+/// [`spawn_expiry_sweep`] exactly in shape (`interval`, `metrics`,
+/// `shutdown_rx` → `JoinHandle`), including the zero-interval guard that
+/// returns before the first tick, so `SYNAPSE_REGISTRY_RESYNC_SECS=0`
+/// disables the task rather than spinning. A failure is logged *and*
+/// recorded (`registry_resync("ok"|"error")`) and the next tick tries
+/// again; a re-sync is idempotent, so there is nothing to roll back.
+///
+/// Takes the registry rather than the store because the merge is a
+/// registry-level decision — see `McpRegistry::resync` for what it must
+/// not overwrite. `main.rs` only spawns this when a store is actually
+/// attached; a storeless registry's `resync` is a no-op that would tick
+/// forever reading nothing.
+///
+/// **Truncation is surfaced here, as `registry_resync("truncated")`, in
+/// addition to that tick's own outcome** (so the labels sum to more than
+/// the number of ticks, deliberately). An unscoped read stops at
+/// [`MAX_LIST_ALL_ROWS`] and otherwise says so only in a log line, which
+/// means a replica that has silently failed to load some registrations
+/// looks healthy on every dashboard. The counter behind
+/// [`list_all_truncations`] is bumped by whichever backend truncated, so
+/// this reports a truncation at boot too — on the first tick after it,
+/// rather than never.
+#[cfg(feature = "server")]
+pub fn spawn_registration_resync(
+    registry: Arc<synapse_mcp::McpRegistry>,
+    interval: std::time::Duration,
+    metrics: Arc<crate::telemetry::GatewayMetrics>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if interval.is_zero() || *shutdown_rx.borrow_and_update() {
+            return;
+        }
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow_and_update() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let truncations_before = list_all_truncations();
+                    match registry.resync().await {
+                        Ok(0) => metrics.registry_resync("ok"),
+                        Ok(applied) => {
+                            metrics.registry_resync("ok");
+                            tracing::info!(
+                                applied,
+                                "re-synced MCP registrations from the registration store"
+                            );
+                        }
+                        Err(error) => {
+                            metrics.registry_resync("error");
+                            tracing::warn!(%error, "MCP registration re-sync failed");
+                        }
+                    }
+                    if list_all_truncations() > truncations_before {
+                        metrics.registry_resync("truncated");
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[cfg(all(test, feature = "registrations-sqlite"))]
 mod tests {
     use super::*;
@@ -1131,6 +1255,35 @@ mod tests {
                     "an unrecognised visibility {raw:?} must fail closed to masking"
                 );
             });
+    }
+
+    /// A truncating unscoped read advances [`list_all_truncations`], and a
+    /// read that fits does not — the half of
+    /// `registry_resync("truncated")` that is testable without a table of
+    /// 50_001 rows.
+    ///
+    /// Deltas, not absolutes: the counter is process-global and every other
+    /// test in this binary shares it, so an absolute assertion would couple
+    /// this test to execution order. The non-truncating call is asserted
+    /// first and separately, because a counter bumped unconditionally
+    /// would satisfy the second assertion on its own.
+    #[test]
+    fn a_truncating_unscoped_read_is_counted_and_a_full_one_is_not() {
+        let before = list_all_truncations();
+        warn_if_list_all_truncated(50_000, MAX_LIST_ALL_ROWS);
+        assert_eq!(
+            list_all_truncations(),
+            before,
+            "a table holding exactly the cap truncated nothing and must not be counted"
+        );
+
+        warn_if_list_all_truncated(50_001, MAX_LIST_ALL_ROWS);
+        assert_eq!(
+            list_all_truncations(),
+            before + 1,
+            "the probe row coming back means registrations were left unloaded, which must be \
+             visible in metrics and not only in a log line"
+        );
     }
 
     /// A distinct 32-byte key per `byte`, built the way a deployment's is:

@@ -169,6 +169,18 @@ pub struct GatewayMetrics {
     /// below exactly, so a store outage is visible in metrics, not just
     /// logs.
     registry_expiry_sweeps: Counter<u64>,
+    /// One background MCP-registration re-sync attempt (`"ok"` or
+    /// `"error"`), for `synapse_registry_resync_total{outcome}`
+    /// (`registry::spawn_registration_resync`, Task 5) — the sibling of
+    /// `registry_expiry_sweeps` above, for the same reason.
+    ///
+    /// Also carries `"truncated"`, emitted **in addition to** that tick's
+    /// `ok`/`error` when the unscoped read hit `MAX_LIST_ALL_ROWS`, so the
+    /// labels deliberately sum to more than the number of ticks. Without
+    /// it, a replica that silently failed to load some registrations is
+    /// indistinguishable from a healthy one on every dashboard — the cap
+    /// is otherwise reported by a log line alone.
+    registry_resyncs: Counter<u64>,
     /// Per-agent active-task count backing `a2a_tasks_active`'s gauge, since
     /// an OTel `Gauge` records an absolute value rather than a delta: this is
     /// the running count the delta is computed against. `task_id` threading
@@ -277,6 +289,7 @@ impl GatewayMetrics {
             registry_expiry_sweeps: meter
                 .u64_counter("synapse_registry_expiry_sweep_total")
                 .build(),
+            registry_resyncs: meter.u64_counter("synapse_registry_resync_total").build(),
             active_tasks_by_agent: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -766,6 +779,15 @@ impl GatewayMetrics {
     /// `"error"`) — see `registry::spawn_expiry_sweep`.
     pub fn registry_expiry_sweep(&self, outcome: &'static str) {
         self.registry_expiry_sweeps
+            .add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
+    /// One background MCP-registration re-sync attempt (`"ok"` or
+    /// `"error"`), or `"truncated"` alongside it when that attempt's
+    /// unscoped read hit the row cap — see
+    /// `registry::spawn_registration_resync`.
+    pub fn registry_resync(&self, outcome: &'static str) {
+        self.registry_resyncs
             .add(1, &[KeyValue::new("outcome", outcome)]);
     }
 }
@@ -1389,6 +1411,32 @@ mod tests {
         for expected in [
             r#"synapse_registry_expiry_sweep_total{outcome="ok"} 2"#,
             r#"synapse_registry_expiry_sweep_total{outcome="error"} 1"#,
+        ] {
+            assert!(
+                text.lines().any(|l| l == expected),
+                "missing `{expected}` in:\n{text}"
+            );
+        }
+    }
+
+    /// The re-sync counter exports under its own Prometheus name, with all
+    /// three labels the spawner can emit — `truncated` included, which is
+    /// recorded *alongside* an `ok` rather than instead of it, so the two
+    /// appear together here exactly as they would on a tick that truncated.
+    #[cfg(feature = "server")]
+    #[test]
+    fn registry_resync_instrument_exports_prometheus_name() {
+        let (m, exporter) = test_metrics();
+        m.registry_resync("ok");
+        m.registry_resync("ok");
+        m.registry_resync("truncated");
+        m.registry_resync("error");
+        let text = scrape(&exporter);
+
+        for expected in [
+            r#"synapse_registry_resync_total{outcome="ok"} 2"#,
+            r#"synapse_registry_resync_total{outcome="truncated"} 1"#,
+            r#"synapse_registry_resync_total{outcome="error"} 1"#,
         ] {
             assert!(
                 text.lines().any(|l| l == expected),

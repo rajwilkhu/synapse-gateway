@@ -197,22 +197,32 @@ pub trait RegistrationStore: Send + Sync {
     /// every persisted row back into memory at boot, across every tenant
     /// and workspace a fresh process — or a second replica — has never
     /// seen before, not just a scope a caller already knows to ask about.
+    /// `McpRegistry::resync` then re-reads it, periodically, for the same
+    /// reason applied to a *running* replica: a registration made
+    /// elsewhere is at a scope this process has no reason to ask about by
+    /// name. A backend may therefore be called here repeatedly for the
+    /// life of the process, not once at startup.
     ///
     /// Ordering is unspecified beyond being stable for a given backend
     /// (the in-tree backends sort ascending by `(tenant, workspace,
-    /// name)`). There is no keyset cursor: hydration reads the whole table
-    /// once at boot rather than paging through it the way an
+    /// name)`). There is no keyset cursor: both callers read the whole
+    /// table in one call rather than paging through it the way an
     /// admin-facing listing (`list_for_scope`) must.
     ///
     /// **A backend may cap how many rows it returns, and may omit a row it
-    /// could not decode — neither is an error.** Both exist because this is
-    /// the *boot* path and its input is tenant-driven:
+    /// could not decode — neither is an error.** Both exist because this
+    /// read is on the *boot* path and its input is tenant-driven:
     ///
     /// - A cap bounds what one tenant's unbounded `POST`/`DELETE` history
     ///   (self-service registration is not rate-limited or capped per
     ///   scope, and every `DELETE` leaves a permanent tombstone) can make
-    ///   every replica allocate at startup. The in-tree backends cap at
-    ///   50_000 rows and warn when they hit it.
+    ///   every replica allocate at startup — and, with a periodic re-sync
+    ///   configured, on every tick thereafter. The in-tree backends cap at
+    ///   50_000 rows and warn when they hit it; a caller that re-reads on a
+    ///   timer should surface that truncation more loudly than a log line,
+    ///   since a replica missing some registrations otherwise looks
+    ///   healthy (`synapse-gateway` records
+    ///   `synapse_registry_resync_total{outcome="truncated"}`).
     /// - An undecodable row is logged (naming its tenant, workspace and
     ///   name) and skipped rather than returned as `Err`, because an `Err`
     ///   here stops a replica booting at all: a process that starts having

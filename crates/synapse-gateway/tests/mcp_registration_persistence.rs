@@ -736,3 +736,437 @@ async fn a_row_whose_visibility_does_not_parse_survives_the_expiry_sweep() {
         "and the row itself must still be in the store, credential and all"
     );
 }
+
+/// Task 5, the headline claim: a registration made on one replica becomes
+/// visible to another **without restarting it**.
+///
+/// The `hydrate` test above proves the same store reaches a second replica
+/// at *boot*; this one proves a running replica converges on its own. The
+/// pre-resync assertion is the control that makes the post-resync one mean
+/// something: without it, a registry that happened to share memory with
+/// the writer would pass just as well.
+#[tokio::test]
+async fn a_resync_makes_another_replicas_registration_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "resync-visibility.db");
+
+    let store_1: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    let replica_1 = McpRegistry::with_store(store_1);
+
+    // Replica 2 boots first, over the same DSN, and hydrates an empty store.
+    let store_2: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    let replica_2 = McpRegistry::with_store(store_2);
+    assert_eq!(
+        replica_2.hydrate().await.unwrap(),
+        0,
+        "replica 2 boots before anything is registered"
+    );
+
+    assert!(
+        replica_1
+            .register_scoped(sample(McpScope::fleet(), "erp", "https://erp.internal/mcp"))
+            .await
+    );
+    assert_eq!(
+        replica_2
+            .resolve_scoped_at(&McpScope::fleet(), "erp", Utc::now())
+            .map(|upstream| upstream.url),
+        None,
+        "control: replica 2 cannot see the write before it re-reads the store"
+    );
+
+    assert_eq!(
+        replica_2.resync().await.unwrap(),
+        1,
+        "the one row replica 1 wrote must be applied"
+    );
+    assert_eq!(
+        replica_2
+            .resolve_scoped_at(&McpScope::fleet(), "erp", Utc::now())
+            .map(|upstream| upstream.url),
+        Some("https://erp.internal/mcp".to_string()),
+        "a re-sync must make another replica's registration resolvable without a restart"
+    );
+}
+
+/// A `RegistrationStore` test layer that holds open the race a re-sync has
+/// to survive: `list_all` snapshots the table, announces that it has done
+/// so, and only then waits to be released — so the test can perform a local
+/// write *after* the snapshot was taken and before `resync` applies it.
+///
+/// Not a mock: `upsert` really stores, and `get`/`list_for_scope`/`list_all`
+/// really read back what was stored. The two semaphores are a rendezvous,
+/// not an expectation — `sleep`-based interleaving would be both slower and
+/// flaky, and the window under test is precisely the one a real store's
+/// latency opens.
+struct SnapshotRaceStore {
+    rows: std::sync::Mutex<Vec<ScopedRegistration>>,
+    /// Gains a permit once `list_all` has taken its snapshot.
+    snapshotted: tokio::sync::Semaphore,
+    /// `list_all` waits here for a permit before returning that snapshot.
+    release: tokio::sync::Semaphore,
+}
+
+impl SnapshotRaceStore {
+    fn seeded(rows: Vec<ScopedRegistration>) -> Self {
+        Self {
+            rows: std::sync::Mutex::new(rows),
+            snapshotted: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl RegistrationStore for SnapshotRaceStore {
+    async fn upsert(&self, reg: &ScopedRegistration) -> Result<(), RegistrationStoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        rows.retain(|row| !(row.scope == reg.scope && row.name == reg.name));
+        rows.push(reg.clone());
+        Ok(())
+    }
+
+    async fn get(
+        &self,
+        scope: &McpScope,
+        name: &str,
+    ) -> Result<Option<ScopedRegistration>, RegistrationStoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|row| &row.scope == scope && row.name == name)
+            .cloned())
+    }
+
+    async fn list_for_scope(
+        &self,
+        scope: &McpScope,
+        _limit: usize,
+        _after: Option<&str>,
+    ) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| &row.scope == scope)
+            .cloned()
+            .collect())
+    }
+
+    async fn delete(&self, _scope: &McpScope, _name: &str) -> Result<bool, RegistrationStoreError> {
+        Ok(false)
+    }
+
+    async fn delete_expired(
+        &self,
+        _now: chrono::DateTime<Utc>,
+    ) -> Result<u64, RegistrationStoreError> {
+        Ok(0)
+    }
+
+    async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+        let snapshot = self.rows.lock().unwrap().clone();
+        self.snapshotted.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        Ok(snapshot)
+    }
+}
+
+/// Invariant (a): a re-sync must not clobber a write this replica made
+/// while the re-sync's own read was in flight.
+///
+/// The ordering is the test. `resync` samples the store *before* the local
+/// `register_scoped` lands, so its rows are already stale by the time it
+/// has them — and applying them wholesale would roll this replica's memory
+/// back to a URL its own successful, write-through-persisted registration
+/// had just replaced. A replica that does that reports success to the
+/// tenant and then keeps serving the previous upstream until some later
+/// tick happens to correct it.
+///
+/// A sequential write-then-resync would prove nothing: the store would
+/// already hold the new row, so applying the snapshot would be a no-op and
+/// the assertion would pass under any merge rule, an unconditional
+/// overwrite included. The rendezvous is what makes it load-bearing.
+#[tokio::test]
+async fn a_resync_does_not_clobber_a_write_this_replica_just_made() {
+    let store = Arc::new(SnapshotRaceStore::seeded(vec![sample(
+        McpScope::fleet(),
+        "erp",
+        "https://stale-snapshot.internal/mcp",
+    )]));
+    let registry = Arc::new(McpRegistry::with_store(
+        Arc::clone(&store) as Arc<dyn RegistrationStore>
+    ));
+
+    let resyncing = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        async move { registry.resync().await }
+    });
+
+    // Wait until the re-sync holds a snapshot that predates the write below.
+    store.snapshotted.acquire().await.unwrap().forget();
+    assert!(
+        registry
+            .register_scoped(sample(
+                McpScope::fleet(),
+                "erp",
+                "https://just-registered.internal/mcp"
+            ))
+            .await,
+        "the local write must succeed: it is what the re-sync must not undo"
+    );
+    store.release.add_permits(1);
+    let applied = resyncing.await.unwrap().unwrap();
+
+    assert_eq!(
+        registry
+            .resolve_scoped_at(&McpScope::fleet(), "erp", Utc::now())
+            .map(|upstream| upstream.url),
+        Some("https://just-registered.internal/mcp".to_string()),
+        "a re-sync must not roll back a write this replica made while the re-sync's own read \
+         was in flight"
+    );
+    assert_eq!(
+        applied, 0,
+        "and must report that it applied nothing, rather than counting a row it skipped"
+    );
+}
+
+/// The same race in the direction that matters most: a **tombstone**
+/// written while a re-sync's read was in flight must not be un-masked by
+/// the snapshot that predates it.
+///
+/// `deregister_scoped` does not insert an entry — it flips an existing
+/// one's visibility in place — so it is the one local write that could
+/// easily have been left unstamped, and the consequence of rolling it back
+/// is the sharpest on this surface: the tenant is told the `DELETE`
+/// succeeded while the registration it deleted keeps resolving.
+#[tokio::test]
+async fn a_resync_does_not_un_mask_a_tombstone_this_replica_just_wrote() {
+    let store = Arc::new(SnapshotRaceStore::seeded(Vec::new()));
+    let registry = Arc::new(McpRegistry::with_store(
+        Arc::clone(&store) as Arc<dyn RegistrationStore>
+    ));
+    let tenant = McpScope::tenant("acme");
+
+    assert!(
+        registry
+            .register_scoped(sample(
+                tenant.clone(),
+                "github",
+                "https://tenant.internal/mcp"
+            ))
+            .await
+    );
+
+    let resyncing = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        async move { registry.resync().await }
+    });
+
+    // The snapshot now holds the row as it was *before* the deregistration.
+    store.snapshotted.acquire().await.unwrap().forget();
+    assert_eq!(
+        registry.deregister_scoped(&tenant, "github").await,
+        synapse_mcp::DeregisterOutcome::Tombstoned
+    );
+    store.release.add_permits(1);
+    assert_eq!(
+        resyncing.await.unwrap().unwrap(),
+        0,
+        "the pre-tombstone snapshot row must be skipped"
+    );
+
+    assert_eq!(
+        registry
+            .resolve_scoped_at(&tenant, "github", Utc::now())
+            .map(|upstream| upstream.url),
+        None,
+        "a re-sync must not restore a registration this replica tombstoned while the \
+         re-sync's own read was in flight — the tenant was told the deregistration succeeded"
+    );
+}
+
+/// Invariant (b): declarative config keeps winning over a persisted
+/// `Runtime` row of the same name, on every re-sync, exactly as it does at
+/// boot.
+///
+/// `bootstrap_with_tracer` gets this for free from ordering — `hydrate`
+/// then `reconcile_declarative`, once, with no third call to flip it back
+/// (see `reload.rs`'s
+/// `declarative_mcp_config_overrides_a_persisted_runtime_row_at_boot`). A
+/// re-sync is that third call: it re-reads the very row the declarative
+/// reconcile overrode, so without a rule of its own it would resurrect it
+/// on a timer, silently, minutes after boot — with the operator's GitOps
+/// config still claiming the other URL.
+#[tokio::test]
+async fn a_resync_leaves_a_declarative_row_winning_over_a_persisted_runtime_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "resync-declarative.db");
+
+    let store: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    store
+        .upsert(&sample(
+            McpScope::fleet(),
+            "erp",
+            "https://persisted-runtime.internal/mcp",
+        ))
+        .await
+        .unwrap();
+
+    // Boot: hydrate, then reconcile declaratives — the one ordering that
+    // makes the declarative row win in the first place.
+    let registry = McpRegistry::with_store(Arc::clone(&store));
+    assert_eq!(registry.hydrate().await.unwrap(), 1);
+    registry.reconcile_declarative(vec![synapse_mcp::McpRegistration {
+        name: "erp".to_string(),
+        url: "https://declarative-erp.internal/mcp".to_string(),
+        ttl: None,
+        policy: None,
+        headers: HashMap::new(),
+    }]);
+    let booted = registry
+        .get("erp")
+        .expect("declarative row must be present");
+    assert_eq!(booted.url, "https://declarative-erp.internal/mcp");
+
+    assert_eq!(
+        registry.resync().await.unwrap(),
+        0,
+        "the persisted Runtime row must be skipped, not applied over the declarative one"
+    );
+
+    let after = registry
+        .get("erp")
+        .expect("the declarative row must still be present after a re-sync");
+    assert_eq!(
+        after.url, "https://declarative-erp.internal/mcp",
+        "a re-sync must not resurrect the persisted Runtime row the declarative reconcile \
+         overrode"
+    );
+    assert_eq!(
+        after.source,
+        RegistrationSource::Declarative,
+        "and the surviving row must still be the declarative one"
+    );
+}
+
+/// Addendum A: a masking row whose `expires_at` has **already elapsed**
+/// must survive a re-sync, for the same reason it survives `hydrate` and
+/// the SQL sweep — a mask's whole effect is its presence, and dropping it
+/// resolves the scope at its parent's differently-credentialed upstream
+/// while the tenant believes its server is paused.
+///
+/// The expiry is seeded in the **past**, not the future: a future
+/// `expires_at` sails through an expiry filter untouched, so the
+/// `is_expiry_exempt()` disjunct would never carry the assertion and the
+/// test would pass with the exemption removed. That is exactly how an
+/// earlier task shipped a test whose doc comment described a scenario it
+/// did not set up.
+///
+/// Memory starts empty (no `hydrate` call) so the re-sync is the only
+/// thing that can put the mask there — otherwise "retained" and "never
+/// removed" would be indistinguishable.
+#[tokio::test]
+async fn a_resync_retains_a_disabled_row_whose_expiry_has_already_elapsed() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "resync-elapsed-mask.db");
+    let tenant = McpScope::tenant("acme");
+
+    let store: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    // The operator's fleet seed, inherited by every tenant that has no row.
+    store
+        .upsert(&sample(
+            McpScope::fleet(),
+            "github",
+            "https://fleet.internal/mcp",
+        ))
+        .await
+        .unwrap();
+    // The tenant's own row, paused, carrying a lease that ran out an hour ago.
+    store
+        .upsert(&ScopedRegistration {
+            visibility: Visibility::Disabled,
+            expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            ..sample(tenant.clone(), "github", "https://tenant.internal/mcp")
+        })
+        .await
+        .unwrap();
+
+    let registry = McpRegistry::with_store(Arc::clone(&store));
+    let applied = registry.resync().await.unwrap();
+
+    assert_eq!(
+        registry
+            .resolve_scoped_at(&tenant, "github", Utc::now())
+            .map(|upstream| upstream.url),
+        None,
+        "a paused row whose expiry has elapsed must still mask its parent scope after a \
+         re-sync — dropping it resolves the tenant at the operator's fleet upstream, with the \
+         operator's credentials, while the tenant believes its server is paused"
+    );
+    assert_eq!(
+        applied, 2,
+        "both rows must have been applied: the mask is exempt from the expiry filter, not \
+         merely tolerated by it"
+    );
+    assert_eq!(
+        registry
+            .resolve_scoped_at(&McpScope::tenant("other"), "github", Utc::now())
+            .map(|upstream| upstream.url),
+        Some("https://fleet.internal/mcp".to_string()),
+        "control: a tenant with no row of its own still inherits the fleet seed"
+    );
+}
+
+/// The spawner's zero-interval guard, mirroring `spawn_expiry_sweep`'s:
+/// `SYNAPSE_REGISTRY_RESYNC_SECS=0` must disable the task outright rather
+/// than spin, and must not need a shutdown signal to stop.
+///
+/// Both halves are asserted. The task returning is not on its own proof
+/// that nothing ran, so the store is seeded with a row that any re-sync at
+/// all would make resolvable, and the registry is then checked for it.
+#[tokio::test]
+async fn a_resync_interval_of_zero_never_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "resync-disabled.db");
+
+    let store: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    store
+        .upsert(&sample(
+            McpScope::fleet(),
+            "erp",
+            "https://erp.internal/mcp",
+        ))
+        .await
+        .unwrap();
+
+    let registry = Arc::new(McpRegistry::with_store(Arc::clone(&store)));
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = synapse::registry::spawn_registration_resync(
+        Arc::clone(&registry),
+        std::time::Duration::ZERO,
+        synapse::telemetry::GatewayMetrics::noop(),
+        shutdown_rx,
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("a zero interval must stop the task before its first tick, not spin")
+        .unwrap();
+    assert_eq!(
+        registry
+            .resolve_scoped_at(&McpScope::fleet(), "erp", Utc::now())
+            .map(|upstream| upstream.url),
+        None,
+        "a disabled re-sync must not have read the store at all"
+    );
+}
