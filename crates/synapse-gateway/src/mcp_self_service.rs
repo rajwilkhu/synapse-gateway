@@ -350,14 +350,16 @@ fn is_reserved_server_name(name: &str) -> bool {
 /// [`store_unavailable`] (`registration_store_unavailable`).
 ///
 /// The fourth class used to be outside it and now is not: a request whose
-/// **body never deserialized** is refused by axum's `Json` extractor before
-/// any handler runs, and axum renders those as bare `text/plain` with no
-/// envelope and no code at all (`422` for a missing or mistyped field,
-/// `400` for malformed JSON, `415` for the wrong content type). A missing
-/// required field is the likeliest refusal a new client meets, so leaving
-/// the one contract this task exists to provide absent at exactly that
-/// point would be a contract that fails where it is most used.
-/// [`JsonBody`] is the extractor that gives them this envelope.
+/// **body never got as far as a handler** is refused by axum's `Json`
+/// extractor, and axum renders those as bare `text/plain` with no envelope
+/// and no code at all — `422` for a missing or mistyped field, `400` for
+/// malformed JSON or an unreadable one, `415` for the wrong content type,
+/// `413` for a body over `DefaultBodyLimit`. A missing required field is
+/// the likeliest refusal a new client meets, so leaving the one contract
+/// this task exists to provide absent at exactly that point would be a
+/// contract that fails where it is most used. [`JsonBody`] is the extractor
+/// that gives them this envelope, and [`json_body_refusal`] carries what
+/// went wrong twice while adding it.
 ///
 /// Within the validation codes, the set is the **complete** one and is
 /// deliberately *not* padded out to the marketplace's ten literals. Those
@@ -454,6 +456,22 @@ enum RefusalCode {
     /// `JsonRejection::MissingJsonContentType`, a `415`. See
     /// [`json_body_refusal`].
     UnsupportedMediaType,
+    /// The body exceeded the maximum axum will buffer — `DefaultBodyLimit`,
+    /// 2 MB unless a route overrides it, and this router does not. A `413`.
+    ///
+    /// Its own code because the remedy is *send less*, and nothing else here
+    /// says that: a body over the limit is often perfectly valid JSON, so
+    /// reporting it as malformed sends a client to debug a payload that was
+    /// never the problem. See [`json_body_refusal`] for how it is told apart
+    /// from the read failure below, which shares one axum variant with it.
+    RequestBodyTooLarge,
+    /// The body could not be read to completion for a reason that is not the
+    /// limit — a client that went away mid-body, a transport fault. A `400`,
+    /// as axum answers it.
+    ///
+    /// Also the code for any **future** `JsonRejection` variant: see
+    /// [`json_body_refusal`]'s catch-all.
+    RequestBodyUnreadable,
     /// `register_scoped_detailed` refused the registration after this
     /// surface's own validators accepted it — the drift detector described
     /// in the comment at [`register_mcp_server`]'s call site;
@@ -498,6 +516,8 @@ impl RefusalCode {
             Self::InvalidRequestBody => "invalid_request_body",
             Self::MalformedRequestBody => "malformed_request_body",
             Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::RequestBodyTooLarge => "request_body_too_large",
+            Self::RequestBodyUnreadable => "request_body_unreadable",
             Self::InvalidRegistration => "invalid_request",
             Self::RegistrationLeaseElapsed => "registration_lease_elapsed",
         }
@@ -505,14 +525,24 @@ impl RefusalCode {
 
     /// The status the code is rendered with.
     ///
-    /// Most refusals blame the request body and are a `400`. The three
-    /// exceptions each blame something else, and each keeps the status it
-    /// already answered with before it had a code: the lease blames the
-    /// **row** (`409`), a body that is well-formed JSON but semantically
-    /// wrong is axum's `422`, and a body sent without
-    /// `Content-Type: application/json` is axum's `415`. Adding the
-    /// envelope is this task's job; restating what status those two deserve
-    /// is not, so they are unchanged.
+    /// Most refusals blame the request body and are a `400`. Four are not,
+    /// and **each answers the status that refusal answered before it had a
+    /// code** — the envelope was this task's job, deciding afresh what
+    /// status any of them deserves was not:
+    ///
+    /// - `409` — the lease blames the **row**, not the body.
+    /// - `422` — axum's, for a body that is syntactically valid JSON but
+    ///   semantically wrong.
+    /// - `415` — axum's, for a body sent without
+    ///   `Content-Type: application/json`.
+    /// - `413` — axum's, for a body over `DefaultBodyLimit`.
+    ///
+    /// That claim was **false for one release of this code**, and the way it
+    /// went false is worth keeping: enveloping the body rejections routed
+    /// the `413` through a catch-all arm, silently downgrading it to a `400`
+    /// that told the caller to fix its JSON. A claim of the form "nothing
+    /// changed" has to be checked against each case it quantifies over, and
+    /// this one was not. See [`json_body_refusal`].
     ///
     /// Exhaustive on purpose — no `_` arm — so that a new variant must
     /// state its status rather than silently inherit `400`.
@@ -526,9 +556,11 @@ impl RefusalCode {
             | Self::UpstreamHostNotPublic
             | Self::InvalidOutboundHeaders
             | Self::MalformedRequestBody
+            | Self::RequestBodyUnreadable
             | Self::InvalidRegistration => StatusCode::BAD_REQUEST,
             Self::InvalidRequestBody => StatusCode::UNPROCESSABLE_ENTITY,
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::RequestBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RegistrationLeaseElapsed => StatusCode::CONFLICT,
         }
     }
@@ -546,9 +578,11 @@ impl RefusalCode {
             | Self::UpstreamHostNotPublic
             | Self::InvalidOutboundHeaders
             | Self::MalformedRequestBody
+            | Self::RequestBodyUnreadable
             | Self::InvalidRegistration => "invalid_request",
             Self::InvalidRequestBody => "unprocessable_entity",
             Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::RequestBodyTooLarge => "payload_too_large",
             Self::RegistrationLeaseElapsed => "conflict",
         }
     }
@@ -579,7 +613,9 @@ impl RefusalCode {
             Self::InvalidOutboundHeaders => Some(Self::InvalidRequestBody),
             Self::InvalidRequestBody => Some(Self::MalformedRequestBody),
             Self::MalformedRequestBody => Some(Self::UnsupportedMediaType),
-            Self::UnsupportedMediaType => Some(Self::InvalidRegistration),
+            Self::UnsupportedMediaType => Some(Self::RequestBodyTooLarge),
+            Self::RequestBodyTooLarge => Some(Self::RequestBodyUnreadable),
+            Self::RequestBodyUnreadable => Some(Self::InvalidRegistration),
             Self::InvalidRegistration => Some(Self::RegistrationLeaseElapsed),
             Self::RegistrationLeaseElapsed => None,
         }
@@ -708,24 +744,74 @@ fn tenant_facing_host_policy(canonical_url: &str) -> Result<(), Refusal> {
 /// anything, so `" https://crm.example.com/mcp"` is a URL it accepts and
 /// this must not call it schemeless.
 ///
-/// **An empty URL is tested before the scheme, and is not a scheme
-/// failure.** `""` — and any whitespace-only spelling, which trims to the
-/// same thing — is *absent*, not plaintext, and `validate_upstream_url`
-/// already says exactly that ("upstream url must not be empty"). Answering
-/// `upstream_not_https` would have a client render "use an https:// address"
-/// at a caller who sent no address at all: a code must not produce a
-/// sentence that is wrong, which is the same rule that split
-/// [`RefusalCode::UpstreamHostNotDnsName`] out of
-/// [`RefusalCode::UpstreamHostNotPublic`].
+/// **`UpstreamNotHttps` is claimed only when the scheme is the rule that
+/// actually fired**, and `InvalidUpstreamUrl` covers everything else — the
+/// conservative direction, because the scheme code is the one that makes a
+/// client say something specific ("use an https:// address") and therefore
+/// the one that can be specifically wrong.
+///
+/// Getting that boundary right took three passes and each failure had the
+/// same shape — a code naming a different rule from the message beside it:
+///
+/// - `""`, and any whitespace-only spelling, is **absent**, not plaintext.
+///   The message is "upstream url must not be empty"; "use an https://
+///   address" would be said to a caller who sent no address.
+/// - `"\u{1}https://crm.example.com/mcp"` **is** https. The message is
+///   "must not contain control characters", and the junk in front only
+///   fools a prefix test.
+/// - `"ftp://crm.example.com/m cp"` is refused for its **whitespace**, not
+///   its scheme — the validator's whitespace guard runs first. A previous
+///   round of this function asserted `upstream_not_https` here and defended
+///   it as "the scheme is the first thing that caller has to fix"; that was
+///   simply wrong about which guard fires, and is the reason this is now
+///   expressed as "did the scheme check even run" rather than as a list of
+///   exceptions to it.
+///
+/// So: the scheme code requires both that `validate_upstream_url` reached
+/// its scheme check ([`reaches_scheme_check`]) and that the URL presents
+/// neither recognised scheme — which is exactly that check's own condition,
+/// so the code and the message now name one rule between them.
+///
+/// A plain `http://` URL never arrives here at all: `validate_upstream_url`
+/// accepts it and [`tenant_facing_host_policy`] is what refuses it, with
+/// this same code. An `http://` URL that fails *some other* guard
+/// (`http://user:pass@…`) is reported for that guard, and its caller meets
+/// the scheme refusal on the next attempt — two steps, each one honest.
 fn upstream_url_code(raw: &str) -> RefusalCode {
     let trimmed = raw.trim().as_bytes();
-    match trimmed.is_empty() {
-        true => RefusalCode::InvalidUpstreamUrl,
-        false => match trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(b"https://") {
-            true => RefusalCode::InvalidUpstreamUrl,
-            false => RefusalCode::UpstreamNotHttps,
-        },
+    let presents_a_recognised_scheme = |prefix: &[u8]| {
+        trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+    match reaches_scheme_check(raw)
+        && !presents_a_recognised_scheme(b"https://")
+        && !presents_a_recognised_scheme(b"http://")
+    {
+        true => RefusalCode::UpstreamNotHttps,
+        false => RefusalCode::InvalidUpstreamUrl,
     }
+}
+
+/// Whether `validate_upstream_url` got as far as inspecting the scheme:
+/// the four guards it applies first, in its order — control characters
+/// (tab excepted), emptiness after trimming, whitespace or control
+/// anywhere, then a fragment or backslash.
+///
+/// **`synapse_mcp::registry`'s `validate_upstream_url` is the source of
+/// truth and this is a second reading of the same rules** — normally the
+/// defect this module's doc warns about. It is tolerable here, and only
+/// here, because this function never accepts or rejects anything: it runs
+/// exclusively on URLs the real validator has already refused, and the
+/// worst a drift can do is pick the less apt of two refusal codes. It can
+/// never make the gate laxer. Each guard has its own case in
+/// `the_scheme_code_is_claimed_only_when_the_scheme_is_the_reported_problem`,
+/// so a reordering there fails a test here rather than shipping a code that
+/// contradicts its own message.
+fn reaches_scheme_check(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !raw.chars().any(|c| c.is_control() && c != '\t')
+        && !trimmed.is_empty()
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !trimmed.contains(['#', '\\'])
 }
 
 /// Validate a registration's `name`/`url`/`headers` with
@@ -1429,22 +1515,68 @@ fn refused(refusal: &Refusal) -> Response {
 /// tripped on, and narrowing which field is missing is not worth reopening
 /// the question of what else the rejection string might carry.
 ///
-/// The catch-all covers `BytesRejection` and whatever else axum adds —
-/// `JsonRejection` is `#[non_exhaustive]`, so there will be a next variant
-/// and it must not silently lose the envelope.
+/// **Read this before adding an arm.** `JsonRejection` is a
+/// `#[non_exhaustive]` foreign enum, which makes the catch-all load-bearing
+/// rather than defensive — and *enumerating a foreign enum's variants is
+/// not the same as enumerating its semantics*. This function has now been
+/// wrong in both of the ways that distinction produces:
+///
+/// 1. A variant's **payload** carried something the envelope must not
+///    repeat. `JsonDataError` renders serde's error, and serde's
+///    `invalid_type` quotes the offending value, so echoing the rejection's
+///    own text would have put a credential in a `422` the moment a caller
+///    sent `"headers": "Bearer …"`. Hence fixed messages describing the
+///    body's *shape*, never its contents, with the field name withheld too:
+///    narrowing which field is missing is not worth reopening what else the
+///    rejection string might carry.
+/// 2. A variant carried a **different status and meaning** from the ones
+///    enumerated beside it. `BytesRejection` was listed in this doc as
+///    covered by the catch-all — so the variant was known — but it is two
+///    refusals wearing one name: `LengthLimitError` is a `413` and
+///    `UnknownBodyError` a `400`. Routing both through "request body is not
+///    valid json" downgraded the `413` and told a caller whose body was
+///    perfectly valid JSON to go and fix its JSON.
+///
+/// So the `BytesRejection` arm asks **axum** which of the two it holds
+/// rather than reading its sub-variants here: `status()` recurses to the
+/// leaf that defines it, and taking the semantics from where they are
+/// stated is the whole point of the lesson above. Its sub-enums are
+/// `#[non_exhaustive]` as well, so matching them structurally would need
+/// nested catch-alls of its own and would be the same mistake one layer
+/// down.
+///
+/// The final catch-all is for a variant that does not exist yet. It answers
+/// [`RefusalCode::RequestBodyUnreadable`] at `400` — deliberately the
+/// vaguest code here, because a variant nobody has read is a variant whose
+/// meaning is unknown, and a specific code would be a specific claim. When
+/// axum adds one, give it an arm.
 fn json_body_refusal(rejection: &JsonRejection) -> Refusal {
     match rejection {
         JsonRejection::JsonDataError(_) => Refusal::new(
             RefusalCode::InvalidRequestBody,
             "request body is missing a required field, or has one of the wrong type",
         ),
+        JsonRejection::JsonSyntaxError(_) => Refusal::new(
+            RefusalCode::MalformedRequestBody,
+            "request body is not valid json",
+        ),
         JsonRejection::MissingJsonContentType(_) => Refusal::new(
             RefusalCode::UnsupportedMediaType,
             "request body must be sent with content-type: application/json",
         ),
+        JsonRejection::BytesRejection(bytes) => match bytes.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Refusal::new(
+                RefusalCode::RequestBodyTooLarge,
+                "request body is larger than this route accepts",
+            ),
+            _ => Refusal::new(
+                RefusalCode::RequestBodyUnreadable,
+                "request body could not be read",
+            ),
+        },
         _ => Refusal::new(
-            RefusalCode::MalformedRequestBody,
-            "request body is not valid json",
+            RefusalCode::RequestBodyUnreadable,
+            "request body could not be read",
         ),
     }
 }
@@ -2133,7 +2265,7 @@ mod tests {
         let codes: Vec<&str> = RefusalCode::all().map(RefusalCode::code).collect();
         assert_eq!(
             codes.len(),
-            12,
+            14,
             "a code was added or removed; check it is also covered by a test that sends a real \
              request: {codes:?}"
         );
@@ -2155,23 +2287,42 @@ mod tests {
     }
 
     /// The status and `type` a code is rendered with come from the code, so
-    /// this is where the pairing is pinned. Three codes are not `400`, and
-    /// each keeps the status it answered with before it had a code: the
-    /// lease blames the **row** (`409`), and axum's two body rejections
-    /// stay at `422` and `415` — see [`RefusalCode::status`]. The surface's
-    /// `404` and `503` are fixed-body responses outside this enum.
+    /// this is where the pairing is pinned. Four codes are not `400`, and
+    /// each answers the status its refusal answered before it had a code:
+    /// the lease blames the **row** (`409`), and axum's three body
+    /// rejections stay at `422`, `415` and `413` — see
+    /// [`RefusalCode::status`], including why that sentence was false for
+    /// one release. The surface's `404` and `503` are fixed-body responses
+    /// outside this enum.
     #[test]
     fn every_code_keeps_the_status_and_class_its_refusal_already_answered_with() {
         RefusalCode::all().for_each(|code| {
+            // Exhaustive, with no `_` arm, for the same reason
+            // `RefusalCode::status` has none: a `_` here would let a new
+            // variant default to `400` and *pass*, so the guarantee would be
+            // weaker in the test than in the code it guards — and a silently
+            // downgraded status is precisely the defect this round fixed.
             let (expected_status, expected_type) = match code {
-                RefusalCode::RegistrationLeaseElapsed => (StatusCode::CONFLICT, "conflict"),
+                RefusalCode::InvalidServerName
+                | RefusalCode::ReservedServerName
+                | RefusalCode::InvalidUpstreamUrl
+                | RefusalCode::UpstreamNotHttps
+                | RefusalCode::UpstreamHostNotDnsName
+                | RefusalCode::UpstreamHostNotPublic
+                | RefusalCode::InvalidOutboundHeaders
+                | RefusalCode::MalformedRequestBody
+                | RefusalCode::RequestBodyUnreadable
+                | RefusalCode::InvalidRegistration => (StatusCode::BAD_REQUEST, "invalid_request"),
                 RefusalCode::InvalidRequestBody => {
                     (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_entity")
                 }
                 RefusalCode::UnsupportedMediaType => {
                     (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
                 }
-                _ => (StatusCode::BAD_REQUEST, "invalid_request"),
+                RefusalCode::RequestBodyTooLarge => {
+                    (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+                }
+                RefusalCode::RegistrationLeaseElapsed => (StatusCode::CONFLICT, "conflict"),
             };
             assert_eq!(code.status(), expected_status, "{code:?}");
             assert_eq!(
@@ -2182,25 +2333,25 @@ mod tests {
         });
     }
 
-    /// Two rules, and the second is the boundary of the first.
+    /// One rule: `upstream_not_https` is claimed **only when the scheme is
+    /// the rule `validate_upstream_url` actually reported**, because it is
+    /// the code that makes a client say something specific ("use an https://
+    /// address") and therefore the one that can be specifically wrong.
     ///
-    /// The scheme is the one `validate_upstream_url` rejection class with
-    /// its own remedy, so it answers its own code however the URL is spelled
-    /// — a client mapping `upstream_not_https` to "use an https:// URL"
-    /// would otherwise miss `ftp://`, the case that needs the sentence most.
-    ///
-    /// But an **absent** URL is not a scheme failure, and must not borrow
-    /// that sentence: the same rule that forbids a code which renders
-    /// something false. The two groups below are exactly that line.
+    /// The second group is a guard per pre-scheme rule in that validator, in
+    /// its order, so a reordering there fails here rather than shipping a
+    /// code that contradicts its own message — the drift risk
+    /// [`reaches_scheme_check`] takes on by reading those rules a second
+    /// time.
     #[test]
-    fn the_scheme_answers_the_scheme_code_but_an_absent_url_is_not_a_scheme_failure() {
+    fn the_scheme_code_is_claimed_only_when_the_scheme_is_the_reported_problem() {
+        // Reached the scheme check and presents neither recognised scheme,
+        // which is that check's own condition — so the message is the scheme
+        // message and the code agrees with it.
         [
             "ftp://crm.example.com/mcp",
-            "http://crm.example.com/mcp",
             "crm.example.com/mcp",
-            // Schemeless *and* otherwise malformed: the scheme is the first
-            // thing a caller has to fix, so it is what the code names.
-            "ftp://crm.example.com/m cp",
+            "gopher://crm.example.com/mcp",
         ]
         .iter()
         .for_each(|url| {
@@ -2212,24 +2363,42 @@ mod tests {
         });
 
         [
-            "https://crm.example.com/mcp",
-            // Case-insensitive, and leading whitespace is trimmed first —
-            // `validate_upstream_url` trims before it inspects anything, so
-            // calling either of these schemeless would be wrong.
-            "HTTPS://crm.example.com/mcp",
-            " https://crm.example.com/mcp",
-            // https, and wrong for some other reason: that other reason is
-            // what the caller has to fix.
-            "https://user:pass@crm.example.com/mcp",
-            "https:///mcp",
-            // Absent, not plaintext. Every whitespace-only spelling trims to
-            // the same thing, and `validate_upstream_url` answers all of
-            // them with "upstream url must not be empty" — telling such a
-            // caller to "use an https:// address" would be a wrong sentence,
-            // so the empty test comes before the scheme test.
+            // Guard 1, control characters (tab excepted): this URL *is*
+            // https, and the junk in front only fools a prefix test. The
+            // message says control characters, so the code must not say
+            // scheme.
+            "\u{1}https://crm.example.com/mcp",
+            "https://crm.example.com/mcp\u{1}",
+            // Guard 2, empty after trimming: absent, not plaintext. Every
+            // whitespace-only spelling trims to the same thing, `"\t"`
+            // included — it survives guard 1's tab exemption and then trims
+            // away.
             "",
             "   ",
             "\t",
+            // Guard 3, whitespace anywhere. The previous round asserted
+            // `upstream_not_https` for this one and defended it as "the
+            // scheme is the first thing to fix"; the validator's whitespace
+            // guard runs *before* its scheme check, so the message says
+            // whitespace and that defence was wrong about which rule fired.
+            "ftp://crm.example.com/m cp",
+            "https://crm.example.com/m cp",
+            // Guard 4, fragment or backslash.
+            "ftp://crm.example.com/mcp#frag",
+            "ftp://crm.example.com\\mcp",
+            // Past the scheme check *with* a recognised scheme, refused by
+            // something later: the later rule is what the message names.
+            // `http://` included — a plain one never reaches this function
+            // (the host policy refuses it, with the scheme code), but one
+            // that also carries userinfo is reported for the userinfo, and
+            // meets the scheme refusal on the caller's next attempt.
+            "https://user:pass@crm.example.com/mcp",
+            "http://user:pass@crm.example.com/mcp",
+            "https:///mcp",
+            // Case-insensitive, and leading whitespace is trimmed first, so
+            // neither of these is called schemeless.
+            "HTTPS://crm.example.com/mcp",
+            " https://crm.example.com/mcp",
         ]
         .iter()
         .for_each(|url| {

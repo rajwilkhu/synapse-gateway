@@ -1253,7 +1253,7 @@ async fn registration_rejects_a_name_is_valid_server_name_refuses() {
 /// case below asserts the code *exactly*, and asserts only that the prose
 /// is still there and still says something.
 ///
-/// Four of `mcp_self_service::RefusalCode`'s twelve codes are pinned
+/// Seven of `mcp_self_service::RefusalCode`'s fourteen codes are pinned
 /// elsewhere, each where its own path is:
 ///
 /// - `registration_lease_elapsed` by
@@ -1263,10 +1263,15 @@ async fn registration_rejects_a_name_is_valid_server_name_refuses() {
 ///   `unsupported_media_type` by
 ///   `a_body_that_never_deserialized_is_refused_with_the_same_envelope`,
 ///   which needs raw body bytes this test's JSON helper cannot express.
+/// - `request_body_too_large` by
+///   `a_body_over_the_size_limit_is_refused_with_its_own_code_and_status`,
+///   which needs a 3 MB body.
 ///
-/// The twelfth, `invalid_request`, is unreachable from this surface today
-/// and is covered by no request deliberately — see
-/// `RefusalCode::InvalidRegistration` for why it exists anyway.
+/// Two are covered by no request, deliberately, and both are documented as
+/// unreachable on their own variants: `invalid_request` needs a registry
+/// rule this surface does not mirror, and `request_body_unreadable` needs a
+/// transport fault mid-body or a `JsonRejection` variant that does not
+/// exist yet.
 #[tokio::test]
 async fn every_refusal_carries_a_stable_reason_code() {
     let registry = Arc::new(McpRegistry::new());
@@ -1740,6 +1745,82 @@ async fn a_body_that_never_deserialized_is_refused_with_the_same_envelope() {
                  its contents — axum's own `JsonDataError` text quotes the value: {rendered}"
             );
         }
+    }
+}
+
+/// A body over axum's `DefaultBodyLimit` answers `413` with a code that
+/// says **send less**, not `400` telling the caller to fix its JSON.
+///
+/// The body here is valid JSON and is refused only for its size, which is
+/// the whole point: the first cut of `JsonBody` routed this through the
+/// catch-all arm and answered
+/// `400 {"code":"malformed_request_body","message":"request body is not
+/// valid json"}` — a wrong sentence *and* a silently downgraded status, on
+/// a payload that was never the problem.
+///
+/// Both routes, and both the body's size and its validity are asserted as
+/// preconditions, so a future change to the limit or to serde cannot leave
+/// this passing for the wrong reason. The router sets no
+/// `DefaultBodyLimit` of its own — only `mcp_gateway`'s proxy route does —
+/// so axum's 2 MB default is what applies.
+#[tokio::test]
+async fn a_body_over_the_size_limit_is_refused_with_its_own_code_and_status() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    // 3 MB of valid JSON: a well-formed body whose only fault is its size.
+    let oversized = json!({
+        "name": "crm",
+        "url": "https://crm.example.com/mcp",
+        "policy": "x".repeat(3 * 1024 * 1024),
+    })
+    .to_string();
+    assert!(
+        oversized.len() > 2 * 1024 * 1024,
+        "precondition: the body must exceed axum's 2 MB default, or this proves nothing"
+    );
+    assert!(
+        serde_json::from_str::<Value>(&oversized).is_ok(),
+        "precondition: the body must be valid JSON, or `malformed_request_body` would be right"
+    );
+
+    for (route, method, uri) in [
+        ("POST", "POST", "/mcp/servers"),
+        ("PUT", "PUT", "/mcp/servers/crm"),
+    ] {
+        let (status, bytes) = request_raw(
+            &app,
+            method,
+            uri,
+            &headers,
+            Some("application/json"),
+            &oversized,
+        )
+        .await;
+        let rendered = String::from_utf8_lossy(&bytes);
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{route}: enveloping a rejection must not change the status it answered with: \
+             {rendered}"
+        );
+        assert_eq!(
+            json_body(&bytes)["error"]["code"],
+            json!("request_body_too_large"),
+            "{route}: a caller over the limit must be told to send less, not to fix its JSON: \
+             {rendered}"
+        );
+        assert_eq!(
+            json_body(&bytes)["error"]["type"],
+            json!("payload_too_large"),
+            "{route}: {rendered}"
+        );
+        assert_eq!(
+            resolves(&registry, &McpScope::tenant("tenant-a"), "crm"),
+            None,
+            "{route}: nothing may be registered from a body that was never read"
+        );
     }
 }
 
