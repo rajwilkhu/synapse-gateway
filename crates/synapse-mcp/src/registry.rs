@@ -1010,6 +1010,66 @@ impl McpRegistry {
         resolved
     }
 
+    /// The row registered at **exactly** `scope` as of `now`, masking rows
+    /// included — the read a caller needs before *rewriting* a row it owns,
+    /// as opposed to resolving one it may merely inherit.
+    ///
+    /// Two differences from [`McpRegistry::resolve_scoped_detailed_at`], and
+    /// both are the reason this exists rather than that being reused:
+    ///
+    /// - **No ancestor-chain walk.** Resolution answers "what would this
+    ///   scope dial", which may be an ancestor's row. A caller asking what
+    ///   it owns must never be handed its parent's registration, or an
+    ///   update of an inherited fleet seed would silently create a tenant
+    ///   row (or, worse, be allowed to rewrite the operator's).
+    /// - **Masking rows are returned, not hidden.** `Shadowed` and
+    ///   `Disabled` both terminate resolution with `None`
+    ///   ([`Visibility::masks_parent_scope`]), so a *paused* row is
+    ///   invisible to every resolving read by design. It is exactly the row
+    ///   a credential rotation on a paused integration has to find, and its
+    ///   `visibility` is exactly what such an update must carry forward.
+    ///
+    /// Expiry is applied as [`McpRegistry::lookup_scope_level`] applies it,
+    /// masking check first: a masking row is returned whatever its
+    /// `expires_at` (nothing reads a mask's expiry — see
+    /// [`Visibility::is_expiry_exempt`]), while an expired `Visible` row is
+    /// reported absent, so this agrees with what a resolving read of the
+    /// same name would conclude. Unlike `lookup_scope_level` it takes only a
+    /// read lock and prunes nothing: a read that answers a question must not
+    /// also mutate the map.
+    ///
+    /// **This reads memory, not the store** — the same source of truth
+    /// resolution uses, so a read-then-write through this method cannot
+    /// disagree with what a later resolve does in this process. It can be
+    /// stale with respect to another replica, which makes any such sequence
+    /// last-writer-wins; that is the documented behaviour of this whole
+    /// surface (`register_scoped` is an upsert) and not something a caller
+    /// should try to repair with optimistic concurrency.
+    pub fn registration_at_scope(
+        &self,
+        scope: &McpScope,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ScopedRegistration> {
+        self.servers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&scope_key(scope, name))
+            .filter(|entry| {
+                entry.visibility.masks_parent_scope() || !is_expired(&entry.upstream, now)
+            })
+            .map(|entry| ScopedRegistration {
+                scope: scope.clone(),
+                name: name.to_string(),
+                url: entry.upstream.url.clone(),
+                policy: entry.upstream.policy.clone(),
+                headers: entry.upstream.headers.clone(),
+                visibility: entry.visibility.clone(),
+                source: entry.upstream.source,
+                expires_at: entry.upstream.expires_at,
+            })
+    }
+
     /// Look up `name` at exactly one scope level (no chain-walking). Returns
     /// `None` when absent at this level (the walk should continue to the
     /// parent), `Some(None)` when the entry here masks its parent scope — a
@@ -2187,6 +2247,116 @@ mod tests {
             "a Disabled row must keep blocking inheritance once its inherited expires_at is in \
              the past, rather than being lazily pruned and un-masking the parent"
         );
+    }
+
+    /// `registration_at_scope` answers "what do I own *here*", which is a
+    /// different question from "what would this scope dial" — and the
+    /// difference is exactly what an update route needs.
+    ///
+    /// Three properties, none of which `resolve_scoped_detailed_at` has: a
+    /// masking row is returned rather than hidden, an ancestor's row is not,
+    /// and the full row (visibility, source, expiry, credential) comes back
+    /// so a caller rewriting it can carry forward what it is not changing.
+    #[tokio::test]
+    async fn registration_at_scope_sees_a_masking_row_and_never_an_ancestors() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        let tenant = McpScope::tenant("acme");
+
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        )
+        .await;
+
+        // A tenant with no row of its own owns nothing here, however much it
+        // *resolves* through the fleet seed above.
+        assert!(
+            r.registration_at_scope(&tenant, "github", now).is_none(),
+            "an inherited fleet row must not be reported as the tenant's own — updating it \
+             would create a tenant row, not update one"
+        );
+        assert!(r
+            .resolve_scoped_at(&tenant, "github", now)
+            .is_some_and(|upstream| upstream.url == "https://fleet.internal/mcp"));
+
+        // Paused, with a credential and an already-elapsed inherited TTL: the
+        // shape a rotation on a disabled integration actually meets.
+        assert!(
+            r.register_scoped(ScopedRegistration {
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer tenant-key".to_string()
+                )]),
+                expires_at: Some(now - chrono::Duration::seconds(10)),
+                ..scoped(
+                    tenant.clone(),
+                    "github",
+                    "https://tenant.internal/mcp",
+                    Visibility::Disabled,
+                )
+            })
+            .await
+        );
+
+        let own = r
+            .registration_at_scope(&tenant, "github", now)
+            .expect("a paused row is still a row the tenant owns, and resolution cannot see it");
+        assert_eq!(own.scope, tenant);
+        assert_eq!(own.url, "https://tenant.internal/mcp");
+        assert_eq!(own.visibility, Visibility::Disabled);
+        assert_eq!(
+            own.headers.get("authorization").map(String::as_str),
+            Some("Bearer tenant-key"),
+            "the retained credential is what makes the pause reversible"
+        );
+        assert_eq!(
+            own.expires_at,
+            Some(now - chrono::Duration::seconds(10)),
+            "a masking row is returned whatever its expiry — nothing reads a mask's expiry, and \
+             dropping it here would make a rotation on a paused row impossible"
+        );
+
+        // The fleet row is still reachable as the fleet's own, so the None
+        // above is about ownership and not about an empty registry.
+        assert!(r
+            .registration_at_scope(&McpScope::fleet(), "github", now)
+            .is_some());
+    }
+
+    /// An expired `Visible` row is reported absent, so this accessor agrees
+    /// with what a resolving read of the same name concludes. It does not
+    /// prune the row, though: a read that answers a question must not also
+    /// mutate the map.
+    #[tokio::test]
+    async fn registration_at_scope_reports_an_expired_visible_row_absent_without_pruning_it() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        let tenant = McpScope::tenant("acme");
+
+        assert!(
+            r.register_scoped(ScopedRegistration {
+                expires_at: Some(now - chrono::Duration::seconds(10)),
+                ..scoped(
+                    tenant.clone(),
+                    "crm",
+                    "https://crm.example.com/mcp",
+                    Visibility::Visible,
+                )
+            })
+            .await
+        );
+
+        assert!(
+            r.registration_at_scope(&tenant, "crm", now).is_none(),
+            "an expired live row is gone as far as every read is concerned"
+        );
+        // Unexpired as of a moment before it lapsed: still there, so the row
+        // was filtered rather than removed by the call above.
+        assert!(r
+            .registration_at_scope(&tenant, "crm", now - chrono::Duration::seconds(20))
+            .is_some());
     }
 
     /// A `Disabled` registration is validated exactly as a `Visible` one is

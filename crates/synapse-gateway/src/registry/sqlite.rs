@@ -64,7 +64,7 @@ use super::{
 /// about a row that failed to decode — see [`skip_undecodable_row`].
 ///
 /// Reads only the three primary-key columns, which are plain `TEXT` and so
-/// still decode when `expires_at`, `headers`, `visibility` or `source` does
+/// still decode when `expires_at`, `headers` or `source` does
 /// not; `unwrap_or_default` covers the case where even those are
 /// unreadable, since a log line about an unidentifiable row still beats no
 /// log line.
@@ -96,7 +96,7 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
         policy: row.try_get("policy").map_err(db_err)?,
         headers: serde_json::from_str(&headers_col)
             .map_err(|e| RegistrationStoreError::Backend(format!("parse headers: {e}")))?,
-        visibility: visibility_from_str(&visibility_col)?,
+        visibility: visibility_from_str(&visibility_col),
         source: source_from_str(&source_col)?,
         expires_at: expires_at_col.map(|s| parse_ts(&s)).transpose()?,
     })

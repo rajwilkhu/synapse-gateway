@@ -548,3 +548,102 @@ async fn a_failed_tombstone_write_leaves_memory_unchanged() {
         .expect("a failed tombstone write must leave the pre-existing registration resolvable");
     assert_eq!(resolved.url, "https://tenant.internal/mcp");
 }
+
+/// A `visibility` value this build cannot parse must be **retained and
+/// treated as masking**, never skipped.
+///
+/// This is the version-skew case, and the direction is the whole point. A
+/// replica running an older build reads a store a newer one writes: it hits
+/// a `visibility` string it does not know, and `skip_undecodable_row`'s
+/// general leniency — right for a bad timestamp or malformed header JSON,
+/// where dropping the row is conservative — is *inverted* here, because
+/// dropping the row removes a **mask**. Resolution then falls through to
+/// the operator's fleet row and the tenant is dialled at the operator's
+/// upstream with the operator's credentials, while believing its server is
+/// off. Silent, and not a bug in the resolver.
+///
+/// `'something-from-the-future'` stands in for whatever the next
+/// visibility is called: nothing in this tree writes it, which is exactly
+/// what makes it the right fixture. The row is written through the store's
+/// own `upsert` first and then rewritten in place with raw SQL, because
+/// there is deliberately no API that can persist an unknown visibility.
+#[tokio::test]
+async fn a_row_whose_visibility_does_not_parse_still_masks_its_parent_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "unknown-visibility.db");
+    let tenant = McpScope::tenant("acme");
+
+    {
+        let store: Arc<dyn RegistrationStore> =
+            Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+        // The operator's fleet seed, inherited by every tenant.
+        store
+            .upsert(&sample(
+                McpScope::fleet(),
+                "github",
+                "https://fleet.internal/mcp",
+            ))
+            .await
+            .unwrap();
+        // The tenant's own row, paused — the mask.
+        store
+            .upsert(&ScopedRegistration {
+                visibility: Visibility::Disabled,
+                ..sample(tenant.clone(), "github", "https://tenant.internal/mcp")
+            })
+            .await
+            .unwrap();
+    }
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&dsn)
+        .await
+        .unwrap();
+    let rewritten = sqlx::query(
+        "UPDATE mcp_registrations SET visibility = 'something-from-the-future' \
+         WHERE tenant = 'acme' AND name = 'github'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(
+        rewritten, 1,
+        "exactly the tenant's row must carry the unknown visibility"
+    );
+    pool.close().await;
+
+    let store: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    let registry = McpRegistry::with_store(Arc::clone(&store));
+    let hydrated = registry.hydrate().await.unwrap();
+
+    // Asserted before the row count, and mapped to `url` rather than
+    // `is_none()`, so that a regression names the upstream that leaked
+    // instead of only reporting that a row went missing.
+    assert_eq!(
+        registry
+            .resolve_scoped_at(&tenant, "github", Utc::now())
+            .map(|upstream| upstream.url),
+        None,
+        "a row whose visibility this build cannot parse must keep masking its parent scope — \
+         skipping it resolves the tenant at the operator's fleet upstream, with the \
+         operator's credentials, while the tenant believes its server is off"
+    );
+    assert_eq!(
+        hydrated, 2,
+        "and the row must have been retained by hydration, not dropped: a dropped row is a \
+         dropped mask"
+    );
+
+    // A control, so the assertion above is about the unknown visibility and
+    // not about the fleet row being unreachable in general.
+    assert_eq!(
+        registry
+            .resolve_scoped_at(&McpScope::tenant("other"), "github", Utc::now())
+            .map(|upstream| upstream.url),
+        Some("https://fleet.internal/mcp".to_string()),
+        "a tenant with no row of its own still inherits the fleet seed"
+    );
+}

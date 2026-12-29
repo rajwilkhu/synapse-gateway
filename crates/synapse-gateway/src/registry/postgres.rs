@@ -109,7 +109,7 @@ fn row_to_registration(row: &PgRow) -> Result<ScopedRegistration, RegistrationSt
         policy: row.try_get("policy").map_err(db_err)?,
         headers: serde_json::from_str(&headers_col)
             .map_err(|e| RegistrationStoreError::Backend(format!("parse headers: {e}")))?,
-        visibility: visibility_from_str(&visibility_col)?,
+        visibility: visibility_from_str(&visibility_col),
         source: source_from_str(&source_col)?,
         expires_at: expires_at_col.map(|s| parse_ts(&s)).transpose()?,
     })

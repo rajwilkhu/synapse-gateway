@@ -163,6 +163,14 @@ pub(crate) fn parse_ts(s: &str) -> Result<DateTime<Utc>, RegistrationStoreError>
 /// Scope-**exact** reads (`get`, `list_for_scope`) are deliberately left
 /// strict: there the caller asked about one row by name, and silently
 /// answering "no such row" would be a worse report than the error.
+///
+/// **One column never reaches this function at all: `visibility`.** Its
+/// decode is total ([`visibility_from_str`]) and an unrecognised value
+/// resolves to a masking row rather than an `Err`, because dropping *that*
+/// row does not conservatively withhold a registration — it removes a mask
+/// and re-points the scope at its parent's differently-credentialed one.
+/// See that function for the version-skew sequence that makes the general
+/// leniency here the wrong default for exactly that one column.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 pub(crate) fn skip_undecodable_row(
     identity: &str,
@@ -249,15 +257,54 @@ pub(crate) fn visibility_to_str(visibility: &Visibility) -> &'static str {
     }
 }
 
+/// Decode a stored `visibility` value — **total**, because for this one
+/// column the direction of the failure matters more than the failure being
+/// reported.
+///
+/// An unrecognised value is not an error and is not dropped: the row is
+/// kept, with a visibility that **masks its parent scope**. That inverts
+/// [`skip_undecodable_row`]'s general leniency, deliberately and only here.
+///
+/// The hazard is version skew, not corruption. A replica running an older
+/// build reads a store a newer one writes, hits a `visibility` string it has
+/// never heard of, and — were this a `Result` — hands
+/// `skip_undecodable_row` an `Err` on the boot path, which logs it and
+/// omits the row from hydration entirely. The replica then holds **no row
+/// at all** at that scope, resolution falls through to the operator's
+/// fleet row, and the tenant is dialled at the operator's upstream with the
+/// operator's credentials while believing its server is off. For a bad
+/// timestamp or malformed header JSON, dropping the row is conservative;
+/// for `visibility` it is the opposite, because dropping the row **removes
+/// a mask**.
+///
+/// `Shadowed` is the substituted state rather than `Disabled` because all
+/// that can be known about an unparseable value is that this build cannot
+/// act on it: masking is the conservative half of the answer, and claiming
+/// the row is a *reversible pause whose credential may be read back out* is
+/// a claim about a state this build has never seen. Anything a future build
+/// means by the value, it still means — nothing here rewrites the stored
+/// column.
+///
+/// Residual, and deliberately not closed here: a row that is undecodable
+/// for some *other* reason as well (an unreadable `expires_at`, say) is
+/// still skipped by `skip_undecodable_row`, mask and all. Only the
+/// visibility-decode failure is covered.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
-pub(crate) fn visibility_from_str(s: &str) -> Result<Visibility, RegistrationStoreError> {
+pub(crate) fn visibility_from_str(s: &str) -> Visibility {
     match s {
-        "visible" => Ok(Visibility::Visible),
-        "shadowed" => Ok(Visibility::Shadowed),
-        "disabled" => Ok(Visibility::Disabled),
-        other => Err(RegistrationStoreError::Backend(format!(
-            "unknown visibility {other:?}"
-        ))),
+        "visible" => Visibility::Visible,
+        "shadowed" => Visibility::Shadowed,
+        "disabled" => Visibility::Disabled,
+        other => {
+            tracing::warn!(
+                visibility = %other,
+                "unrecognised MCP registration visibility; the row is retained and treated as \
+                 masking its parent scope. This is almost certainly a row written by a newer \
+                 build over the same store — dropping it instead would remove a mask and \
+                 resolve that scope at its parent's differently-credentialed registration"
+            );
+            Visibility::Shadowed
+        }
     }
 }
 
@@ -466,6 +513,35 @@ pub fn spawn_expiry_sweep(
 #[cfg(all(test, feature = "registrations-sqlite"))]
 mod tests {
     use super::*;
+
+    /// The three spellings this build writes round-trip, and anything else
+    /// decodes to a row that **masks its parent scope** rather than to an
+    /// error that would get the row dropped from hydration.
+    ///
+    /// Asserted through `masks_parent_scope()` rather than against
+    /// `Visibility::Shadowed` by name: which masking state stands in for an
+    /// unknown value is an implementation choice, while *that it masks* is
+    /// the guarantee — see [`visibility_from_str`] for why skipping the row
+    /// instead would re-point the scope at its parent's upstream.
+    #[test]
+    fn an_unrecognised_visibility_decodes_to_a_masking_row() {
+        Visibility::ALL.iter().for_each(|visibility| {
+            assert_eq!(
+                &visibility_from_str(visibility_to_str(visibility)),
+                visibility,
+                "every spelling this build writes must decode back to itself: {visibility:?}"
+            );
+        });
+
+        ["something-from-the-future", "", "VISIBLE", "visible "]
+            .iter()
+            .for_each(|raw| {
+                assert!(
+                    visibility_from_str(raw).masks_parent_scope(),
+                    "an unrecognised visibility {raw:?} must fail closed to masking"
+                );
+            });
+    }
 
     /// `connect_store` actually connects the sqlite arm end to end, not
     /// just that the match compiles — `connect_store_from_env` (`main.rs`'s

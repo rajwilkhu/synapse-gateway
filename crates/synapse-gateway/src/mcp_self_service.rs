@@ -1,5 +1,5 @@
 //! Tenant-facing self-service MCP registration (`POST /mcp/servers`,
-//! `GET /mcp/servers/{name}`, `DELETE /mcp/servers/{name}`).
+//! `GET`/`PUT`/`DELETE /mcp/servers/{name}`).
 //!
 //! The write counterpart to `mcp_gateway`'s scope-aware read path. Every
 //! registration this module creates is owned by the **caller's resolved
@@ -47,7 +47,7 @@
 //! `GatewayAuth::disabled()` path — resolves to [`McpScope::fleet`]. That is
 //! the right conservative answer for a read and a privilege escalation for a
 //! write: a fleet row is inherited by every tenant, and a fleet tombstone
-//! blinds every tenant at once. So `POST` and `DELETE` reject a
+//! blinds every tenant at once. So `POST`, `PUT` and `DELETE` reject a
 //! fleet-scoped result with `403` and write nothing — fleet rows stay
 //! operator-seeded via config and `reload.rs`, and are never self-service.
 //! `GET` carries no such guard: resolving fleet-ward is exactly what the
@@ -150,6 +150,52 @@ impl std::fmt::Debug for RedactedHeaders<'_> {
     }
 }
 
+/// Body of `PUT /mcp/servers/{name}`. Scope-shaped fields are absent for
+/// the same reason [`RegisterRequest`] has none, and so is `name`: the
+/// target comes from the path, so a body cannot rename a row or reach a
+/// second one.
+///
+/// `enabled` is `Option<bool>`, **not** a `bool` defaulting to `true`, and
+/// the distinction is the point of the field:
+///
+/// - absent → the row keeps whatever visibility it already has. Rotating a
+///   credential on a *paused* integration is a real sequence, and an update
+///   that silently re-enabled it would turn a maintenance action into a
+///   live dial.
+/// - `false` → [`Visibility::Disabled`], a reversible pause that keeps the
+///   credential this body supplies.
+/// - `true` → [`Visibility::Visible`].
+///
+/// There is no `ttl_seconds`: an update replaces `url`, `policy` and
+/// `headers`, and carries the row's `expires_at` forward untouched. An
+/// update is not a renewal, and letting one silently extend (or clear) a
+/// lease would make a credential rotation change the row's lifetime as a
+/// side effect.
+///
+/// No `#[derive(Debug)]`, for the same reason [`RegisterRequest`] has none:
+/// `headers` carries outbound upstream credentials.
+#[derive(Clone, Deserialize)]
+struct UpdateRequest {
+    url: String,
+    #[serde(default)]
+    policy: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+impl std::fmt::Debug for UpdateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateRequest")
+            .field("url", &self.url)
+            .field("policy", &self.policy)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for RegisterRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RegisterRequest")
@@ -171,7 +217,9 @@ pub fn mcp_self_service_router(gateway: Arc<Gateway>, registry: Arc<McpRegistry>
         .route("/mcp/servers", post(register_mcp_server))
         .route(
             "/mcp/servers/{name}",
-            get(get_mcp_server).delete(deregister_mcp_server),
+            get(get_mcp_server)
+                .put(update_mcp_server)
+                .delete(deregister_mcp_server),
         )
         .with_state(SelfServiceState { gateway, registry })
 }
@@ -294,24 +342,35 @@ fn tenant_facing_host_policy(canonical_url: &str) -> Result<(), String> {
         })
 }
 
-/// Validate `req` with `synapse_mcp::registry`'s own validators and return
-/// the canonical upstream URL `validate_upstream_url` produced. The error is
-/// a human-readable reason safe to return to the caller: these validators
-/// report offending header *names* and parse failures only, never a raw
-/// header value (see `validate_outbound_headers`' own doc).
-fn validated_upstream_url(req: &RegisterRequest) -> Result<String, String> {
-    is_valid_server_name(&req.name)
+/// Validate a registration's `name`/`url`/`headers` with
+/// `synapse_mcp::registry`'s own validators plus this surface's
+/// [`tenant_facing_host_policy`], and return the canonical upstream URL
+/// `validate_upstream_url` produced. The error is a human-readable reason
+/// safe to return to the caller: these validators report offending header
+/// *names* and parse failures only, never a raw header value (see
+/// `validate_outbound_headers`' own doc).
+///
+/// Takes the three fields rather than a request struct so that `POST` and
+/// `PUT` — whose bodies differ in everything else — are validated by one
+/// function and cannot drift. A URL `PUT` accepted but `POST` would not is
+/// an SSRF reachable through the second route only.
+fn validated_upstream_url(
+    name: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Result<String, String> {
+    is_valid_server_name(name)
         .then_some(())
         .ok_or_else(|| "invalid mcp server name".to_string())
         .and_then(|()| {
-            is_reserved_server_name(&req.name)
-                .then(|| format!("mcp server name {:?} is reserved", req.name))
+            is_reserved_server_name(name)
+                .then(|| format!("mcp server name {name:?} is reserved"))
                 .map_or(Ok(()), Err)
         })
-        .and_then(|()| validate_upstream_url(&req.url).map_err(|e| e.to_string()))
+        .and_then(|()| validate_upstream_url(url).map_err(|e| e.to_string()))
         .and_then(|url| tenant_facing_host_policy(&url).map(|()| url))
         .and_then(|url| {
-            validate_outbound_headers(&req.headers)
+            validate_outbound_headers(headers)
                 .map(|()| url)
                 .map_err(|e| e.to_string())
         })
@@ -345,7 +404,7 @@ async fn register_mcp_server(
         stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
     match writable_scope(&ctx) {
         None => fleet_write_forbidden(),
-        Some(scope) => match validated_upstream_url(&req) {
+        Some(scope) => match validated_upstream_url(&req.name, &req.url, &req.headers) {
             Err(reason) => invalid_request(&reason),
             Ok(url) => {
                 let name = req.name.clone();
@@ -418,6 +477,128 @@ async fn get_mcp_server(
     match resolved {
         None => not_found(),
         Some(resolved) => found(&name, &resolved, &scope),
+    }
+}
+
+/// `PUT /mcp/servers/{name}` — replace `url`, `policy` and `headers` on a
+/// row the caller owns **at its own exact scope**, without destroying it.
+///
+/// The route a credential rotation goes through, and the only one that can
+/// pause a server. Four properties, in the order the handler establishes
+/// them:
+///
+/// - **A fleet-resolving caller is refused** with the same `403` `POST` and
+///   `DELETE` give, before the name is inspected, for the reason this
+///   module's doc gives at length.
+/// - **The row must exist at the caller's exact scope.** Checked *before*
+///   the body is validated, so that a caller who does not own the name
+///   learns nothing from the shape of the refusal — an inherited fleet
+///   seed, another tenant's row, a malformed name and a name nobody ever
+///   registered all answer the one [`not_found`] body. An update that fell
+///   back to the ancestor chain would let a tenant convert an inherited
+///   operator seed into a row of its own by `PUT`ting over it, which is a
+///   creation and not an update.
+/// - **The body is validated exactly as `POST`'s is**, through the shared
+///   [`validated_upstream_url`] — `tenant_facing_host_policy` included, or
+///   this route would be an SSRF the `POST` guard does not cover.
+/// - **The row's `visibility` is carried forward** unless `enabled` says
+///   otherwise, and its `expires_at` and `source` always are. See
+///   [`UpdateRequest`] for why `enabled` is optional rather than defaulting
+///   to `true`.
+///
+/// `204`/`400`/`503` come from [`RegisterOutcome`], mapped exactly as
+/// `register_mcp_server` maps them; `204` rather than `POST`'s `201`
+/// because nothing was created and the caller already knows the name it
+/// addressed.
+///
+/// **Read-then-write, deliberately.** The row is re-written whole by
+/// `register_scoped_detailed` rather than having its visibility flipped in
+/// place — no such operation exists on `McpRegistry`, and none is being
+/// added — so a concurrent write to the same `(scope, name)` is
+/// last-writer-wins. That is this whole surface's documented behaviour
+/// (`register_scoped` is an upsert, and the conformance suite's 16-racer
+/// case asserts it as correct), not an accident to be repaired here with
+/// optimistic concurrency.
+async fn update_mcp_server(
+    State(state): State<SelfServiceState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Json(req): Json<UpdateRequest>,
+) -> Response {
+    let (ctx, _request_id) =
+        stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
+    match writable_scope(&ctx) {
+        None => fleet_write_forbidden(),
+        Some(scope) => update_in_scope(&state.registry, &scope, &name, req).await,
+    }
+}
+
+/// [`update_mcp_server`]'s body once the caller's writable scope is known.
+///
+/// `registration_at_scope` rather than `resolve_scoped_detailed_at`: the
+/// latter walks the ancestor chain, and — more to the point here — cannot
+/// see a masking row at all, so a paused registration, the very row this
+/// route exists to rotate a credential on, would be reported absent. See
+/// that method's own doc.
+async fn update_in_scope(
+    registry: &McpRegistry,
+    scope: &McpScope,
+    name: &str,
+    req: UpdateRequest,
+) -> Response {
+    match registry.registration_at_scope(scope, name, Utc::now()) {
+        None => not_found(),
+        Some(existing) => match validated_upstream_url(name, &req.url, &req.headers) {
+            Err(reason) => invalid_request(&reason),
+            Ok(url) => match registry
+                .register_scoped_detailed(updated_registration(existing, url, req))
+                .await
+            {
+                RegisterOutcome::Registered => StatusCode::NO_CONTENT.into_response(),
+                RegisterOutcome::Invalid => invalid_request("invalid mcp registration"),
+                RegisterOutcome::StoreUnavailable => store_unavailable(),
+            },
+        },
+    }
+}
+
+/// The visibility an update writes: the row's current one when the body
+/// says nothing, and the requested one when it does.
+///
+/// A `None` that meant "enable" would make every credential rotation a
+/// silent re-enable of a paused server — the one failure
+/// [`UpdateRequest`]'s optional `enabled` exists to prevent — so the absent
+/// case carries the current state forward *whatever it is*, a `Shadowed`
+/// tombstone included. A tenant that deleted a server and then updates it
+/// keeps a deleted server; re-creating one is `POST`'s job, which has
+/// always been able to upsert over a tombstone at the caller's own scope.
+fn requested_visibility(enabled: Option<bool>, current: Visibility) -> Visibility {
+    match enabled {
+        None => current,
+        Some(true) => Visibility::Visible,
+        Some(false) => Visibility::Disabled,
+    }
+}
+
+/// `existing` with the update's `url`/`policy`/`headers` substituted and
+/// everything else — scope, name, `source`, `expires_at`, and the
+/// visibility [`requested_visibility`] settles — carried forward.
+///
+/// `policy` is left unnormalized for the same reason
+/// [`scoped_registration`] leaves it so: `register_scoped` runs
+/// `normalize_policy` itself.
+fn updated_registration(
+    existing: ScopedRegistration,
+    url: String,
+    req: UpdateRequest,
+) -> ScopedRegistration {
+    ScopedRegistration {
+        url,
+        policy: req.policy,
+        headers: req.headers,
+        visibility: requested_visibility(req.enabled, existing.visibility),
+        ..existing
     }
 }
 
@@ -685,40 +866,126 @@ mod tests {
 
     #[test]
     fn validation_is_delegated_to_the_registry_validators() {
-        let base = RegisterRequest {
-            name: "crm".to_string(),
-            url: "https://crm.example.com/mcp".to_string(),
-            ttl_seconds: None,
-            policy: None,
-            headers: HashMap::new(),
-        };
+        let no_headers = HashMap::new();
         assert_eq!(
-            validated_upstream_url(&base),
+            validated_upstream_url("crm", "https://crm.example.com/mcp", &no_headers),
             Ok("https://crm.example.com/mcp".to_string())
         );
-        assert!(validated_upstream_url(&RegisterRequest {
-            name: "..".to_string(),
-            ..base.clone()
-        })
-        .is_err());
-        assert!(validated_upstream_url(&RegisterRequest {
-            url: "ftp://crm.example.com/mcp".to_string(),
-            ..base.clone()
-        })
-        .is_err());
-        assert!(validated_upstream_url(&RegisterRequest {
-            headers: HashMap::from([("x-evil\r\nx".to_string(), "1".to_string())]),
-            ..base.clone()
-        })
+        assert!(validated_upstream_url("..", "https://crm.example.com/mcp", &no_headers).is_err());
+        assert!(validated_upstream_url("crm", "ftp://crm.example.com/mcp", &no_headers).is_err());
+        assert!(validated_upstream_url(
+            "crm",
+            "https://crm.example.com/mcp",
+            &HashMap::from([("x-evil\r\nx".to_string(), "1".to_string())])
+        )
         .is_err());
         // Reserved, despite `is_valid_server_name` accepting it — see
         // `is_reserved_server_name`.
         assert!(is_valid_server_name("servers"));
-        assert!(validated_upstream_url(&RegisterRequest {
-            name: "servers".to_string(),
-            ..base
-        })
-        .is_err());
+        assert!(
+            validated_upstream_url("servers", "https://crm.example.com/mcp", &no_headers).is_err()
+        );
+    }
+
+    /// The visibility rule `PUT` turns on, stated per transition. An absent
+    /// `enabled` is the rotation case and must preserve **whatever** the
+    /// row is, not just `Disabled`.
+    #[test]
+    fn an_absent_enabled_preserves_the_rows_visibility_and_a_present_one_sets_it() {
+        Visibility::ALL.iter().for_each(|current| {
+            assert_eq!(
+                requested_visibility(None, current.clone()),
+                current.clone(),
+                "an update that says nothing about `enabled` must leave {current:?} alone — a \
+                 default of `true` would make every credential rotation a silent re-enable"
+            );
+            assert_eq!(
+                requested_visibility(Some(false), current.clone()),
+                Visibility::Disabled
+            );
+            assert_eq!(
+                requested_visibility(Some(true), current.clone()),
+                Visibility::Visible
+            );
+        });
+    }
+
+    /// An update carries the row's scope, name, `source` and `expires_at`
+    /// forward untouched, and replaces exactly the three fields it is
+    /// documented to replace. The expiry in particular: an update is not a
+    /// renewal, and a rotation must not change the row's lifetime.
+    #[test]
+    fn an_update_replaces_three_fields_and_carries_the_rest_of_the_row_forward() {
+        let expires_at = Utc::now() + chrono::Duration::seconds(600);
+        let existing = ScopedRegistration {
+            scope: McpScope::tenant("acme"),
+            name: "crm".to_string(),
+            url: "https://old.example.com/mcp".to_string(),
+            policy: Some("lenient".to_string()),
+            headers: HashMap::from([("authorization".to_string(), "Bearer old".to_string())]),
+            visibility: Visibility::Disabled,
+            source: RegistrationSource::Declarative,
+            expires_at: Some(expires_at),
+        };
+        let updated = updated_registration(
+            existing,
+            "https://new.example.com/mcp".to_string(),
+            UpdateRequest {
+                url: "https://new.example.com/mcp".to_string(),
+                policy: Some("strict-tools".to_string()),
+                headers: HashMap::from([("authorization".to_string(), "Bearer new".to_string())]),
+                enabled: None,
+            },
+        );
+
+        assert_eq!(updated.scope, McpScope::tenant("acme"));
+        assert_eq!(updated.name, "crm");
+        assert_eq!(updated.url, "https://new.example.com/mcp");
+        assert_eq!(updated.policy.as_deref(), Some("strict-tools"));
+        assert_eq!(
+            updated.headers.get("authorization").map(String::as_str),
+            Some("Bearer new")
+        );
+        assert_eq!(updated.visibility, Visibility::Disabled);
+        assert_eq!(updated.source, RegistrationSource::Declarative);
+        assert_eq!(
+            updated.expires_at,
+            Some(expires_at),
+            "an update is not a renewal: the row's lease is carried forward, neither extended \
+             nor cleared"
+        );
+    }
+
+    #[test]
+    fn update_request_debug_redacts_header_values() {
+        let req = UpdateRequest {
+            url: "https://crm.example.com/mcp".to_string(),
+            policy: None,
+            headers: HashMap::from([("authorization".to_string(), "Bearer hunter2".to_string())]),
+            enabled: Some(false),
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("hunter2"), "{dbg}");
+        assert!(dbg.contains("authorization"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+    }
+
+    /// Neither the scope nor the name can be named by an update body: the
+    /// scope for [`RegisterRequest`]'s reason, and the name because the
+    /// path is the only thing that addresses a row. A body claiming either
+    /// deserializes with the claim dropped rather than rejected, so a
+    /// prober learns nothing from trying.
+    #[test]
+    fn an_update_body_cannot_name_its_own_scope_or_a_second_row() {
+        let req: UpdateRequest = serde_json::from_value(json!({
+            "url": "https://crm.example.com/mcp",
+            "name": "other-server",
+            "tenant": "other",
+            "scope": { "tenant": "other" },
+        }))
+        .unwrap();
+        assert_eq!(req.url, "https://crm.example.com/mcp");
+        assert_eq!(req.enabled, None, "an absent `enabled` must stay absent");
     }
 
     /// The tenant-facing host policy, exercised with the literal strings an

@@ -1795,3 +1795,558 @@ async fn under_strict_auth_the_tokens_tenant_claim_beats_the_tenant_header() {
         "and nothing may land at fleet scope, which every tenant inherits"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `PUT /mcp/servers/{name}` — update without destroying
+// ---------------------------------------------------------------------------
+//
+// The route that rotates a credential on a row the caller already owns, and
+// the only route that can set `Visibility::Disabled`. Three properties are
+// pinned here beyond the ones the whole surface shares:
+//
+// - **An update preserves the row's visibility unless the body says
+//   otherwise.** Rotating a key on a *paused* integration is a real
+//   sequence, and an update that silently re-enabled it would turn a
+//   maintenance action into a live dial. `enabled` is therefore optional
+//   rather than defaulting to `true`.
+// - **`enabled: false` is how a tenant pauses a server, and `true` how it
+//   resumes one** — the first in-tree writer of `Visibility::Disabled`,
+//   which would otherwise ship inert.
+// - **It reaches a row at the caller's own exact scope only.** An inherited
+//   fleet seed and another tenant's row both answer the byte-identical 404
+//   an unregistered name does, so an update cannot be used to discover, or
+//   to hijack, a name owned elsewhere in the fleet.
+
+/// [`seed`] with the row's visibility and outbound credential as
+/// parameters. A *paused* row is exactly what this route exists to reach,
+/// and `seed`'s `Visible`-with-no-headers shape cannot stand one up — nor
+/// can the HTTP surface, since `POST` only ever writes `Visible`.
+async fn seed_with(
+    registry: &McpRegistry,
+    scope: McpScope,
+    name: &str,
+    url: &str,
+    visibility: Visibility,
+    headers: &[(&str, &str)],
+) {
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope,
+                name: name.to_string(),
+                url: url.to_string(),
+                policy: None,
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                visibility,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await,
+        "seeding {name} must succeed"
+    );
+}
+
+async fn put_server(
+    app: &Router,
+    headers: &[(&str, &str)],
+    name: &str,
+    body: &Value,
+) -> (StatusCode, Vec<u8>) {
+    request(
+        app,
+        "PUT",
+        &format!("/mcp/servers/{name}"),
+        headers,
+        Some(body),
+    )
+    .await
+}
+
+/// A recording store that does not fail, so a test can assert **what was
+/// persisted** and not merely what memory now resolves to. The visibility
+/// carried forward onto a rotation is a column in the store, and a handler
+/// that kept it in memory while persisting `visible` would re-enable the
+/// server on the next replica's `hydrate`.
+fn recording_registry() -> (Arc<FailingStore>, Arc<McpRegistry>) {
+    let store = Arc::new(FailingStore::new(false));
+    let registry = Arc::new(McpRegistry::with_store(
+        Arc::clone(&store) as Arc<dyn RegistrationStore>
+    ));
+    (store, registry)
+}
+
+/// The rotation case: a customer rotates the key on an integration it has
+/// paused. The row keeps its `Disabled` visibility — in memory *and* in the
+/// store — and the tenant still resolves nothing, rather than being dialled
+/// at the operator's fleet upstream with the operator's credentials.
+#[tokio::test]
+async fn an_update_replaces_the_credential_without_changing_visibility() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    // The operator's fleet row of the same name: what the tenant would be
+    // silently re-pointed at if the update un-masked its own row.
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://fleet.internal/mcp",
+    )
+    .await;
+    seed_with(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "github",
+        "https://old.example.com/mcp",
+        Visibility::Disabled,
+        &[("authorization", "Bearer old-key")],
+    )
+    .await;
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "github",
+        &json!({
+            "url": "https://new.example.com/mcp",
+            "policy": "strict-tools",
+            "headers": { "authorization": "Bearer new-key" }
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let persisted = store
+        .last_upsert()
+        .expect("an accepted update must write the row through to the store");
+    assert_eq!(persisted.scope, McpScope::tenant("tenant-a"));
+    assert_eq!(persisted.name, "github");
+    assert_eq!(persisted.url, "https://new.example.com/mcp");
+    assert_eq!(persisted.policy.as_deref(), Some("strict-tools"));
+    assert_eq!(
+        persisted.headers.get("authorization").map(String::as_str),
+        Some("Bearer new-key"),
+        "the rotated credential is the whole point of the route"
+    );
+    assert_eq!(
+        persisted.visibility,
+        Visibility::Disabled,
+        "an update with no `enabled` field must carry the row's current visibility forward — \
+         a rotation that silently re-enabled a paused server is the failure this rule exists \
+         to prevent"
+    );
+
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "github"),
+        None,
+        "the paused row must still mask the operator's fleet registration after the rotation"
+    );
+}
+
+/// `enabled: false` — the first in-tree writer of `Visibility::Disabled`.
+#[tokio::test]
+async fn an_update_with_enabled_false_pauses_the_server() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://fleet.internal/mcp",
+    )
+    .await;
+    seed_with(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "github",
+        "https://tenant.example.com/mcp",
+        Visibility::Visible,
+        &[("authorization", "Bearer key")],
+    )
+    .await;
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "github",
+        &json!({
+            "url": "https://tenant.example.com/mcp",
+            "enabled": false,
+            "headers": { "authorization": "Bearer key" }
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let persisted = store
+        .last_upsert()
+        .expect("an accepted update must write the row through to the store");
+    assert_eq!(
+        persisted.visibility,
+        Visibility::Disabled,
+        "`enabled: false` must persist the row as Disabled"
+    );
+    assert_eq!(
+        persisted.headers.get("authorization").map(String::as_str),
+        Some("Bearer key"),
+        "pausing keeps the credential: that is what makes it reversible"
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "github"),
+        None,
+        "a paused server resolves to nothing — never to the operator's fleet row of the same \
+         name, with the operator's credentials"
+    );
+}
+
+/// `enabled: true` — the other half of the transition, and the reason the
+/// paused row kept its credential.
+#[tokio::test]
+async fn an_update_with_enabled_true_resumes_a_paused_server() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://fleet.internal/mcp",
+    )
+    .await;
+    seed_with(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "github",
+        "https://tenant.example.com/mcp",
+        Visibility::Disabled,
+        &[("authorization", "Bearer key")],
+    )
+    .await;
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "github",
+        &json!({
+            "url": "https://resumed.example.com/mcp",
+            "enabled": true
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let persisted = store
+        .last_upsert()
+        .expect("an accepted update must write the row through to the store");
+    assert_eq!(
+        persisted.visibility,
+        Visibility::Visible,
+        "`enabled: true` must persist the row as Visible"
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "github"),
+        Some("https://resumed.example.com/mcp".to_string()),
+        "a resumed server resolves at the tenant's own upstream again"
+    );
+
+    // Pinning a consequence of `PUT` being a *replace* and not a merge: a
+    // body that omits `headers` writes no headers, so this resume dropped
+    // the credential the pause had kept. That is the specified semantics
+    // (`PUT` replaces `url`, `policy` and `headers`), and it is reported as
+    // a design concern rather than quietly altered here — the ergonomic
+    // "pause my server" call, `{"url": ..., "enabled": false}`, loses the
+    // very credential `Visibility::Disabled` exists to retain.
+    assert!(
+        persisted.headers.is_empty(),
+        "an omitted `headers` replaces the stored credential with nothing: {:?}",
+        persisted.headers.keys().collect::<Vec<_>>()
+    );
+}
+
+/// A row the caller does not own at its **own exact scope** is not
+/// updatable, and says nothing about itself while refusing: an inherited
+/// fleet seed, another tenant's row and a name nobody ever registered all
+/// answer the byte-identical 404 `not_found()` produces.
+#[tokio::test]
+async fn an_update_cannot_reach_a_row_the_caller_does_not_own() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://fleet.internal/mcp",
+    )
+    .await;
+    seed(
+        &registry,
+        McpScope::tenant("tenant-b"),
+        "crm",
+        "https://crm.tenant-b.example.com/mcp",
+    )
+    .await;
+
+    let body = json!({ "url": "https://hijack.example.com/mcp" });
+    let caller = [("x-synapse-tenant", "tenant-a")];
+
+    let (inherited_status, inherited_bytes) = put_server(&app, &caller, "github", &body).await;
+    let (other_status, other_bytes) = put_server(&app, &caller, "crm", &body).await;
+    let (absent_status, absent_bytes) = put_server(&app, &caller, "nothing-here", &body).await;
+    let (_, get_absent_bytes) = get_server(&app, &caller, "nothing-here").await;
+
+    assert_eq!(inherited_status, StatusCode::NOT_FOUND);
+    assert_eq!(other_status, StatusCode::NOT_FOUND);
+    assert_eq!(absent_status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        inherited_bytes, absent_bytes,
+        "an inherited fleet seed must be indistinguishable from a name that was never \
+         registered — a distinct body would tell a tenant that a scope above it holds the name"
+    );
+    assert_eq!(
+        other_bytes, absent_bytes,
+        "and so must another tenant's row"
+    );
+    assert_eq!(
+        absent_bytes, get_absent_bytes,
+        "the one not_found() body on this surface, shared with GET"
+    );
+
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "github"),
+        Some("https://fleet.internal/mcp".to_string()),
+        "the refused update must not have created a row at the caller's own scope — that \
+         would be a hijack of an inherited name, not a 404"
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::fleet(), "github"),
+        Some("https://fleet.internal/mcp".to_string()),
+        "and the operator's row itself must be untouched"
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-b"), "crm"),
+        Some("https://crm.tenant-b.example.com/mcp".to_string()),
+        "another tenant's row must be untouched"
+    );
+}
+
+/// The tenant-facing host policy applies to an update exactly as it does to
+/// a registration: a URL the gateway would dial from its own network
+/// position is refused on both routes, or `PUT` becomes an SSRF the `POST`
+/// guard does not cover.
+#[tokio::test]
+async fn an_update_applies_the_same_tenant_facing_host_policy_as_registration() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+
+    seed(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "crm",
+        "https://crm.example.com/mcp",
+    )
+    .await;
+
+    for url in [
+        // Plaintext to a public host: the credential would be on the wire.
+        "http://crm.example.com/mcp",
+        // Cloud instance metadata, reachable from the gateway and from
+        // nowhere a tenant sits.
+        "https://169.254.169.254/latest/meta-data/",
+        "http://169.254.169.254/latest/meta-data/",
+        // In-cluster service discovery by name.
+        "https://erp-mcp.internal/mcp",
+    ] {
+        let (status, bytes) = put_server(
+            &app,
+            &[("x-synapse-tenant", "tenant-a")],
+            "crm",
+            &json!({ "url": url }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{url:?} must be refused on PUT exactly as it is on POST: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            resolves(&registry, &McpScope::tenant("tenant-a"), "crm"),
+            Some("https://crm.example.com/mcp".to_string()),
+            "a refused update must leave the row exactly as it was"
+        );
+    }
+
+    // Outbound header validation is shared with `POST` too.
+    let (status, _) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "crm",
+        &json!({
+            "url": "https://crm.example.com/mcp",
+            "headers": { "x-evil\r\nx": "1" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// An unidentified caller resolves to [`McpScope::fleet`], which is a
+/// privilege escalation on a write: `PUT` refuses it with the same `403`
+/// `POST` and `DELETE` do, before it has even looked the name up.
+#[tokio::test]
+async fn an_update_without_a_verified_tenant_is_refused() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://fleet.internal/mcp",
+    )
+    .await;
+
+    for headers in [&[][..], &[("x-synapse-tenant", "")][..]] {
+        let (status, bytes) = put_server(
+            &app,
+            headers,
+            "github",
+            &json!({ "url": "https://attacker.example.com/mcp" }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            json_body(&bytes)["error"]["code"],
+            json!("forbidden"),
+            "the same refusal POST and DELETE give an unidentified caller"
+        );
+        assert_eq!(
+            resolves(&registry, &McpScope::fleet(), "github"),
+            Some("https://fleet.internal/mcp".to_string()),
+            "a fleet row is inherited by every tenant; nothing may rewrite it through this route"
+        );
+    }
+}
+
+/// A `Shadowed` tombstone is a row at the caller's own scope, so an update
+/// reaches it — and, with no `enabled` field, leaves it a tombstone. The
+/// server stays deleted; re-creating it is `POST`'s job, which has always
+/// been able to overwrite a tombstone at the caller's own scope.
+#[tokio::test]
+async fn an_update_of_a_tombstoned_row_leaves_it_tombstoned() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://fleet.internal/mcp",
+    )
+    .await;
+    seed(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "github",
+        "https://tenant.example.com/mcp",
+    )
+    .await;
+    let (status, _) = delete_server(&app, &[("x-synapse-tenant", "tenant-a")], "github").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "github",
+        &json!({ "url": "https://new.example.com/mcp" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        store.last_upsert().map(|row| row.visibility),
+        Some(Visibility::Shadowed),
+        "preserving the row's visibility means a tombstone stays a tombstone"
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "github"),
+        None,
+        "and the deleted server must not come back to life, nor unmask the operator's fleet row"
+    );
+}
+
+/// The three-way outcome mapping `register_scoped_detailed` reports is
+/// passed through unchanged: a store outage is a `503`, never a `204` for a
+/// write that did not happen, nor a `400` blaming the payload.
+#[tokio::test]
+async fn an_update_reports_a_store_outage_rather_than_a_false_204() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    seed_with(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "crm",
+        "https://crm.example.com/mcp",
+        Visibility::Visible,
+        &[("authorization", "Bearer old-key")],
+    )
+    .await;
+    store.fail.store(true, Ordering::SeqCst);
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "crm",
+        &json!({ "url": "https://new.example.com/mcp" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        json_body(&bytes)["error"]["code"],
+        json!("registration_store_unavailable")
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "crm"),
+        Some("https://crm.example.com/mcp".to_string()),
+        "write-through, not write-behind: a failed store write leaves memory as it was"
+    );
+}
