@@ -328,6 +328,162 @@ fn is_reserved_server_name(name: &str) -> bool {
     name == "servers"
 }
 
+/// The **stable, machine-readable code** a refusal on this surface carries
+/// in `error.code`, beside the human-readable `error.message`.
+///
+/// **The code is the contract; the prose is not.** A client maps a refusal
+/// to a sentence of its own — the marketplace's registration sheet, which
+/// has ten validation literals of its own, is the first — and with prose
+/// alone it would have to string-match English to tell "that name is taken
+/// by a route" from "that host is not publicly routable". A code is what
+/// makes the prose safe to reword. So these strings are append-only:
+/// renaming one is a breaking API change, while every `message` beside them
+/// stays free to change.
+///
+/// **What this set is, exactly:** every code a refusal rendered through
+/// [`refused`] can carry — the `400`s and the `409`. The surface's three
+/// *fixed-body* responses are deliberately outside it, because each has
+/// exactly one byte-identical body and no narrowing to do:
+/// [`not_found`] (`not_found`, whose byte identity is itself a disclosure
+/// guard), [`fleet_write_forbidden`] (`forbidden`) and
+/// [`store_unavailable`] (`registration_store_unavailable`).
+///
+/// Within that, the six validation codes are the **complete** set, and are
+/// deliberately *not* padded out to the marketplace's ten literals. Those
+/// are that client's user-facing vocabulary; a code synapse never emits
+/// would read to the next person as a contract and would be dead the day it
+/// was written.
+///
+/// **No code — and nothing in the message beside it — may carry a
+/// credential or any part of one.** The property is inherited rather than
+/// re-established here, and a new variant must not break it:
+/// `validate_outbound_headers` reports the offending header *name* only and
+/// never its value — even its two value-shaped failures contribute only the
+/// name plus a fixed string, since `http`'s `InvalidHeaderValue` renders as
+/// "failed to parse header value" — and `validate_upstream_url` refuses a
+/// URL carrying userinfo before any message on this surface quotes a host.
+///
+/// Carried in `error.code` rather than in a new top-level field because
+/// that is already where this surface's stable codes live —
+/// `registration_lease_elapsed` among them — and where `error.rs` puts the
+/// code on every `GatewayError`. A second channel would leave `error.code`
+/// saying `invalid_request` on exactly the refusals a client needs to tell
+/// apart. `error.type` stays the broad class, as it already does on this
+/// surface's `409` (`conflict`); `code` is what narrows within it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefusalCode {
+    /// `is_valid_server_name` refused the name.
+    InvalidServerName,
+    /// [`is_reserved_server_name`]: well-formed, but it would shadow one of
+    /// this router's own static segments.
+    ReservedServerName,
+    /// `validate_upstream_url` refused the URL — its whole rejection class
+    /// answers this one code (scheme, userinfo, fragment, backslash,
+    /// whitespace, control characters, empty host, unparseable), since what
+    /// a caller can do about any of them is the same: send a different URL.
+    ///
+    /// Also the code for the two *malformed-URL* arms of
+    /// [`tenant_facing_host_policy`], so that one condition answers one code
+    /// whichever validator happens to catch it first. Both are unreachable
+    /// today — the shared validator parses the URL and rejects an empty host
+    /// before the policy ever runs — and both are kept as a defence rather
+    /// than an assertion that they cannot happen.
+    InvalidUpstreamUrl,
+    /// [`tenant_facing_host_policy`]: the URL is well-formed but not
+    /// `https`.
+    UpstreamNotHttps,
+    /// [`tenant_facing_host_policy`]: the host is not a publicly routable
+    /// DNS name — a blocked suffix, `localhost`, **or an IP literal of any
+    /// kind**.
+    ///
+    /// The IP-literal case is the one place this code is broader than it
+    /// reads: a *public* address such as `https://8.8.8.8/mcp` answers it
+    /// too, because the rule is "name a DNS host" and an IP literal is
+    /// refused outright rather than range-checked (see
+    /// [`tenant_facing_host_policy`] for why). There is deliberately no
+    /// seventh code for it — the remedy a client should offer is the same
+    /// either way, "use your server's hostname" — but a reader must not
+    /// take this code to mean the address was proven private.
+    UpstreamHostNotPublic,
+    /// `validate_outbound_headers` refused a header **name**, or a value it
+    /// described without quoting.
+    InvalidOutboundHeaders,
+    /// `register_scoped_detailed` refused the registration after this
+    /// surface's own validators accepted it — the drift detector described
+    /// in the comment at [`register_mcp_server`]'s call site;
+    /// [`update_in_scope`] maps the same outcome identically.
+    ///
+    /// **The one code here that is deliberately not specific**, and the
+    /// reason it keeps the generic `invalid_request` string it has always
+    /// returned: the outcome enum says the registry refused the row, not
+    /// which rule it applied, so synapse cannot narrow it honestly. A client
+    /// cannot map this one to a sentence and must fall back to the prose.
+    /// It is listed here all the same, so that the set above is the whole
+    /// set rather than the whole set minus one literal somewhere else.
+    InvalidRegistration,
+    /// [`lease_elapsed`]: a resume whose lease elapsed while the row was
+    /// paused. The one refusal made on the row's account rather than the
+    /// body's, and so the one that is a `409` rather than a `400`.
+    RegistrationLeaseElapsed,
+}
+
+impl RefusalCode {
+    /// The wire string. Stable — see this type's own doc.
+    fn code(self) -> &'static str {
+        match self {
+            Self::InvalidServerName => "invalid_server_name",
+            Self::ReservedServerName => "reserved_server_name",
+            Self::InvalidUpstreamUrl => "invalid_upstream_url",
+            Self::UpstreamNotHttps => "upstream_not_https",
+            Self::UpstreamHostNotPublic => "upstream_host_not_public",
+            Self::InvalidOutboundHeaders => "invalid_outbound_headers",
+            Self::InvalidRegistration => "invalid_request",
+            Self::RegistrationLeaseElapsed => "registration_lease_elapsed",
+        }
+    }
+
+    /// Every refusal here blames the request body — and so is a `400` —
+    /// except the lease, which blames the row and is a `409`.
+    fn status(self) -> StatusCode {
+        match self {
+            Self::RegistrationLeaseElapsed => StatusCode::CONFLICT,
+            _ => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    /// The broad class, which is what `error.type` has always carried on
+    /// this surface; [`RefusalCode::code`] is what narrows within it.
+    fn error_type(self) -> &'static str {
+        match self {
+            Self::RegistrationLeaseElapsed => "conflict",
+            _ => "invalid_request",
+        }
+    }
+}
+
+/// A refusal: its stable [`RefusalCode`] and the prose that accompanies it.
+///
+/// Carries the message as an owned `String` because several of them are
+/// formatted with the offending name or host. Deriving `Debug` is safe
+/// here, unlike on [`RegisterRequest`] and [`UpdateRequest`] — which carry
+/// outbound header values and so have hand-written redacting impls
+/// instead: a `Refusal` holds no header value at all, by the rule stated on
+/// [`RefusalCode`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Refusal {
+    code: RefusalCode,
+    message: String,
+}
+
+impl Refusal {
+    fn new(code: RefusalCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
 /// Host suffixes a tenant-registered upstream may never name, matched
 /// against the lowercased host. `localhost` is checked separately, as a
 /// whole host rather than a suffix.
@@ -365,16 +521,30 @@ const NON_PUBLIC_HOST_SUFFIXES: [&str; 4] = [".local", ".internal", ".svc", ".lo
 /// resolution time in the dialler, which is not this route's code. The
 /// marketplace's equivalent check has the same gap, so this is parity, not a
 /// regression.
-fn tenant_facing_host_policy(canonical_url: &str) -> Result<(), String> {
+fn tenant_facing_host_policy(canonical_url: &str) -> Result<(), Refusal> {
     url::Url::parse(canonical_url)
-        .map_err(|e| format!("invalid upstream url: {e}"))
+        .map_err(|e| {
+            Refusal::new(
+                RefusalCode::InvalidUpstreamUrl,
+                format!("invalid upstream url: {e}"),
+            )
+        })
         .and_then(|parsed| match parsed.scheme() {
             "https" => match parsed.host() {
                 Some(url::Host::Domain(domain)) => Ok(domain.to_ascii_lowercase()),
-                Some(_) => Err("upstream url must name a DNS host, not an IP address".to_string()),
-                None => Err("upstream url must have a non-empty host".to_string()),
+                Some(_) => Err(Refusal::new(
+                    RefusalCode::UpstreamHostNotPublic,
+                    "upstream url must name a DNS host, not an IP address",
+                )),
+                None => Err(Refusal::new(
+                    RefusalCode::InvalidUpstreamUrl,
+                    "upstream url must have a non-empty host",
+                )),
             },
-            _ => Err("upstream url must use https on a tenant-registered server".to_string()),
+            _ => Err(Refusal::new(
+                RefusalCode::UpstreamNotHttps,
+                "upstream url must use https on a tenant-registered server",
+            )),
         })
         .and_then(|host| {
             match host == "localhost"
@@ -382,7 +552,10 @@ fn tenant_facing_host_policy(canonical_url: &str) -> Result<(), String> {
                     .iter()
                     .any(|suffix| host.ends_with(suffix))
             {
-                true => Err(format!("upstream host {host:?} is not publicly routable")),
+                true => Err(Refusal::new(
+                    RefusalCode::UpstreamHostNotPublic,
+                    format!("upstream host {host:?} is not publicly routable"),
+                )),
                 false => Ok(()),
             }
         })
@@ -391,34 +564,50 @@ fn tenant_facing_host_policy(canonical_url: &str) -> Result<(), String> {
 /// Validate a registration's `name`/`url`/`headers` with
 /// `synapse_mcp::registry`'s own validators plus this surface's
 /// [`tenant_facing_host_policy`], and return the canonical upstream URL
-/// `validate_upstream_url` produced. The error is a human-readable reason
-/// safe to return to the caller: these validators report offending header
-/// *names* and parse failures only, never a raw header value (see
+/// `validate_upstream_url` produced. The error is a [`Refusal`]: a stable
+/// [`RefusalCode`] a client can map, plus a human-readable reason safe to
+/// return to the caller — these validators report offending header *names*
+/// and parse failures only, never a raw header value (see
 /// `validate_outbound_headers`' own doc).
+///
+/// **The codes are assigned here, one per arm, rather than derived from the
+/// messages.** Each arm of this chain is one of the marketplace's own
+/// validation categories, and which arm refused is knowable here and
+/// nowhere downstream.
 ///
 /// Takes the three fields rather than a request struct so that `POST` and
 /// `PUT` — whose bodies differ in everything else — are validated by one
 /// function and cannot drift. A URL `PUT` accepted but `POST` would not is
-/// an SSRF reachable through the second route only.
+/// an SSRF reachable through the second route only; a *code* `PUT` answered
+/// and `POST` did not would send the client back to string-matching prose
+/// on one of the two routes.
 fn validated_upstream_url(
     name: &str,
     url: &str,
     headers: &HashMap<String, String>,
-) -> Result<String, String> {
+) -> Result<String, Refusal> {
     is_valid_server_name(name)
         .then_some(())
-        .ok_or_else(|| "invalid mcp server name".to_string())
+        .ok_or_else(|| Refusal::new(RefusalCode::InvalidServerName, "invalid mcp server name"))
         .and_then(|()| {
             is_reserved_server_name(name)
-                .then(|| format!("mcp server name {name:?} is reserved"))
+                .then(|| {
+                    Refusal::new(
+                        RefusalCode::ReservedServerName,
+                        format!("mcp server name {name:?} is reserved"),
+                    )
+                })
                 .map_or(Ok(()), Err)
         })
-        .and_then(|()| validate_upstream_url(url).map_err(|e| e.to_string()))
+        .and_then(|()| {
+            validate_upstream_url(url)
+                .map_err(|e| Refusal::new(RefusalCode::InvalidUpstreamUrl, e.to_string()))
+        })
         .and_then(|url| tenant_facing_host_policy(&url).map(|()| url))
         .and_then(|url| {
             validate_outbound_headers(headers)
                 .map(|()| url)
-                .map_err(|e| e.to_string())
+                .map_err(|e| Refusal::new(RefusalCode::InvalidOutboundHeaders, e.to_string()))
         })
 }
 
@@ -451,7 +640,7 @@ async fn register_mcp_server(
     match writable_scope(&ctx) {
         None => fleet_write_forbidden(),
         Some(scope) => match validated_upstream_url(&req.name, &req.url, &req.headers) {
-            Err(reason) => invalid_request(&reason),
+            Err(refusal) => refused(&refusal),
             Ok(url) => {
                 let name = req.name.clone();
                 // `register_scoped_detailed`, not `register_scoped`: the
@@ -474,7 +663,7 @@ async fn register_mcp_server(
                     .await
                 {
                     RegisterOutcome::Registered => registered(&scope, &name, &url),
-                    RegisterOutcome::Invalid => invalid_request("invalid mcp registration"),
+                    RegisterOutcome::Invalid => invalid_registration(),
                     RegisterOutcome::StoreUnavailable => store_unavailable(),
                 }
             }
@@ -715,7 +904,7 @@ async fn update_in_scope(
         Some(existing) => {
             let candidate = updated_registration(existing, req);
             match validated_upstream_url(name, &candidate.url, &candidate.headers) {
-                Err(reason) => invalid_request(&reason),
+                Err(refusal) => refused(&refusal),
                 // Never write a row that neither serves nor masks — see
                 // [`serves_or_masks`] and [`updated_registration`]'s doc.
                 Ok(_) if !serves_or_masks(&candidate, now) => lease_elapsed(),
@@ -724,7 +913,7 @@ async fn update_in_scope(
                     .await
                 {
                     RegisterOutcome::Registered => StatusCode::NO_CONTENT.into_response(),
-                    RegisterOutcome::Invalid => invalid_request("invalid mcp registration"),
+                    RegisterOutcome::Invalid => invalid_registration(),
                     RegisterOutcome::StoreUnavailable => store_unavailable(),
                 },
             }
@@ -1040,16 +1229,35 @@ fn fleet_write_forbidden() -> Response {
         .into_response()
 }
 
-fn invalid_request(reason: &str) -> Response {
+/// The one body every refusal on this surface that carries a
+/// [`RefusalCode`] is rendered through — the `400`s and the `409` alike, so
+/// that a single `code` channel cannot grow a second one beside it.
+///
+/// Status and `type` both come from the code rather than the call site: a
+/// code is the narrow thing, and a call site free to pair it with any
+/// status is a call site free to pair it with the wrong one.
+fn refused(refusal: &Refusal) -> Response {
     (
-        StatusCode::BAD_REQUEST,
+        refusal.code.status(),
         Json(json!({ "error": {
-            "type": "invalid_request",
-            "code": "invalid_request",
-            "message": reason,
+            "type": refusal.code.error_type(),
+            "code": refusal.code.code(),
+            "message": refusal.message,
         }})),
     )
         .into_response()
+}
+
+/// `400` for the registration `register_scoped_detailed` itself refused —
+/// the drift detector at [`register_mcp_server`]'s call site, reached only
+/// when the registry applies a rule this surface's own validators do not
+/// mirror. See [`RefusalCode::InvalidRegistration`] for why this is the one
+/// refusal whose code stays generic.
+fn invalid_registration() -> Response {
+    refused(&Refusal::new(
+        RefusalCode::InvalidRegistration,
+        "invalid mcp registration",
+    ))
 }
 
 /// `409` for the one update this route refuses on the row's account rather
@@ -1063,15 +1271,10 @@ fn invalid_request(reason: &str) -> Response {
 /// request. See [`updated_registration`] for why writing the row anyway
 /// would be worse than refusing it.
 fn lease_elapsed() -> Response {
-    (
-        StatusCode::CONFLICT,
-        Json(json!({ "error": {
-            "type": "conflict",
-            "code": "registration_lease_elapsed",
-            "message": "this registration's ttl elapsed while it was disabled; register it again to resume it",
-        }})),
-    )
-        .into_response()
+    refused(&Refusal::new(
+        RefusalCode::RegistrationLeaseElapsed,
+        "this registration's ttl elapsed while it was disabled; register it again to resume it",
+    ))
 }
 
 fn store_unavailable() -> Response {
@@ -1162,19 +1365,36 @@ mod tests {
             validated_upstream_url("crm", "https://crm.example.com/mcp", &no_headers),
             Ok("https://crm.example.com/mcp".to_string())
         );
-        assert!(validated_upstream_url("..", "https://crm.example.com/mcp", &no_headers).is_err());
-        assert!(validated_upstream_url("crm", "ftp://crm.example.com/mcp", &no_headers).is_err());
-        assert!(validated_upstream_url(
-            "crm",
-            "https://crm.example.com/mcp",
-            &HashMap::from([("x-evil\r\nx".to_string(), "1".to_string())])
-        )
-        .is_err());
+        // Each arm of the chain, paired with the stable code it must answer
+        // — the mapping the marketplace's sheet consumes, and the thing a
+        // reordering or a copy-pasted arm would silently change.
+        let code = |name: &str, url: &str, headers: &HashMap<String, String>| {
+            validated_upstream_url(name, url, headers).map_err(|refusal| refusal.code)
+        };
+        assert_eq!(
+            code("..", "https://crm.example.com/mcp", &no_headers),
+            Err(RefusalCode::InvalidServerName)
+        );
+        assert_eq!(
+            code("crm", "ftp://crm.example.com/mcp", &no_headers),
+            Err(RefusalCode::InvalidUpstreamUrl)
+        );
+        assert_eq!(
+            code(
+                "crm",
+                "https://crm.example.com/mcp",
+                &HashMap::from([("x-evil\r\nx".to_string(), "1".to_string())])
+            ),
+            Err(RefusalCode::InvalidOutboundHeaders)
+        );
         // Reserved, despite `is_valid_server_name` accepting it — see
-        // `is_reserved_server_name`.
+        // `is_reserved_server_name`. It therefore has its own code rather
+        // than sharing `invalid_server_name`: "pick another name" and "that
+        // name is taken by a route" are different sentences.
         assert!(is_valid_server_name("servers"));
-        assert!(
-            validated_upstream_url("servers", "https://crm.example.com/mcp", &no_headers).is_err()
+        assert_eq!(
+            code("servers", "https://crm.example.com/mcp", &no_headers),
+            Err(RefusalCode::ReservedServerName)
         );
     }
 
@@ -1515,42 +1735,72 @@ mod tests {
     /// disagree exactly where they are meant to.
     #[test]
     fn the_tenant_facing_policy_refuses_ssrf_shaped_upstreams() {
+        // Paired with the stable code each shape must answer, because the
+        // code is the half a client reads: a plaintext URL and an
+        // in-cluster name are both refusals, and a client that cannot tell
+        // them apart cannot say which one to fix.
         let refused = [
             // Cloud instance metadata, the sharpest edge: reachable from the
             // gateway's network position and from nowhere a tenant sits.
-            "http://169.254.169.254/latest/meta-data/",
-            "https://169.254.169.254/mcp",
-            // Loopback and private ranges, as IP literals.
-            "https://127.0.0.1/mcp",
-            "https://10.0.0.5/mcp",
-            "https://192.168.1.10/mcp",
-            "https://[::1]/mcp",
+            (
+                "http://169.254.169.254/latest/meta-data/",
+                RefusalCode::UpstreamNotHttps,
+            ),
+            (
+                "https://169.254.169.254/mcp",
+                RefusalCode::UpstreamHostNotPublic,
+            ),
+            // Loopback and private ranges, as IP literals. All
+            // `upstream_host_not_public`: an IP literal is refused for being
+            // an IP literal, not for the range it falls in — see that
+            // variant's doc for the imprecision that buys.
+            ("https://127.0.0.1/mcp", RefusalCode::UpstreamHostNotPublic),
+            ("https://10.0.0.5/mcp", RefusalCode::UpstreamHostNotPublic),
+            (
+                "https://192.168.1.10/mcp",
+                RefusalCode::UpstreamHostNotPublic,
+            ),
+            ("https://[::1]/mcp", RefusalCode::UpstreamHostNotPublic),
             // In-cluster service discovery by name.
-            "https://kubernetes.default.svc/mcp",
-            "https://erp-mcp.internal/mcp",
-            "https://db.local/mcp",
-            "https://localhost/mcp",
-            "https://api.localhost/mcp",
+            (
+                "https://kubernetes.default.svc/mcp",
+                RefusalCode::UpstreamHostNotPublic,
+            ),
+            (
+                "https://erp-mcp.internal/mcp",
+                RefusalCode::UpstreamHostNotPublic,
+            ),
+            ("https://db.local/mcp", RefusalCode::UpstreamHostNotPublic),
+            ("https://localhost/mcp", RefusalCode::UpstreamHostNotPublic),
+            (
+                "https://api.localhost/mcp",
+                RefusalCode::UpstreamHostNotPublic,
+            ),
             // Plaintext to an otherwise fine public host: the credential
-            // would travel in the clear.
-            "http://mcp.example.com/mcp",
+            // would travel in the clear. The scheme is checked before the
+            // host, so this is `upstream_not_https` and not the host code.
+            ("http://mcp.example.com/mcp", RefusalCode::UpstreamNotHttps),
         ];
 
-        refused.iter().for_each(|url| {
+        refused.iter().for_each(|(url, code)| {
             assert!(
                 validate_upstream_url(url).is_ok(),
                 "precondition: the shared validator is expected to accept {url:?}, \
                  so this case only proves anything if it does"
             );
-            assert!(
-                tenant_facing_host_policy(url).is_err(),
-                "tenant-facing policy must refuse {url:?}"
+            assert_eq!(
+                tenant_facing_host_policy(url).map_err(|refusal| refusal.code),
+                Err(*code),
+                "tenant-facing policy must refuse {url:?} with the code a client maps"
             );
         });
 
         // Case-insensitivity: the suffix check lowercases first, so an
         // uppercased host cannot slip past it.
-        assert!(tenant_facing_host_policy("https://ERP-MCP.INTERNAL/mcp").is_err());
+        assert_eq!(
+            tenant_facing_host_policy("https://ERP-MCP.INTERNAL/mcp").map_err(|r| r.code),
+            Err(RefusalCode::UpstreamHostNotPublic)
+        );
 
         // What a real customer server looks like, including a port and a
         // host that merely *contains* a blocked suffix without ending in it.
@@ -1620,6 +1870,69 @@ mod tests {
             &McpScope::workspace("globex", "finance"),
             &McpScope::workspace("acme", "finance")
         ));
+    }
+
+    /// Every refusal code this surface emits, in one list. The HTTP suite
+    /// asserts seven of the eight against a real request; this pins the
+    /// properties a per-case assertion cannot see.
+    const ALL_REFUSAL_CODES: [RefusalCode; 8] = [
+        RefusalCode::InvalidServerName,
+        RefusalCode::ReservedServerName,
+        RefusalCode::InvalidUpstreamUrl,
+        RefusalCode::UpstreamNotHttps,
+        RefusalCode::UpstreamHostNotPublic,
+        RefusalCode::InvalidOutboundHeaders,
+        RefusalCode::InvalidRegistration,
+        RefusalCode::RegistrationLeaseElapsed,
+    ];
+
+    /// Two variants sharing a wire string would make the pair
+    /// indistinguishable to the client the codes exist for, and a
+    /// copy-pasted arm in [`RefusalCode::code`] is exactly how that happens.
+    /// Asserted over the whole set rather than per case, because the HTTP
+    /// suite's per-case assertions would catch a collapse only for the arms
+    /// it happens to cover.
+    #[test]
+    fn every_refusal_code_is_a_distinct_snake_case_string() {
+        let codes: std::collections::BTreeSet<&str> =
+            ALL_REFUSAL_CODES.iter().map(|c| c.code()).collect();
+        assert_eq!(
+            codes.len(),
+            ALL_REFUSAL_CODES.len(),
+            "two refusals sharing a code are one refusal to a client that maps them: {codes:?}"
+        );
+        assert!(
+            ALL_REFUSAL_CODES.iter().all(|c| {
+                let code = c.code();
+                !code.is_empty()
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
+            }),
+            "codes are snake_case identifiers a client switches on, not prose: {codes:?}"
+        );
+    }
+
+    /// The status and `type` a code is rendered with come from the code, so
+    /// this is where the pairing is pinned: among the codes [`RefusalCode`]
+    /// carries, the lease is the one refusal made on the *row's* account
+    /// rather than the body's, and so the one that is not a `400`. The
+    /// surface's `404` and `503` are fixed-body responses outside this
+    /// enum — see its doc.
+    #[test]
+    fn only_the_lease_refusal_is_a_conflict_rather_than_a_bad_request() {
+        ALL_REFUSAL_CODES.iter().for_each(|code| {
+            let (expected_status, expected_type) = match code {
+                RefusalCode::RegistrationLeaseElapsed => (StatusCode::CONFLICT, "conflict"),
+                _ => (StatusCode::BAD_REQUEST, "invalid_request"),
+            };
+            assert_eq!(code.status(), expected_status, "{code:?}");
+            assert_eq!(
+                code.error_type(),
+                expected_type,
+                "`type` stays the broad class while `code` narrows: {code:?}"
+            );
+        });
     }
 
     #[test]

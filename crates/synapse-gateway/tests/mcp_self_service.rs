@@ -1204,6 +1204,190 @@ async fn registration_rejects_a_name_is_valid_server_name_refuses() {
     }
 }
 
+/// Every refusal this surface can diagnose itself carries a **stable,
+/// machine-readable `error.code`** beside the human-readable
+/// `error.message`.
+///
+/// The code is the contract and the prose is not: a client — the
+/// marketplace's registration sheet is the first — maps a refusal to a
+/// sentence of its own, and with prose alone it would have to string-match
+/// English, which breaks the moment a message here is reworded. So each
+/// case below asserts the code *exactly*, and asserts only that the prose
+/// is still there and still says something.
+///
+/// `registration_lease_elapsed` is the one code
+/// `mcp_self_service::RefusalCode` carries that is not exercised here: it
+/// is the refusal made on the row's account rather than the body's, and it
+/// is pinned by `resuming_a_server_whose_lease_already_elapsed_is_refused`,
+/// over the one transition that reaches it.
+#[tokio::test]
+async fn every_refusal_carries_a_stable_reason_code() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    // One case per code, each chosen to reach a *different* arm of
+    // `validated_upstream_url`'s chain — the order of that chain means a
+    // case that fails two rules would only ever report the first.
+    let cases: [(&str, &str, Value); 6] = [
+        (
+            "invalid_server_name",
+            "..",
+            json!({ "name": "..", "url": "https://crm.example.com/mcp" }),
+        ),
+        (
+            "reserved_server_name",
+            "servers",
+            json!({ "name": "servers", "url": "https://crm.example.com/mcp" }),
+        ),
+        (
+            // Userinfo: refused by the shared `validate_upstream_url`, so
+            // its whole rejection class answers this one code.
+            "invalid_upstream_url",
+            "with-userinfo",
+            json!({
+                "name": "with-userinfo",
+                "url": "https://user:pass@crm.example.com/mcp",
+            }),
+        ),
+        (
+            "upstream_not_https",
+            "plaintext",
+            json!({ "name": "plaintext", "url": "http://crm.example.com/mcp" }),
+        ),
+        (
+            "upstream_host_not_public",
+            "in-cluster",
+            json!({ "name": "in-cluster", "url": "https://erp-mcp.internal/mcp" }),
+        ),
+        (
+            "invalid_outbound_headers",
+            "bad-header",
+            json!({
+                "name": "bad-header",
+                "url": "https://crm.example.com/mcp",
+                "headers": { "x-evil\r\nx-smuggled": "Bearer hunter2" },
+            }),
+        ),
+    ];
+
+    for (code, name, body) in &cases {
+        let (status, bytes) = post_server(&app, &headers, body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{code} case must be refused; got {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let json = json_body(&bytes);
+        assert_eq!(
+            json["error"]["code"],
+            json!(code),
+            "the refusal must carry the stable code a client maps, not only prose: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            json["error"]["type"],
+            json!("invalid_request"),
+            "`type` stays the broad class; `code` is what narrows"
+        );
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "the human-readable prose must survive beside the code: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("hunter2"),
+            "no code, and nothing beside one, may carry a credential: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            resolves(&registry, &McpScope::tenant("tenant-a"), name),
+            None,
+            "{code} case must not have been registered"
+        );
+    }
+
+    // `PUT` refuses for the same reasons `POST` does, through the same
+    // `validated_upstream_url`, and must answer the same codes — a code on
+    // one route only would send the client back to string-matching on the
+    // other.
+    //
+    // `invalid_server_name` is the one code unreachable on `PUT` by
+    // construction: the name comes from the path, and a row the path could
+    // address has already passed `is_valid_server_name` to exist at all, so
+    // a malformed name answers `404` long before validation runs.
+    // `reserved_server_name` *is* reachable, because `register_scoped` does
+    // not apply `is_reserved_server_name` — only this surface does — so a
+    // row named `servers` can be seeded from outside it and then addressed
+    // here.
+    seed(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "crm",
+        "https://crm.example.com/mcp",
+    )
+    .await;
+    seed(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "servers",
+        "https://crm.example.com/mcp",
+    )
+    .await;
+    for (code, name, body) in [
+        (
+            "reserved_server_name",
+            "servers",
+            json!({ "url": "https://crm.example.com/mcp" }),
+        ),
+        (
+            "invalid_upstream_url",
+            "crm",
+            json!({ "url": "https://user:pass@crm.example.com/mcp" }),
+        ),
+        (
+            "upstream_not_https",
+            "crm",
+            json!({ "url": "http://crm.example.com/mcp" }),
+        ),
+        (
+            "upstream_host_not_public",
+            "crm",
+            json!({ "url": "https://erp-mcp.internal/mcp" }),
+        ),
+        (
+            "invalid_outbound_headers",
+            "crm",
+            json!({
+                "url": "https://crm.example.com/mcp",
+                "headers": { "x-evil\r\nx-smuggled": "Bearer hunter2" },
+            }),
+        ),
+    ] {
+        let (status, bytes) = put_server(&app, &headers, name, &body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{code} case must be refused on PUT too; got {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            json_body(&bytes)["error"]["code"],
+            json!(code),
+            "PUT must answer the same code POST does: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("hunter2"),
+            "no code, and nothing beside one, may carry a credential: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // A failed durable write is not a success
 // ---------------------------------------------------------------------------
