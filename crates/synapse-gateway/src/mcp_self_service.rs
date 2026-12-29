@@ -92,7 +92,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -341,27 +342,44 @@ fn is_reserved_server_name(name: &str) -> bool {
 /// stays free to change.
 ///
 /// **What this set is, exactly:** every code a refusal rendered through
-/// [`refused`] can carry — the `400`s and the `409`. The surface's three
-/// *fixed-body* responses are deliberately outside it, because each has
-/// exactly one byte-identical body and no narrowing to do:
+/// [`refused`] can carry. That is now every refusal on the surface *except*
+/// its three **fixed-body** responses, which stay outside deliberately
+/// because each has exactly one byte-identical body and nothing to narrow:
 /// [`not_found`] (`not_found`, whose byte identity is itself a disclosure
 /// guard), [`fleet_write_forbidden`] (`forbidden`) and
 /// [`store_unavailable`] (`registration_store_unavailable`).
 ///
-/// Within that, the six validation codes are the **complete** set, and are
+/// The fourth class used to be outside it and now is not: a request whose
+/// **body never deserialized** is refused by axum's `Json` extractor before
+/// any handler runs, and axum renders those as bare `text/plain` with no
+/// envelope and no code at all (`422` for a missing or mistyped field,
+/// `400` for malformed JSON, `415` for the wrong content type). A missing
+/// required field is the likeliest refusal a new client meets, so leaving
+/// the one contract this task exists to provide absent at exactly that
+/// point would be a contract that fails where it is most used.
+/// [`JsonBody`] is the extractor that gives them this envelope.
+///
+/// Within the validation codes, the set is the **complete** one and is
 /// deliberately *not* padded out to the marketplace's ten literals. Those
 /// are that client's user-facing vocabulary; a code synapse never emits
 /// would read to the next person as a contract and would be dead the day it
-/// was written.
+/// was written. The converse also binds, and cost one review finding: a
+/// branch that *does* refuse with a message of its own earns its own code,
+/// or the code is less informative than the prose it exists to replace —
+/// which is how [`RefusalCode::UpstreamHostNotDnsName`] came to be split
+/// out of [`RefusalCode::UpstreamHostNotPublic`].
 ///
 /// **No code — and nothing in the message beside it — may carry a
 /// credential or any part of one.** The property is inherited rather than
 /// re-established here, and a new variant must not break it:
 /// `validate_outbound_headers` reports the offending header *name* only and
 /// never its value — even its two value-shaped failures contribute only the
-/// name plus a fixed string, since `http`'s `InvalidHeaderValue` renders as
-/// "failed to parse header value" — and `validate_upstream_url` refuses a
-/// URL carrying userinfo before any message on this surface quotes a host.
+/// name plus a fixed string, since `http` 1.4.2's `InvalidHeaderValue`
+/// renders as "failed to parse header value" — and `validate_upstream_url`
+/// refuses a URL carrying userinfo before any message on this surface
+/// quotes a host. The deserialization codes above are where that rule bites
+/// hardest, and why their messages are fixed strings rather than axum's:
+/// see [`json_body_refusal`].
 ///
 /// Carried in `error.code` rather than in a new top-level field because
 /// that is already where this surface's stable codes live —
@@ -377,10 +395,14 @@ enum RefusalCode {
     /// [`is_reserved_server_name`]: well-formed, but it would shadow one of
     /// this router's own static segments.
     ReservedServerName,
-    /// `validate_upstream_url` refused the URL — its whole rejection class
-    /// answers this one code (scheme, userinfo, fragment, backslash,
-    /// whitespace, control characters, empty host, unparseable), since what
-    /// a caller can do about any of them is the same: send a different URL.
+    /// `validate_upstream_url` refused the URL for a reason **other than
+    /// its scheme** — userinfo, fragment, backslash, whitespace, control
+    /// characters, an empty host, or an unparseable remainder. All one code
+    /// because what a caller can do about any of them is the same: send a
+    /// different URL.
+    ///
+    /// A scheme failure is deliberately *not* here: see
+    /// [`RefusalCode::UpstreamNotHttps`].
     ///
     /// Also the code for the two *malformed-URL* arms of
     /// [`tenant_facing_host_policy`], so that one condition answers one code
@@ -389,29 +411,64 @@ enum RefusalCode {
     /// before the policy ever runs — and both are kept as a defence rather
     /// than an assertion that they cannot happen.
     InvalidUpstreamUrl,
-    /// [`tenant_facing_host_policy`]: the URL is well-formed but not
-    /// `https`.
-    UpstreamNotHttps,
-    /// [`tenant_facing_host_policy`]: the host is not a publicly routable
-    /// DNS name — a blocked suffix, `localhost`, **or an IP literal of any
-    /// kind**.
+    /// The URL does not use `https`, whichever validator noticed.
     ///
-    /// The IP-literal case is the one place this code is broader than it
-    /// reads: a *public* address such as `https://8.8.8.8/mcp` answers it
-    /// too, because the rule is "name a DNS host" and an IP literal is
-    /// refused outright rather than range-checked (see
-    /// [`tenant_facing_host_policy`] for why). There is deliberately no
-    /// seventh code for it — the remedy a client should offer is the same
-    /// either way, "use your server's hostname" — but a reader must not
-    /// take this code to mean the address was proven private.
+    /// Two arms answer it, and they must: [`tenant_facing_host_policy`]
+    /// refuses a well-formed `http://` URL, and `validate_upstream_url`
+    /// refuses a scheme it does not recognise at all (`ftp://`, or no
+    /// scheme). Routing only the first one here would mean
+    /// `http://crm.example.com/mcp` answered "use https" while
+    /// `ftp://crm.example.com/mcp` answered the generic URL code, so a
+    /// client mapping `upstream_not_https` to "use an https:// URL" would
+    /// miss the case that needs the sentence most. [`upstream_url_code`] is
+    /// where that is decided.
+    UpstreamNotHttps,
+    /// [`tenant_facing_host_policy`]: the host is an **IP literal** rather
+    /// than a DNS name — of any range, public ones included, because the
+    /// rule is "name a DNS host" and an IP literal is refused outright
+    /// rather than range-checked (see that function for why).
+    ///
+    /// Split out from [`RefusalCode::UpstreamHostNotPublic`] rather than
+    /// folded into it: the two arms already carry distinct messages, so one
+    /// code for both would have made the code **less informative than the
+    /// prose it exists to replace**, and would have had a client tell the
+    /// truth-averse story that `https://8.8.8.8/mcp` is "not publicly
+    /// routable".
+    UpstreamHostNotDnsName,
+    /// [`tenant_facing_host_policy`]: the host is a DNS name, but not a
+    /// publicly routable one — `localhost`, or one of
+    /// [`NON_PUBLIC_HOST_SUFFIXES`].
     UpstreamHostNotPublic,
     /// `validate_outbound_headers` refused a header **name**, or a value it
     /// described without quoting.
     InvalidOutboundHeaders,
+    /// The request body did not deserialize because a required field is
+    /// missing or a field has the wrong type — axum's
+    /// `JsonRejection::JsonDataError`, a `422`. See [`json_body_refusal`].
+    InvalidRequestBody,
+    /// The request body is not valid JSON at all — axum's
+    /// `JsonRejection::JsonSyntaxError`, a `400`, and the catch-all for any
+    /// future rejection variant. See [`json_body_refusal`].
+    MalformedRequestBody,
+    /// The request did not declare `Content-Type: application/json` — axum's
+    /// `JsonRejection::MissingJsonContentType`, a `415`. See
+    /// [`json_body_refusal`].
+    UnsupportedMediaType,
     /// `register_scoped_detailed` refused the registration after this
     /// surface's own validators accepted it — the drift detector described
     /// in the comment at [`register_mcp_server`]'s call site;
     /// [`update_in_scope`] maps the same outcome identically.
+    ///
+    /// **Unreachable today**, and deliberately kept: `register_scoped_detailed`
+    /// checks `scope.validate()`, `is_valid_server_name`,
+    /// `validate_upstream_url` and `validate_outbound_headers`, and this
+    /// surface establishes all four before calling it — a non-fleet scope
+    /// from [`writable_scope`] (whose components `scope_from_ctx` never
+    /// leaves empty), and the other three through [`validated_upstream_url`],
+    /// which hands back the canonical URL that is what gets written. It
+    /// exists for the *first rule the registry grows that this surface does
+    /// not mirror*, which is the whole reason the call site reads the
+    /// outcome enum instead of a `bool`.
     ///
     /// **The one code here that is deliberately not specific**, and the
     /// reason it keeps the generic `invalid_request` string it has always
@@ -435,29 +492,104 @@ impl RefusalCode {
             Self::ReservedServerName => "reserved_server_name",
             Self::InvalidUpstreamUrl => "invalid_upstream_url",
             Self::UpstreamNotHttps => "upstream_not_https",
+            Self::UpstreamHostNotDnsName => "upstream_host_not_dns_name",
             Self::UpstreamHostNotPublic => "upstream_host_not_public",
             Self::InvalidOutboundHeaders => "invalid_outbound_headers",
+            Self::InvalidRequestBody => "invalid_request_body",
+            Self::MalformedRequestBody => "malformed_request_body",
+            Self::UnsupportedMediaType => "unsupported_media_type",
             Self::InvalidRegistration => "invalid_request",
             Self::RegistrationLeaseElapsed => "registration_lease_elapsed",
         }
     }
 
-    /// Every refusal here blames the request body — and so is a `400` —
-    /// except the lease, which blames the row and is a `409`.
+    /// The status the code is rendered with.
+    ///
+    /// Most refusals blame the request body and are a `400`. The three
+    /// exceptions each blame something else, and each keeps the status it
+    /// already answered with before it had a code: the lease blames the
+    /// **row** (`409`), a body that is well-formed JSON but semantically
+    /// wrong is axum's `422`, and a body sent without
+    /// `Content-Type: application/json` is axum's `415`. Adding the
+    /// envelope is this task's job; restating what status those two deserve
+    /// is not, so they are unchanged.
+    ///
+    /// Exhaustive on purpose — no `_` arm — so that a new variant must
+    /// state its status rather than silently inherit `400`.
     fn status(self) -> StatusCode {
         match self {
+            Self::InvalidServerName
+            | Self::ReservedServerName
+            | Self::InvalidUpstreamUrl
+            | Self::UpstreamNotHttps
+            | Self::UpstreamHostNotDnsName
+            | Self::UpstreamHostNotPublic
+            | Self::InvalidOutboundHeaders
+            | Self::MalformedRequestBody
+            | Self::InvalidRegistration => StatusCode::BAD_REQUEST,
+            Self::InvalidRequestBody => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::RegistrationLeaseElapsed => StatusCode::CONFLICT,
-            _ => StatusCode::BAD_REQUEST,
         }
     }
 
     /// The broad class, which is what `error.type` has always carried on
     /// this surface; [`RefusalCode::code`] is what narrows within it.
+    /// Exhaustive for the same reason [`RefusalCode::status`] is.
     fn error_type(self) -> &'static str {
         match self {
+            Self::InvalidServerName
+            | Self::ReservedServerName
+            | Self::InvalidUpstreamUrl
+            | Self::UpstreamNotHttps
+            | Self::UpstreamHostNotDnsName
+            | Self::UpstreamHostNotPublic
+            | Self::InvalidOutboundHeaders
+            | Self::MalformedRequestBody
+            | Self::InvalidRegistration => "invalid_request",
+            Self::InvalidRequestBody => "unprocessable_entity",
+            Self::UnsupportedMediaType => "unsupported_media_type",
             Self::RegistrationLeaseElapsed => "conflict",
-            _ => "invalid_request",
         }
+    }
+
+    /// The next variant in declaration order, or `None` at the end.
+    ///
+    /// Exists only so the tests can walk **every** variant without a
+    /// hand-written array: `rustc` requires an arm here for each one, so a
+    /// code added to this enum cannot slip past the suite unnoticed — which
+    /// a bare `[RefusalCode; N]` allowed, the same gap a review found in
+    /// `Visibility::ALL`. Honest about its limit: the compiler forces an
+    /// *arm*, and a new arm written as a second `None` terminator would
+    /// still leave its variant off the walk. Nothing short of a derive macro
+    /// closes that, and being sent here to write the arm is the point.
+    ///
+    /// `#[cfg(test)]` because nothing in the module needs it — so the tie
+    /// binds under `cargo test` and `clippy --all-targets`, which is where
+    /// it has to bind, and does not leave dead code in a release build.
+    #[cfg(test)]
+    fn next(self) -> Option<Self> {
+        match self {
+            Self::InvalidServerName => Some(Self::ReservedServerName),
+            Self::ReservedServerName => Some(Self::InvalidUpstreamUrl),
+            Self::InvalidUpstreamUrl => Some(Self::UpstreamNotHttps),
+            Self::UpstreamNotHttps => Some(Self::UpstreamHostNotDnsName),
+            Self::UpstreamHostNotDnsName => Some(Self::UpstreamHostNotPublic),
+            Self::UpstreamHostNotPublic => Some(Self::InvalidOutboundHeaders),
+            Self::InvalidOutboundHeaders => Some(Self::InvalidRequestBody),
+            Self::InvalidRequestBody => Some(Self::MalformedRequestBody),
+            Self::MalformedRequestBody => Some(Self::UnsupportedMediaType),
+            Self::UnsupportedMediaType => Some(Self::InvalidRegistration),
+            Self::InvalidRegistration => Some(Self::RegistrationLeaseElapsed),
+            Self::RegistrationLeaseElapsed => None,
+        }
+    }
+
+    /// Every variant, in declaration order, walked through
+    /// [`RefusalCode::next`].
+    #[cfg(test)]
+    fn all() -> impl Iterator<Item = Self> {
+        std::iter::successors(Some(Self::InvalidServerName), |code| code.next())
     }
 }
 
@@ -533,7 +665,7 @@ fn tenant_facing_host_policy(canonical_url: &str) -> Result<(), Refusal> {
             "https" => match parsed.host() {
                 Some(url::Host::Domain(domain)) => Ok(domain.to_ascii_lowercase()),
                 Some(_) => Err(Refusal::new(
-                    RefusalCode::UpstreamHostNotPublic,
+                    RefusalCode::UpstreamHostNotDnsName,
                     "upstream url must name a DNS host, not an IP address",
                 )),
                 None => Err(Refusal::new(
@@ -559,6 +691,35 @@ fn tenant_facing_host_policy(canonical_url: &str) -> Result<(), Refusal> {
                 false => Ok(()),
             }
         })
+}
+
+/// Which code a `validate_upstream_url` rejection answers: the scheme is
+/// the one class of failure that has its own remedy, so a URL that is not
+/// `https://` answers [`RefusalCode::UpstreamNotHttps`] and everything else
+/// answers [`RefusalCode::InvalidUpstreamUrl`].
+///
+/// **Decided from the raw URL, never from the message.** The validator
+/// reports its failures as one `anyhow` chain, so which `ensure!` fired is
+/// not recoverable downstream — and string-matching a message to pick a
+/// code would reintroduce the exact coupling the codes exist to remove.
+/// Testing the scheme here instead is independent of the prose.
+///
+/// `trim()` because `validate_upstream_url` trims before it inspects
+/// anything, so `" https://crm.example.com/mcp"` is a URL it accepts and
+/// this must not call it schemeless.
+///
+/// One consequence worth stating rather than discovering: a URL that is
+/// *both* schemeless and otherwise malformed — `""` is the reachable case —
+/// answers `upstream_not_https` beside the message "upstream url must not be
+/// empty". The code is the coarser of the two there. It is still the right
+/// first thing for a client to say, and the alternative (deriving the code
+/// from the message) is worse.
+fn upstream_url_code(raw: &str) -> RefusalCode {
+    let trimmed = raw.trim().as_bytes();
+    match trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(b"https://") {
+        true => RefusalCode::InvalidUpstreamUrl,
+        false => RefusalCode::UpstreamNotHttps,
+    }
 }
 
 /// Validate a registration's `name`/`url`/`headers` with
@@ -601,7 +762,7 @@ fn validated_upstream_url(
         })
         .and_then(|()| {
             validate_upstream_url(url)
-                .map_err(|e| Refusal::new(RefusalCode::InvalidUpstreamUrl, e.to_string()))
+                .map_err(|e| Refusal::new(upstream_url_code(url), e.to_string()))
         })
         .and_then(|url| tenant_facing_host_policy(&url).map(|()| url))
         .and_then(|url| {
@@ -633,7 +794,7 @@ async fn register_mcp_server(
     State(state): State<SelfServiceState>,
     headers: HeaderMap,
     extensions: Extensions,
-    Json(req): Json<RegisterRequest>,
+    JsonBody(req): JsonBody<RegisterRequest>,
 ) -> Response {
     let (ctx, _request_id) =
         stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
@@ -868,7 +1029,7 @@ async fn update_mcp_server(
     Path(name): Path<String>,
     headers: HeaderMap,
     extensions: Extensions,
-    Json(req): Json<UpdateRequest>,
+    JsonBody(req): JsonBody<UpdateRequest>,
 ) -> Response {
     let (ctx, _request_id) =
         stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
@@ -1248,6 +1409,72 @@ fn refused(refusal: &Refusal) -> Response {
         .into_response()
 }
 
+/// The [`Refusal`] an axum `Json` rejection becomes.
+///
+/// **The messages are fixed strings, deliberately, and not the rejection's
+/// own text.** `JsonDataError` renders serde's error, and serde's
+/// `invalid_type` quotes the offending value — so a body that sent
+/// `"headers": "Bearer hunter2"` would have had axum reply
+/// `invalid type: string "Bearer hunter2", expected a map`, putting a
+/// credential in a `422` body. That is exactly the rule
+/// [`RefusalCode`] states, and it is the reason these three messages say
+/// what was wrong with the body's *shape* and nothing about its contents.
+/// The field name is withheld with it: serde names the first field it
+/// tripped on, and narrowing which field is missing is not worth reopening
+/// the question of what else the rejection string might carry.
+///
+/// The catch-all covers `BytesRejection` and whatever else axum adds —
+/// `JsonRejection` is `#[non_exhaustive]`, so there will be a next variant
+/// and it must not silently lose the envelope.
+fn json_body_refusal(rejection: &JsonRejection) -> Refusal {
+    match rejection {
+        JsonRejection::JsonDataError(_) => Refusal::new(
+            RefusalCode::InvalidRequestBody,
+            "request body is missing a required field, or has one of the wrong type",
+        ),
+        JsonRejection::MissingJsonContentType(_) => Refusal::new(
+            RefusalCode::UnsupportedMediaType,
+            "request body must be sent with content-type: application/json",
+        ),
+        _ => Refusal::new(
+            RefusalCode::MalformedRequestBody,
+            "request body is not valid json",
+        ),
+    }
+}
+
+/// `Json`, but a rejection is rendered through [`refused`] instead of
+/// axum's bare `text/plain`.
+///
+/// Without it the three refusals a body can earn before any handler runs —
+/// a missing or mistyped field, malformed JSON, a missing content type —
+/// are the only ones on this surface with no `error` envelope and no code,
+/// and a missing required field is the likeliest refusal a new client
+/// meets. A contract that is absent at its most-used point is not much of a
+/// contract.
+///
+/// The inner value is reached by destructuring (`JsonBody(req)`), so a
+/// handler reads exactly as it did with `Json`.
+struct JsonBody<T>(T);
+
+impl<S, T> FromRequest<S> for JsonBody<T>
+where
+    Json<T>: FromRequest<S, Rejection = JsonRejection>,
+    S: Send + Sync,
+{
+    /// A `Response`, not a typed rejection: the whole point is that it is
+    /// already rendered by [`refused`], so no caller can render it a second
+    /// way.
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(value)| Self(value))
+            .map_err(|rejection| refused(&json_body_refusal(&rejection)))
+    }
+}
+
 /// `400` for the registration `register_scoped_detailed` itself refused —
 /// the drift detector at [`register_mcp_server`]'s call site, reached only
 /// when the registry applies a rule this surface's own validators do not
@@ -1375,8 +1602,14 @@ mod tests {
             code("..", "https://crm.example.com/mcp", &no_headers),
             Err(RefusalCode::InvalidServerName)
         );
+        // `ftp://` is a *scheme* failure, so it answers the scheme code and
+        // not the generic URL one — see `upstream_url_code`.
         assert_eq!(
             code("crm", "ftp://crm.example.com/mcp", &no_headers),
+            Err(RefusalCode::UpstreamNotHttps)
+        );
+        assert_eq!(
+            code("crm", "https://user:pass@crm.example.com/mcp", &no_headers),
             Err(RefusalCode::InvalidUpstreamUrl)
         );
         assert_eq!(
@@ -1748,19 +1981,24 @@ mod tests {
             ),
             (
                 "https://169.254.169.254/mcp",
-                RefusalCode::UpstreamHostNotPublic,
+                RefusalCode::UpstreamHostNotDnsName,
             ),
             // Loopback and private ranges, as IP literals. All
+            // `upstream_host_not_dns_name` and **not**
             // `upstream_host_not_public`: an IP literal is refused for being
-            // an IP literal, not for the range it falls in — see that
-            // variant's doc for the imprecision that buys.
-            ("https://127.0.0.1/mcp", RefusalCode::UpstreamHostNotPublic),
-            ("https://10.0.0.5/mcp", RefusalCode::UpstreamHostNotPublic),
+            // an IP literal, not for the range it falls in, so the code says
+            // that rather than claiming an address was proven private.
+            ("https://127.0.0.1/mcp", RefusalCode::UpstreamHostNotDnsName),
+            ("https://10.0.0.5/mcp", RefusalCode::UpstreamHostNotDnsName),
             (
                 "https://192.168.1.10/mcp",
-                RefusalCode::UpstreamHostNotPublic,
+                RefusalCode::UpstreamHostNotDnsName,
             ),
-            ("https://[::1]/mcp", RefusalCode::UpstreamHostNotPublic),
+            ("https://[::1]/mcp", RefusalCode::UpstreamHostNotDnsName),
+            // The case that forced the split: a perfectly public address,
+            // refused for not being a name. `upstream_host_not_public` here
+            // would have a client render a sentence that is simply false.
+            ("https://8.8.8.8/mcp", RefusalCode::UpstreamHostNotDnsName),
             // In-cluster service discovery by name.
             (
                 "https://kubernetes.default.svc/mcp",
@@ -1872,38 +2110,35 @@ mod tests {
         ));
     }
 
-    /// Every refusal code this surface emits, in one list. The HTTP suite
-    /// asserts seven of the eight against a real request; this pins the
-    /// properties a per-case assertion cannot see.
-    const ALL_REFUSAL_CODES: [RefusalCode; 8] = [
-        RefusalCode::InvalidServerName,
-        RefusalCode::ReservedServerName,
-        RefusalCode::InvalidUpstreamUrl,
-        RefusalCode::UpstreamNotHttps,
-        RefusalCode::UpstreamHostNotPublic,
-        RefusalCode::InvalidOutboundHeaders,
-        RefusalCode::InvalidRegistration,
-        RefusalCode::RegistrationLeaseElapsed,
-    ];
-
     /// Two variants sharing a wire string would make the pair
     /// indistinguishable to the client the codes exist for, and a
     /// copy-pasted arm in [`RefusalCode::code`] is exactly how that happens.
     /// Asserted over the whole set rather than per case, because the HTTP
     /// suite's per-case assertions would catch a collapse only for the arms
     /// it happens to cover.
+    ///
+    /// Enumerated through [`RefusalCode::all`] — a `match`-driven walk — and
+    /// not a hand-written array, so that adding a variant without coming
+    /// here is a compile error rather than a silent gap. The count below is
+    /// asserted for the same reason: it is the one thing the walk cannot
+    /// prove about itself.
     #[test]
     fn every_refusal_code_is_a_distinct_snake_case_string() {
-        let codes: std::collections::BTreeSet<&str> =
-            ALL_REFUSAL_CODES.iter().map(|c| c.code()).collect();
+        let codes: Vec<&str> = RefusalCode::all().map(RefusalCode::code).collect();
         assert_eq!(
             codes.len(),
-            ALL_REFUSAL_CODES.len(),
+            12,
+            "a code was added or removed; check it is also covered by a test that sends a real \
+             request: {codes:?}"
+        );
+        let distinct: std::collections::BTreeSet<&str> = codes.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            codes.len(),
             "two refusals sharing a code are one refusal to a client that maps them: {codes:?}"
         );
         assert!(
-            ALL_REFUSAL_CODES.iter().all(|c| {
-                let code = c.code();
+            codes.iter().all(|code| {
                 !code.is_empty()
                     && code
                         .bytes()
@@ -1914,16 +2149,22 @@ mod tests {
     }
 
     /// The status and `type` a code is rendered with come from the code, so
-    /// this is where the pairing is pinned: among the codes [`RefusalCode`]
-    /// carries, the lease is the one refusal made on the *row's* account
-    /// rather than the body's, and so the one that is not a `400`. The
-    /// surface's `404` and `503` are fixed-body responses outside this
-    /// enum — see its doc.
+    /// this is where the pairing is pinned. Three codes are not `400`, and
+    /// each keeps the status it answered with before it had a code: the
+    /// lease blames the **row** (`409`), and axum's two body rejections
+    /// stay at `422` and `415` — see [`RefusalCode::status`]. The surface's
+    /// `404` and `503` are fixed-body responses outside this enum.
     #[test]
-    fn only_the_lease_refusal_is_a_conflict_rather_than_a_bad_request() {
-        ALL_REFUSAL_CODES.iter().for_each(|code| {
+    fn every_code_keeps_the_status_and_class_its_refusal_already_answered_with() {
+        RefusalCode::all().for_each(|code| {
             let (expected_status, expected_type) = match code {
                 RefusalCode::RegistrationLeaseElapsed => (StatusCode::CONFLICT, "conflict"),
+                RefusalCode::InvalidRequestBody => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable_entity")
+                }
+                RefusalCode::UnsupportedMediaType => {
+                    (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
+                }
                 _ => (StatusCode::BAD_REQUEST, "invalid_request"),
             };
             assert_eq!(code.status(), expected_status, "{code:?}");
@@ -1933,6 +2174,79 @@ mod tests {
                 "`type` stays the broad class while `code` narrows: {code:?}"
             );
         });
+    }
+
+    /// The scheme is the one `validate_upstream_url` rejection class with
+    /// its own remedy, so it must answer its own code however the URL is
+    /// spelled — a client mapping `upstream_not_https` to "use an https://
+    /// URL" would otherwise miss `ftp://`, which is the case that needs the
+    /// sentence most.
+    #[test]
+    fn a_url_that_is_not_https_answers_the_scheme_code_whatever_else_is_wrong_with_it() {
+        [
+            "ftp://crm.example.com/mcp",
+            "http://crm.example.com/mcp",
+            "crm.example.com/mcp",
+            "",
+            // Both schemeless and otherwise malformed: the scheme is the
+            // coarser answer and the one a caller must fix first.
+            "ftp://crm.example.com/m cp",
+        ]
+        .iter()
+        .for_each(|url| {
+            assert_eq!(
+                upstream_url_code(url),
+                RefusalCode::UpstreamNotHttps,
+                "{url:?}"
+            );
+        });
+
+        [
+            "https://crm.example.com/mcp",
+            // Case-insensitive, and leading whitespace is trimmed first —
+            // `validate_upstream_url` trims before it inspects anything, so
+            // calling either of these schemeless would be wrong.
+            "HTTPS://crm.example.com/mcp",
+            " https://crm.example.com/mcp",
+            // https, and wrong for some other reason: that other reason is
+            // what the caller has to fix.
+            "https://user:pass@crm.example.com/mcp",
+            "https:///mcp",
+        ]
+        .iter()
+        .for_each(|url| {
+            assert_eq!(
+                upstream_url_code(url),
+                RefusalCode::InvalidUpstreamUrl,
+                "{url:?}"
+            );
+        });
+    }
+
+    /// The premise [`json_body_refusal`] rests on: **serde quotes the
+    /// offending value**, so rendering axum's `JsonDataError` text would put
+    /// whatever a caller sent into a `422` body — a credential included, the
+    /// moment someone sends `"headers": "Bearer hunter2"` instead of a map.
+    /// That is why those three messages are fixed strings describing the
+    /// body's *shape* and nothing about its contents.
+    ///
+    /// Asserted here because it is a fact about serde, not about this
+    /// surface; that the wire body really withholds it is asserted over a
+    /// real request, by `mcp_self_service.rs`'s
+    /// `a_body_that_never_deserialized_is_refused_with_the_same_envelope`.
+    /// `JsonRejection`'s variants cannot be constructed from outside axum,
+    /// so there is no unit-level way to drive `json_body_refusal` itself.
+    #[test]
+    fn serdes_type_error_quotes_the_value_which_is_why_the_body_codes_use_fixed_messages() {
+        let data_error = serde_json::from_str::<RegisterRequest>(
+            r#"{"name":"crm","url":"https://crm.example.com/mcp","headers":"Bearer hunter2"}"#,
+        )
+        .expect_err("a string where a map belongs must not deserialize");
+        assert!(
+            data_error.to_string().contains("hunter2"),
+            "if serde ever stops quoting the value, `json_body_refusal`'s fixed messages are \
+             still right, but for a weaker reason than the one documented: {data_error}"
+        );
     }
 
     #[test]

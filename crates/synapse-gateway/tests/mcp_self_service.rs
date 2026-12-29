@@ -192,6 +192,44 @@ async fn post_server(
     request(app, "POST", "/mcp/servers", headers, Some(body)).await
 }
 
+/// [`request`] with the body bytes and content type under the test's
+/// control, so the rejections axum raises *before* a handler runs can be
+/// driven: malformed JSON needs bytes `serde_json::Value` cannot express,
+/// and the `415` needs a content type other than `application/json`.
+async fn request_raw(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    content_type: Option<&str>,
+    body: &str,
+) -> (StatusCode, Vec<u8>) {
+    let builder = headers.iter().fold(
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "localhost"),
+        |builder, (k, v)| builder.header(*k, *v),
+    );
+    let request = content_type
+        .into_iter()
+        .fold(builder, |builder, value| {
+            builder.header(header::CONTENT_TYPE, value)
+        })
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(request).await.unwrap();
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (status, bytes)
+}
+
 async fn get_server(app: &Router, headers: &[(&str, &str)], name: &str) -> (StatusCode, Vec<u8>) {
     request(app, "GET", &format!("/mcp/servers/{name}"), headers, None).await
 }
@@ -1215,21 +1253,33 @@ async fn registration_rejects_a_name_is_valid_server_name_refuses() {
 /// case below asserts the code *exactly*, and asserts only that the prose
 /// is still there and still says something.
 ///
-/// `registration_lease_elapsed` is the one code
-/// `mcp_self_service::RefusalCode` carries that is not exercised here: it
-/// is the refusal made on the row's account rather than the body's, and it
-/// is pinned by `resuming_a_server_whose_lease_already_elapsed_is_refused`,
-/// over the one transition that reaches it.
+/// Four of `mcp_self_service::RefusalCode`'s twelve codes are pinned
+/// elsewhere, each where its own path is:
+///
+/// - `registration_lease_elapsed` by
+///   `resuming_a_server_whose_lease_already_elapsed_is_refused`, over the
+///   one transition that reaches it.
+/// - `invalid_request_body`, `malformed_request_body` and
+///   `unsupported_media_type` by
+///   `a_body_that_never_deserialized_is_refused_with_the_same_envelope`,
+///   which needs raw body bytes this test's JSON helper cannot express.
+///
+/// The twelfth, `invalid_request`, is unreachable from this surface today
+/// and is covered by no request deliberately — see
+/// `RefusalCode::InvalidRegistration` for why it exists anyway.
 #[tokio::test]
 async fn every_refusal_carries_a_stable_reason_code() {
     let registry = Arc::new(McpRegistry::new());
     let app = build_app(registry.clone());
     let headers = [("x-synapse-tenant", "tenant-a")];
 
-    // One case per code, each chosen to reach a *different* arm of
-    // `validated_upstream_url`'s chain — the order of that chain means a
-    // case that fails two rules would only ever report the first.
-    let cases: [(&str, &str, Value); 6] = [
+    // One case per *arm* of `validated_upstream_url`'s chain, which is one
+    // per code except for `upstream_not_https` — two arms answer that one,
+    // and both are here, because a client mapping it to "use an https://
+    // URL" needs it on `ftp://` as much as on `http://`. Each case is
+    // otherwise valid: the chain reports the first rule a request breaks,
+    // so a case failing two of them would only ever prove the earlier.
+    let cases: &[(&str, &str, Value)] = &[
         (
             "invalid_server_name",
             "..",
@@ -1256,6 +1306,25 @@ async fn every_refusal_carries_a_stable_reason_code() {
             json!({ "name": "plaintext", "url": "http://crm.example.com/mcp" }),
         ),
         (
+            // The scheme code's other arm: `validate_upstream_url` refuses
+            // a scheme it does not recognise, and that must answer the same
+            // code `http://` does — "use an https:// URL" is the remedy for
+            // both, and a client mapping only the first would miss the case
+            // that needs the sentence most.
+            "upstream_not_https",
+            "wrong-scheme",
+            json!({ "name": "wrong-scheme", "url": "ftp://crm.example.com/mcp" }),
+        ),
+        (
+            // An IP literal of a **publicly routable** address: refused for
+            // not being a DNS name, which is what the code has to say.
+            // `upstream_host_not_public` here would have a client render a
+            // sentence that is factually wrong about 8.8.8.8.
+            "upstream_host_not_dns_name",
+            "ip-literal",
+            json!({ "name": "ip-literal", "url": "https://8.8.8.8/mcp" }),
+        ),
+        (
             "upstream_host_not_public",
             "in-cluster",
             json!({ "name": "in-cluster", "url": "https://erp-mcp.internal/mcp" }),
@@ -1263,15 +1332,20 @@ async fn every_refusal_carries_a_stable_reason_code() {
         (
             "invalid_outbound_headers",
             "bad-header",
+            // A **valid** header name with a credential-bearing bad value,
+            // deliberately. An invalid *name* returns before the value is
+            // ever read, so pairing one with a credential would make the
+            // "no credential in the body" assertion below unfailable — it
+            // would be asserting about a value the code never touched.
             json!({
                 "name": "bad-header",
                 "url": "https://crm.example.com/mcp",
-                "headers": { "x-evil\r\nx-smuggled": "Bearer hunter2" },
+                "headers": { "authorization": "Bearer hunter2\r\nX-Evil: 1" },
             }),
         ),
     ];
 
-    for (code, name, body) in &cases {
+    for (code, name, body) in cases {
         let (status, bytes) = post_server(&app, &headers, body).await;
         assert_eq!(
             status,
@@ -1315,14 +1389,15 @@ async fn every_refusal_carries_a_stable_reason_code() {
     // one route only would send the client back to string-matching on the
     // other.
     //
-    // `invalid_server_name` is the one code unreachable on `PUT` by
-    // construction: the name comes from the path, and a row the path could
-    // address has already passed `is_valid_server_name` to exist at all, so
-    // a malformed name answers `404` long before validation runs.
-    // `reserved_server_name` *is* reachable, because `register_scoped` does
-    // not apply `is_reserved_server_name` — only this surface does — so a
-    // row named `servers` can be seeded from outside it and then addressed
-    // here.
+    // Both name codes are reachable on `PUT`, for the same reason: the name
+    // comes from the path, and **nothing guarantees a stored row's name was
+    // ever validated**. `register_scoped` applies `is_valid_server_name`
+    // but not `is_reserved_server_name` (only this surface does), and
+    // `hydrate` applies neither — it filters on expiry and calls
+    // `insert_scoped`, which validates nothing at all. `reserved_server_name`
+    // is covered below; `invalid_server_name` needs a hydrated row and is
+    // covered by
+    // `a_hydrated_row_whose_name_was_never_validated_is_refused_with_the_name_code`.
     seed(
         &registry,
         McpScope::tenant("tenant-a"),
@@ -1354,6 +1429,11 @@ async fn every_refusal_carries_a_stable_reason_code() {
             json!({ "url": "http://crm.example.com/mcp" }),
         ),
         (
+            "upstream_host_not_dns_name",
+            "crm",
+            json!({ "url": "https://8.8.8.8/mcp" }),
+        ),
+        (
             "upstream_host_not_public",
             "crm",
             json!({ "url": "https://erp-mcp.internal/mcp" }),
@@ -1363,7 +1443,7 @@ async fn every_refusal_carries_a_stable_reason_code() {
             "crm",
             json!({
                 "url": "https://crm.example.com/mcp",
-                "headers": { "x-evil\r\nx-smuggled": "Bearer hunter2" },
+                "headers": { "authorization": "Bearer hunter2\r\nX-Evil: 1" },
             }),
         ),
     ] {
@@ -1385,6 +1465,281 @@ async fn every_refusal_carries_a_stable_reason_code() {
             "no code, and nothing beside one, may carry a credential: {}",
             String::from_utf8_lossy(&bytes)
         );
+    }
+}
+
+/// A header refusal reports the header **name** and never the value, on
+/// both arms that actually read a value.
+///
+/// Two things this had to get right, and the first draft got both wrong:
+///
+/// - **The credential must sit in the value**, not the name. An invalid
+///   header name returns before the value is read, so a credential paired
+///   with a bad name makes the assertion unfailable — it asserts about
+///   bytes the code never touched. That is the defect this test replaced.
+/// - **The name is echoed on purpose**, so "never echo" is the wrong rule
+///   to assert over a whole body. `validate_outbound_headers` reports the
+///   offending name and this surface returns it, because a caller has to
+///   know *which* header was refused and a header name is not a secret. The
+///   penultimate assertion pins that, so a later tightening of "never echo"
+///   cannot quietly redact the one part that is useful.
+#[tokio::test]
+async fn a_header_refusal_reports_the_name_and_never_the_value() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    for (case, header_value) in [
+        // The CR/LF value arm: a valid name, so the value is reached, and
+        // the message names the header without quoting what it held.
+        ("value-crlf", "Bearer hunter2\r\nX-Evil: 1"),
+        // `HeaderValue::from_str`'s own arm, which no test reached before.
+        // DEL (0x7f) is not CR/LF, so it passes the explicit check and is
+        // refused by `http` instead — the one path that interpolates
+        // `http`'s `InvalidHeaderValue`, whose `Display` is the fixed string
+        // "failed to parse header value". This case is what keeps that true
+        // across an `http` upgrade.
+        ("value-not-visible-ascii", "Bearer hunter2\u{7f}"),
+    ] {
+        let (status, bytes) = post_server(
+            &app,
+            &headers,
+            &json!({
+                "name": "crm",
+                "url": "https://crm.example.com/mcp",
+                "headers": { "authorization": header_value },
+            }),
+        )
+        .await;
+        let body = String::from_utf8_lossy(&bytes);
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{case} must be refused; got {body}"
+        );
+        assert_eq!(
+            json_body(&bytes)["error"]["code"],
+            json!("invalid_outbound_headers"),
+            "{case}: {body}"
+        );
+        assert!(
+            !body.contains("hunter2"),
+            "{case}: a header refusal must never echo the value: {body}"
+        );
+        assert!(
+            body.contains("authorization"),
+            "{case}: the header *name* is reported deliberately — a caller has to know which \
+             header was refused: {body}"
+        );
+        assert_eq!(
+            resolves(&registry, &McpScope::tenant("tenant-a"), "crm"),
+            None,
+            "{case} must not have been registered"
+        );
+    }
+}
+
+/// A `RegistrationStore` that hands `list_all` one row and nothing else, so
+/// a test can put a row into memory through `hydrate` — the one path that
+/// validates **neither** the name nor anything else about a row.
+///
+/// `hydrate` filters on expiry and calls `insert_scoped`, which validates
+/// nothing; `register_scoped` would have refused the name this store
+/// carries. So this is how a row that no writer on this surface could
+/// create still ends up addressable by it — an older build, an operator
+/// writing the backend directly, or any other `RegistrationStore` caller.
+struct PreloadedStore(Vec<ScopedRegistration>);
+
+#[async_trait]
+impl RegistrationStore for PreloadedStore {
+    async fn upsert(&self, _reg: &ScopedRegistration) -> Result<(), RegistrationStoreError> {
+        Ok(())
+    }
+
+    async fn get(
+        &self,
+        _scope: &McpScope,
+        _name: &str,
+    ) -> Result<Option<ScopedRegistration>, RegistrationStoreError> {
+        Ok(None)
+    }
+
+    async fn list_for_scope(
+        &self,
+        _scope: &McpScope,
+        _limit: usize,
+        _after: Option<&str>,
+    ) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn delete(&self, _scope: &McpScope, _name: &str) -> Result<bool, RegistrationStoreError> {
+        Ok(false)
+    }
+
+    async fn delete_expired(
+        &self,
+        _now: chrono::DateTime<Utc>,
+    ) -> Result<u64, RegistrationStoreError> {
+        Ok(0)
+    }
+
+    async fn list_all(&self) -> Result<Vec<ScopedRegistration>, RegistrationStoreError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// `invalid_server_name` on `PUT`, which looked unreachable and is not.
+///
+/// The tempting claim is that a row the path can address must already have
+/// passed `is_valid_server_name` to exist — and that is false: `hydrate`
+/// filters on expiry only and `insert_scoped` validates nothing, so a row
+/// named `x bad` loads straight into memory. `PUT` then finds it at the
+/// caller's own scope, validates the **effective** row, and refuses the
+/// name with a code rather than the `404` an unaddressable row would get.
+///
+/// Worth keeping as a test and not only as a comment: it is the one place
+/// the surface tells a caller a *stored* row is malformed, and the state is
+/// otherwise only reachable across a version boundary, where nothing else
+/// would notice it.
+#[tokio::test]
+async fn a_hydrated_row_whose_name_was_never_validated_is_refused_with_the_name_code() {
+    let store = Arc::new(PreloadedStore(vec![ScopedRegistration {
+        scope: McpScope::tenant("tenant-a"),
+        name: "x bad".to_string(),
+        url: "https://crm.example.com/mcp".to_string(),
+        policy: None,
+        headers: HashMap::new(),
+        visibility: Visibility::Visible,
+        source: RegistrationSource::Runtime,
+        expires_at: None,
+    }]));
+    let registry = Arc::new(McpRegistry::with_store(
+        Arc::clone(&store) as Arc<dyn RegistrationStore>
+    ));
+    assert_eq!(
+        registry.hydrate().await.unwrap(),
+        1,
+        "precondition: hydrate must admit the row — it validates nothing, which is the point"
+    );
+    let app = build_app(registry.clone());
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "x%20bad",
+        &json!({ "url": "https://new.example.com/mcp" }),
+    )
+    .await;
+    let body = String::from_utf8_lossy(&bytes);
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the row is addressable, so this is a validation refusal and not a 404: {body}"
+    );
+    assert_eq!(
+        json_body(&bytes)["error"]["code"],
+        json!("invalid_server_name"),
+        "{body}"
+    );
+}
+
+/// The fourth class of refusal: a body axum's `Json` extractor rejects
+/// before any handler runs. Each shape must carry the surface's `error`
+/// envelope and a code, not axum's bare `text/plain` — a missing required
+/// field is the likeliest refusal a new client meets, and it was the one
+/// refusal here with no code at all.
+///
+/// Statuses are axum's own and are deliberately unchanged: this task adds
+/// the envelope, it does not relitigate whether a semantically-wrong body
+/// deserves `422`.
+///
+/// The last case is the one with teeth: axum's own `JsonDataError` text
+/// renders serde's error, and serde **quotes the offending value**, so
+/// echoing it would have put a credential in a `422` body.
+#[tokio::test]
+async fn a_body_that_never_deserialized_is_refused_with_the_same_envelope() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    for (case, content_type, body, expected_status, expected_code) in [
+        (
+            "missing required field",
+            Some("application/json"),
+            r#"{"name":"crm"}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request_body",
+        ),
+        (
+            "field of the wrong type",
+            Some("application/json"),
+            r#"{"name":"crm","url":42}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request_body",
+        ),
+        (
+            "malformed json",
+            Some("application/json"),
+            r#"{"name":"crm","url":"#,
+            StatusCode::BAD_REQUEST,
+            "malformed_request_body",
+        ),
+        (
+            "wrong content type",
+            Some("text/plain"),
+            r#"{"name":"crm","url":"https://crm.example.com/mcp"}"#,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+        ),
+        (
+            "no content type at all",
+            None,
+            r#"{"name":"crm","url":"https://crm.example.com/mcp"}"#,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+        ),
+        (
+            "a credential where a map belongs",
+            Some("application/json"),
+            r#"{"name":"crm","url":"https://crm.example.com/mcp","headers":"Bearer hunter2"}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request_body",
+        ),
+    ] {
+        // Both routes: `PUT` deserializes a body of its own, so an envelope
+        // on `POST` alone would leave the client string-matching on the
+        // other route exactly as it did before this task.
+        for (route, method, uri) in [
+            ("POST", "POST", "/mcp/servers"),
+            ("PUT", "PUT", "/mcp/servers/crm"),
+        ] {
+            let (status, bytes) =
+                request_raw(&app, method, uri, &headers, content_type, body).await;
+            let rendered = String::from_utf8_lossy(&bytes);
+            assert_eq!(
+                status, expected_status,
+                "{route} {case}: axum's own status must be preserved: {rendered}"
+            );
+            let json = json_body(&bytes);
+            assert_eq!(
+                json["error"]["code"],
+                json!(expected_code),
+                "{route} {case}: a body rejection must carry a code like every other refusal: \
+                 {rendered}"
+            );
+            assert!(
+                json["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| !message.is_empty()),
+                "{route} {case}: and prose beside it: {rendered}"
+            );
+            assert!(
+                !rendered.contains("hunter2"),
+                "{route} {case}: a deserialization refusal must describe the body's shape, never \
+                 its contents — axum's own `JsonDataError` text quotes the value: {rendered}"
+            );
+        }
     }
 }
 
