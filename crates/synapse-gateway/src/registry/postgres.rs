@@ -79,7 +79,7 @@ use synapse_registration_store::{
 };
 
 use super::{
-    col_to_scope_part, db_err, headers_error_for_row, headers_from_column, headers_to_column,
+    col_to_scope_part, db_err, headers_from_column_or_mask, headers_to_column,
     list_all_fetch_limit, parse_ts, scope_part_to_col, skip_undecodable_row, source_from_str,
     source_to_str, sweepable_visibilities, to_text, visibility_from_str, visibility_to_str,
     warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
@@ -103,6 +103,9 @@ fn row_to_registration(row: &PgRow) -> Result<ScopedRegistration, RegistrationSt
     let source_col: String = row.try_get("source").map_err(db_err)?;
     let headers_col: String = row.try_get("headers").map_err(db_err)?;
     let expires_at_col: Option<String> = row.try_get("expires_at").map_err(db_err)?;
+    // Decoded before `headers` — see `sqlite.rs`'s identical binding for
+    // why that order is load-bearing.
+    let visibility = visibility_from_str(&visibility_col);
 
     Ok(ScopedRegistration {
         scope: McpScope {
@@ -113,11 +116,11 @@ fn row_to_registration(row: &PgRow) -> Result<ScopedRegistration, RegistrationSt
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
         // See `sqlite.rs`'s identical call: one shared seam decodes both
-        // stored forms, and a failure names the row and nothing of the
-        // column.
-        headers: headers_from_column(&headers_col)
-            .map_err(|e| headers_error_for_row(&row_identity(row), e))?,
-        visibility: visibility_from_str(&visibility_col),
+        // stored forms and decides, from the visibility alone, whether an
+        // undecodable one keeps the row as masking or refuses it. A failure
+        // names the row and nothing of the column.
+        headers: headers_from_column_or_mask(|| row_identity(row), &visibility, &headers_col)?,
+        visibility,
         source: source_from_str(&source_col)?,
         expires_at: expires_at_col.map(|s| parse_ts(&s)).transpose()?,
     })

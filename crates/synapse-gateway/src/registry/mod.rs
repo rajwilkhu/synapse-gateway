@@ -346,19 +346,19 @@ fn encrypt_headers(key: &HeaderKey, json: &str) -> Result<String, RegistrationSt
 /// tombstone and a `Disabled` pause both retain their headers (see
 /// [`headers_to_column`]), so both must round-trip.
 ///
-/// **A `v1:` row with no key, or the wrong key, is an `Err`, deliberately,
-/// and that has a consequence worth stating.** On the scope-exact reads it
-/// surfaces to the caller. On `list_all` — the boot path —
-/// [`skip_undecodable_row`] drops the row and hydration continues without
-/// it, and for a masking row that *removes a mask*: the scope then resolves
-/// at its parent's differently-credentialed registration, the same hazard
-/// [`visibility_from_str`] inverts its own leniency to avoid. So removing
-/// or rotating [`HEADER_KEY_ENV`] after rows have been written under it is
-/// not a safe operation, and nothing here can make it one: the plaintext is
-/// unrecoverable, and the obvious alternative — hydrating the row with an
-/// empty headers map to keep the mask — would, for a `Visible` row, dial a
-/// live upstream unauthenticated instead. The error says which variable,
-/// and `skip_undecodable_row`'s warning names the row.
+/// **A `v1:` row with no key, or the wrong key, is an `Err` here — but no
+/// backend calls this directly.** Both go through
+/// [`headers_from_column_or_mask`], which turns that `Err` into a retained,
+/// masking row when the row's visibility is what protects the scope, and
+/// leaves it an `Err` otherwise. This function stays a pure decoder with no
+/// opinion about visibility so that the policy lives in exactly one place
+/// and is readable on its own; see it for the rule and the reasoning.
+///
+/// What remains true regardless of that policy: removing or rotating
+/// [`HEADER_KEY_ENV`] after rows have been written under it loses those
+/// credentials. They are not recoverable from the column, and no row
+/// retained as masking carries one any more — a `Disabled` pause resumed in
+/// that state comes back without the credential it was paused with.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 pub(crate) fn headers_from_column(
     column: &str,
@@ -437,6 +437,70 @@ fn decrypt_headers(
         .and_then(|plaintext| serde_json::from_slice(&plaintext).map_err(|_| opaque()))
 }
 
+/// Decode a stored `headers` column, failing **closed to masking** rather
+/// than refusing a row whose visibility is the only thing protecting a
+/// scope. The decision point both backends call; [`headers_from_column`] is
+/// the decoder underneath it.
+///
+/// **The rule.** A row this process cannot decode the headers of is:
+///
+/// - **retained, with an empty header map, when its visibility masks its
+///   parent scope** — a `Shadowed` tombstone or a `Disabled` pause. Nothing
+///   in resolution reads such a row's headers:
+///   `synapse_mcp::registry::McpRegistry::lookup_scope_level` answers
+///   `Some(None)` for any entry whose `masks_parent_scope()` holds and never
+///   reaches its `upstream`, so an unreadable credential costs that row
+///   nothing — while *dropping* it costs the mask, and the scope then
+///   resolves at its parent's differently-credentialed registration.
+/// - **refused otherwise**, exactly as before. A `Visible` row served with
+///   an empty header map would dial its upstream unauthenticated, which is
+///   not a failure mode an unreadable credential may be converted into.
+///   Unavailable fails closed; a credential-less dial does not.
+///
+/// This is the same inversion [`visibility_from_str`] makes for its own
+/// column, and for the same reason: for most columns dropping a row is the
+/// conservative choice, and for anything load-bearing on *masking* it is the
+/// opposite. The membership test is
+/// [`Visibility::masks_parent_scope`] itself rather than a fresh
+/// `matches!(.., Shadowed | Disabled)`, so a visibility added later is
+/// classified by the one definition every other site already shares.
+///
+/// `identity` is taken as a closure, not a `&str`, so neither backend pays
+/// `row_identity`'s `format!` on the rows that decode — which is all of them
+/// in a healthy process.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn headers_from_column_or_mask(
+    identity: impl FnOnce() -> String,
+    visibility: &Visibility,
+    column: &str,
+) -> Result<HashMap<String, String>, RegistrationStoreError> {
+    headers_from_column(column).or_else(|error| {
+        let identity = identity();
+        let retained = visibility.masks_parent_scope();
+        // `error`, not `warn`: with a key configured this means a row's
+        // credential is unreadable to this process, which is an operator
+        // action item either way — and on the masking branch nothing else
+        // will say so, since the row hydrates and the read succeeds.
+        tracing::error!(
+            row = %identity,
+            %error,
+            retained_as_masking = retained,
+            "MCP registration headers could not be decoded. A row whose visibility masks its \
+             parent scope is retained with an empty header map (retained_as_masking=true), \
+             because resolution never reads a masking row's headers while dropping the row \
+             would un-mask the scope onto its parent's differently-credentialed registration; \
+             any other row is refused (retained_as_masking=false), because serving a visible \
+             registration with an empty header map would dial its upstream unauthenticated. \
+             Restore SYNAPSE_REGISTRY_ENCRYPTION_KEY to recover the credential, which is still \
+             on disk, or DELETE the row by hand"
+        );
+        match retained {
+            true => Ok(HashMap::new()),
+            false => Err(headers_error_for_row(&identity, error)),
+        }
+    })
+}
+
 /// Name the row a `headers` decode failed on, without naming anything the
 /// column held.
 ///
@@ -445,6 +509,10 @@ fn decrypt_headers(
 /// `tenant`/`workspace`/`name` triple [`skip_undecodable_row`] logs. Shared
 /// here, rather than formatted at each call site, so the two backends cannot
 /// disagree about what a decrypt failure looks like.
+///
+/// Reached only for a row [`headers_from_column_or_mask`] decided to refuse,
+/// which is to say a non-masking one; a masking row never produces an error
+/// to attach an identity to.
 ///
 /// `InvalidScope` passes through untouched: it is not a per-row decode
 /// failure and has no identity to attach.
@@ -494,19 +562,24 @@ pub(crate) fn headers_error_for_row(
 /// 2. *An unreadable `headers` column* — new with at-rest encryption, and
 ///    the reason the warning below no longer promises the sweep will tidy
 ///    up. A `v1:` column read with no key, or with a rotated one, fails
-///    [`headers_from_column`]; and that lands here *disproportionately on
-///    masking rows*, since a `Shadowed` tombstone and a `Disabled` pause
-///    both retain their headers. For those rows the sweep is not a cleanup
-///    path at all: [`sweepable_visibilities`]'s allow-list excludes every
-///    masking visibility by design, and a tombstone carries
-///    `expires_at: None` besides. Worse, dropping one *removes a mask*, so
-///    the scope resolves at its parent's differently-credentialed
-///    registration — the hazard [`visibility_from_str`] inverts its own
-///    leniency to avoid. The fix is to restore the key, not to wait.
+///    [`headers_from_column`]. **Only a non-masking row reaches here that
+///    way**, because [`headers_from_column_or_mask`] retains a `Shadowed`
+///    tombstone or a `Disabled` pause with an empty header map rather than
+///    letting it be dropped and un-mask its parent scope — see that
+///    function. The row that does arrive is a `Visible` one, refused
+///    because serving it with no credential would dial its upstream
+///    unauthenticated; skipping it resolves that scope at its parent, which
+///    is the lesser of the two. The sweep will not clear it: `expires_at`
+///    is whatever it was, usually `None`. The fix is to restore the key.
 ///
 /// Either way the replica boots and `identity` (tenant, workspace, name,
 /// all plain `TEXT` that decodes even when `expires_at` or `headers` does
 /// not) is what lets an operator find the row.
+///
+/// A *masking* row can still be skipped here — case 1 reaches
+/// `row_to_registration`'s `expires_at` decode whatever the visibility is —
+/// so the warning below still names the lost mask as a possibility. What
+/// changed is that case 2 is no longer one of the ways that happens.
 ///
 /// Scope-**exact** reads (`get`, `list_for_scope`) are deliberately left
 /// strict: there the caller asked about one row by name, and silently
@@ -532,8 +605,10 @@ pub(crate) fn skip_undecodable_row(
                 "skipping an undecodable MCP registration row; it will not be hydrated, and if \
                  it masked a parent scope that mask is gone until it is readable again. An \
                  expired row with an unreadable timestamp is swept automatically unless \
-                 SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS=0; an unreadable headers column is not — \
-                 restore SYNAPSE_REGISTRY_ENCRYPTION_KEY, or DELETE the row by hand"
+                 SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS=0; an unreadable headers column is not, and \
+                 reaches this point only for a non-masking row (a masking one is retained with \
+                 no headers instead) — restore SYNAPSE_REGISTRY_ENCRYPTION_KEY, or DELETE the \
+                 row by hand"
             );
         })
         .ok()

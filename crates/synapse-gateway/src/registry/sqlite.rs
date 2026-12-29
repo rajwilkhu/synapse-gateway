@@ -66,7 +66,7 @@ use synapse_registration_store::{
 };
 
 use super::{
-    col_to_scope_part, db_err, headers_error_for_row, headers_from_column, headers_to_column,
+    col_to_scope_part, db_err, headers_from_column_or_mask, headers_to_column,
     list_all_fetch_limit, parse_ts, scope_part_to_col, skip_undecodable_row, source_from_str,
     source_to_str, sweepable_visibilities, to_text, visibility_from_str, visibility_to_str,
     warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
@@ -97,6 +97,11 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
     let source_col: String = row.try_get("source").map_err(db_err)?;
     let headers_col: String = row.try_get("headers").map_err(db_err)?;
     let expires_at_col: Option<String> = row.try_get("expires_at").map_err(db_err)?;
+    // Decoded before `headers`, and the order is load-bearing: a row whose
+    // headers this process cannot read is kept or refused according to
+    // whether this visibility masks its parent scope. `visibility_from_str`
+    // is total, so it is always in hand by the time that question is asked.
+    let visibility = visibility_from_str(&visibility_col);
 
     Ok(ScopedRegistration {
         scope: McpScope {
@@ -106,13 +111,13 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
         name: row.try_get("name").map_err(db_err)?,
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
-        // `map_err` closure, so `row_identity` is only paid for on the
-        // failing row — and so a decrypt failure names that row without
-        // the error itself ever having seen the column. See
-        // `headers_from_column` for the two stored forms this accepts.
-        headers: headers_from_column(&headers_col)
-            .map_err(|e| headers_error_for_row(&row_identity(row), e))?,
-        visibility: visibility_from_str(&visibility_col),
+        // `row_identity` passed as a closure, so it is only paid for on a
+        // row that actually failed — and so a decrypt failure names that
+        // row without the error itself ever having seen the column. See
+        // `headers_from_column_or_mask` for why a masking row survives an
+        // unreadable credential and a visible one does not.
+        headers: headers_from_column_or_mask(|| row_identity(row), &visibility, &headers_col)?,
+        visibility,
         source: source_from_str(&source_col)?,
         expires_at: expires_at_col.map(|s| parse_ts(&s)).transpose()?,
     })
@@ -481,33 +486,92 @@ mod tests {
         );
     }
 
-    /// A `headers` column this process cannot decode fails **naming the
-    /// row** — `tenant`, `workspace`, `name` — and nothing of the column
-    /// itself.
+    /// base64("ABCDEFGHIJKLMNOPQRSTUVWXYZ") — valid base64 that is not a
+    /// ciphertext any key produces, so a `v1:` column carrying it is
+    /// undecodable in *both* configurations: with no key the read is refused
+    /// for the absent key, and with any key the AEAD tag refuses it.
+    const UNDECODABLE_PAYLOAD: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+
+    /// Writes a row whose `headers` column this process cannot decode.
     ///
-    /// Inserted with raw SQL because `upsert` can only ever write a form
-    /// this same process can read back: the shape under test is a row
-    /// written under a `SYNAPSE_REGISTRY_ENCRYPTION_KEY` this process does
-    /// not have, which is what key rotation or an unset key produces. The
-    /// payload is deliberately valid base64 so the assertion holds in both
-    /// configurations — with no key the read is refused for the absent key,
-    /// with any key the AEAD tag refuses it — and neither arm may echo it.
-    #[tokio::test]
-    async fn an_undecodable_headers_column_fails_naming_the_row_and_nothing_of_the_column() {
-        // base64("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), which is not a ciphertext
-        // any key produces.
-        const PAYLOAD: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
-        let store = store().await;
+    /// Raw SQL because `upsert` can only ever write a form this same process
+    /// can read back: the shape under test is a row written under a
+    /// `SYNAPSE_REGISTRY_ENCRYPTION_KEY` this process does not have, which
+    /// is what key rotation or an unset key produces.
+    async fn insert_undecodable_row(store: &SqliteRegistrationStore, name: &str, visibility: &str) {
         sqlx::query(
             "INSERT INTO mcp_registrations \
              (tenant, workspace, name, url, policy, headers, visibility, source, expires_at) \
-             VALUES ('cap-tenant', '', 'unreadable-row', 'https://x.internal/mcp', NULL, \
-             ?, 'shadowed', 'runtime', NULL)",
+             VALUES ('cap-tenant', '', ?, 'https://x.internal/mcp', NULL, ?, ?, 'runtime', NULL)",
         )
-        .bind(format!("v1:{PAYLOAD}"))
+        .bind(name)
+        .bind(format!("v1:{UNDECODABLE_PAYLOAD}"))
+        .bind(visibility)
         .execute(&store.pool)
         .await
         .expect("insert a row whose headers column this process cannot decode");
+    }
+
+    /// A **masking** row whose headers cannot be decoded is kept as masking,
+    /// with an empty header map, rather than refused.
+    ///
+    /// Nothing in resolution reads a masking row's headers
+    /// (`lookup_scope_level` answers `Some(None)` on
+    /// `masks_parent_scope()` and never touches the upstream), so the
+    /// unreadable credential costs this row nothing — whereas refusing the
+    /// row would, on the boot path, drop it and un-mask the scope onto its
+    /// parent's differently-credentialed registration. Both masking
+    /// visibilities are asserted, because both retain headers and so both
+    /// can reach this state.
+    #[tokio::test]
+    async fn an_undecodable_headers_column_on_a_masking_row_is_kept_as_masking() {
+        let store = store().await;
+        insert_undecodable_row(&store, "tombstoned-row", "shadowed").await;
+        insert_undecodable_row(&store, "paused-row", "disabled").await;
+
+        for (name, expected) in [
+            ("tombstoned-row", Visibility::Shadowed),
+            ("paused-row", Visibility::Disabled),
+        ] {
+            let row = store
+                .get(&McpScope::tenant("cap-tenant"), name)
+                .await
+                .expect("a masking row must not be refused for an unreadable credential")
+                .expect("the row must still be present");
+            assert_eq!(
+                row.visibility, expected,
+                "the row must come back with the visibility that saved it"
+            );
+            assert!(
+                row.headers.is_empty(),
+                "an unreadable credential must become an empty map, never a partial one: {:?}",
+                row.headers
+            );
+        }
+
+        assert_eq!(
+            store
+                .list_all()
+                .await
+                .expect("the unscoped read must not fail either")
+                .len(),
+            2,
+            "both masking rows must hydrate, since dropping either is what loses a mask"
+        );
+    }
+
+    /// A **non-masking** row whose headers cannot be decoded is still
+    /// refused, and the refusal names the row — `tenant`, `workspace`,
+    /// `name` — and nothing of the column itself.
+    ///
+    /// The counterpart to the case above, and the reason the rule is not
+    /// simply "retain everything": a `Visible` row served with an empty
+    /// header map would dial its upstream unauthenticated.
+    #[tokio::test]
+    async fn an_undecodable_headers_column_fails_naming_the_row_and_nothing_of_the_column() {
+        const PAYLOAD: &str = UNDECODABLE_PAYLOAD;
+        let store = store().await;
+        insert_undecodable_row(&store, "unreadable-row", "visible").await;
 
         let rendered = store
             .get(&McpScope::tenant("cap-tenant"), "unreadable-row")
