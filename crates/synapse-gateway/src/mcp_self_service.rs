@@ -708,17 +708,23 @@ fn tenant_facing_host_policy(canonical_url: &str) -> Result<(), Refusal> {
 /// anything, so `" https://crm.example.com/mcp"` is a URL it accepts and
 /// this must not call it schemeless.
 ///
-/// One consequence worth stating rather than discovering: a URL that is
-/// *both* schemeless and otherwise malformed — `""` is the reachable case —
-/// answers `upstream_not_https` beside the message "upstream url must not be
-/// empty". The code is the coarser of the two there. It is still the right
-/// first thing for a client to say, and the alternative (deriving the code
-/// from the message) is worse.
+/// **An empty URL is tested before the scheme, and is not a scheme
+/// failure.** `""` — and any whitespace-only spelling, which trims to the
+/// same thing — is *absent*, not plaintext, and `validate_upstream_url`
+/// already says exactly that ("upstream url must not be empty"). Answering
+/// `upstream_not_https` would have a client render "use an https:// address"
+/// at a caller who sent no address at all: a code must not produce a
+/// sentence that is wrong, which is the same rule that split
+/// [`RefusalCode::UpstreamHostNotDnsName`] out of
+/// [`RefusalCode::UpstreamHostNotPublic`].
 fn upstream_url_code(raw: &str) -> RefusalCode {
     let trimmed = raw.trim().as_bytes();
-    match trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(b"https://") {
+    match trimmed.is_empty() {
         true => RefusalCode::InvalidUpstreamUrl,
-        false => RefusalCode::UpstreamNotHttps,
+        false => match trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(b"https://") {
+            true => RefusalCode::InvalidUpstreamUrl,
+            false => RefusalCode::UpstreamNotHttps,
+        },
     }
 }
 
@@ -2176,20 +2182,24 @@ mod tests {
         });
     }
 
+    /// Two rules, and the second is the boundary of the first.
+    ///
     /// The scheme is the one `validate_upstream_url` rejection class with
-    /// its own remedy, so it must answer its own code however the URL is
-    /// spelled — a client mapping `upstream_not_https` to "use an https://
-    /// URL" would otherwise miss `ftp://`, which is the case that needs the
-    /// sentence most.
+    /// its own remedy, so it answers its own code however the URL is spelled
+    /// — a client mapping `upstream_not_https` to "use an https:// URL"
+    /// would otherwise miss `ftp://`, the case that needs the sentence most.
+    ///
+    /// But an **absent** URL is not a scheme failure, and must not borrow
+    /// that sentence: the same rule that forbids a code which renders
+    /// something false. The two groups below are exactly that line.
     #[test]
-    fn a_url_that_is_not_https_answers_the_scheme_code_whatever_else_is_wrong_with_it() {
+    fn the_scheme_answers_the_scheme_code_but_an_absent_url_is_not_a_scheme_failure() {
         [
             "ftp://crm.example.com/mcp",
             "http://crm.example.com/mcp",
             "crm.example.com/mcp",
-            "",
-            // Both schemeless and otherwise malformed: the scheme is the
-            // coarser answer and the one a caller must fix first.
+            // Schemeless *and* otherwise malformed: the scheme is the first
+            // thing a caller has to fix, so it is what the code names.
             "ftp://crm.example.com/m cp",
         ]
         .iter()
@@ -2212,6 +2222,14 @@ mod tests {
             // what the caller has to fix.
             "https://user:pass@crm.example.com/mcp",
             "https:///mcp",
+            // Absent, not plaintext. Every whitespace-only spelling trims to
+            // the same thing, and `validate_upstream_url` answers all of
+            // them with "upstream url must not be empty" — telling such a
+            // caller to "use an https:// address" would be a wrong sentence,
+            // so the empty test comes before the scheme test.
+            "",
+            "   ",
+            "\t",
         ]
         .iter()
         .for_each(|url| {
