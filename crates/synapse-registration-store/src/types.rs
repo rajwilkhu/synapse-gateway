@@ -66,10 +66,82 @@ pub fn clamp_expiry(ts: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 /// Visibility state of a scoped registration.
+///
+/// Two of the three states mask their parent scope; see
+/// [`Visibility::masks_parent_scope`] for what that means and why the
+/// distinction between the two masking states is about the *credential*,
+/// not about resolution.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Visibility {
+    /// A live registration: resolution returns it (subject to
+    /// `expires_at`), and its `url`/`headers` are dialled.
     Visible,
+    /// A tombstone. The row exists only so that resolution stops here
+    /// instead of walking on to a parent scope; its `url`/`headers` are
+    /// deliberately empty, unvalidated, and never read back out. Created by
+    /// `synapse_mcp::registry::McpRegistry::deregister_scoped`, which also
+    /// clears `expires_at`. One-way: there is no operation that removes a
+    /// tombstone and restores inheritance from the parent.
     Shadowed,
+    /// A **reversible** pause that keeps its credential. Like `Shadowed` it
+    /// masks the parent scope and never resolves; unlike `Shadowed` it
+    /// retains the real `url`, `policy` and `headers` of the registration
+    /// it paused, so a later `upsert` back to `Visible` restores a working
+    /// server without the customer re-supplying the key.
+    ///
+    /// Because those fields are read back out — the moment the row is
+    /// re-enabled, they go on the wire — a `Disabled` registration is
+    /// validated exactly as a `Visible` one is, and does **not** take the
+    /// tombstone's URL/header validation short-circuit in
+    /// `synapse_mcp::registry::McpRegistry::register_scoped_detailed`.
+    /// Accepting a malformed URL or a CRLF-bearing header on a dormant row
+    /// would bank a defect that only surfaces when the row goes live again,
+    /// with no error at the point the mistake was made.
+    Disabled,
+}
+
+impl Visibility {
+    /// Whether a row with this visibility **terminates** an ancestor-chain
+    /// walk with "nothing resolves" rather than letting the walk continue
+    /// to a parent scope.
+    ///
+    /// True for both `Shadowed` and `Disabled`, and for the same reason:
+    /// the parent scope's row of the same name is, in general,
+    /// differently credentialed, and typically the *operator's* fleet-wide
+    /// seed. A tenant that deleted or paused its own row must get "no such
+    /// server", never a silent re-point at someone else's upstream with
+    /// someone else's key — for a paused row this is the worse of the two
+    /// failures, because the tenant has been told the server is off.
+    ///
+    /// Read by `synapse_mcp::registry::McpRegistry::lookup_scope_level`,
+    /// which checks this **before** it checks `expires_at`: a masking row's
+    /// expiry has no consumer, and letting it be lazily pruned would
+    /// un-mask the parent on a timer.
+    pub fn masks_parent_scope(&self) -> bool {
+        matches!(self, Visibility::Shadowed | Visibility::Disabled)
+    }
+
+    /// Whether a row with this visibility must survive
+    /// [`crate::RegistrationStore::delete_expired`] and
+    /// `synapse_mcp::registry::McpRegistry::hydrate`'s expiry filter
+    /// regardless of its own `expires_at`.
+    ///
+    /// Deliberately *defined as* [`Visibility::masks_parent_scope`] rather
+    /// than listing the variants a second time: the two questions have one
+    /// answer because they are the same question. A masking row's effect is
+    /// its mere presence — nothing reads its expiry — so removing it for
+    /// being expired does not clean up a stale row, it deletes a mask and
+    /// lets the next `hydrate` (a restart, or a second replica) fall
+    /// through to the parent scope. Any future visibility that masks must
+    /// therefore also be exempt, and tying the two together here is what
+    /// stops the second half from being forgotten.
+    ///
+    /// The two durable backends cannot call this from SQL and bind the
+    /// exempt values literally instead; the conformance suite's
+    /// `delete_expired_removes_only_rows_past_now` is what holds them to it.
+    pub fn is_expiry_exempt(&self) -> bool {
+        self.masks_parent_scope()
+    }
 }
 
 /// Origin of an upstream MCP server registration.
@@ -305,6 +377,37 @@ mod tests {
         assert_eq!(v1, v2);
 
         assert_ne!(Visibility::Visible, Visibility::Shadowed);
+        assert_ne!(Visibility::Visible, Visibility::Disabled);
+        assert_ne!(
+            Visibility::Shadowed,
+            Visibility::Disabled,
+            "a reversible pause and a tombstone are distinct states, not two spellings of one"
+        );
+    }
+
+    /// Both masking states mask, `Visible` does not, and expiry exemption
+    /// tracks masking exactly — the invariant `is_expiry_exempt`'s doc
+    /// states, pinned so that a future variant added to one side and not
+    /// the other fails here rather than silently un-masking a parent scope
+    /// on a restart.
+    #[test]
+    fn masking_visibilities_are_exactly_the_expiry_exempt_ones() {
+        assert!(!Visibility::Visible.masks_parent_scope());
+        assert!(Visibility::Shadowed.masks_parent_scope());
+        assert!(Visibility::Disabled.masks_parent_scope());
+
+        for visibility in [
+            Visibility::Visible,
+            Visibility::Shadowed,
+            Visibility::Disabled,
+        ] {
+            assert_eq!(
+                visibility.is_expiry_exempt(),
+                visibility.masks_parent_scope(),
+                "a row that masks its parent must be exempt from expiry and vice versa: \
+                 {visibility:?}"
+            );
+        }
     }
 
     #[test]

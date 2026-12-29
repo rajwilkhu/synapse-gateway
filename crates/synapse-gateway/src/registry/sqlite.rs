@@ -29,9 +29,11 @@
 //!   serves both `get` and `list_for_scope`.
 //!
 //! `get`/`list_for_scope`/`list_all` all read with a bare `SELECT *` and no
-//! `visibility` filter: a `Visibility::Shadowed` tombstone is a present row
-//! like any other, and filtering it out of any of them would resurrect
-//! exactly what the tombstone exists to suppress. `list_all` orders by the
+//! `visibility` filter: a `Visibility::Shadowed` tombstone and a
+//! `Visibility::Disabled` pause are both present rows like any other, and
+//! filtering either out of any of them would resurrect exactly what the row
+//! exists to suppress — and, for a disabled row, would also lose the
+//! credential a caller re-enables it with. `list_all` orders by the
 //! primary key's own columns (`tenant, workspace, name`), so it is served by
 //! that same index without a separate sort pass, same as `list_for_scope`.
 //!
@@ -49,13 +51,13 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
 use synapse_registration_store::{
-    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration, Visibility,
+    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration,
 };
 
 use super::{
-    col_to_scope_part, db_err, list_all_fetch_limit, parse_ts, scope_part_to_col,
-    skip_undecodable_row, source_from_str, source_to_str, to_text, visibility_from_str,
-    visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
+    col_to_scope_part, db_err, expiry_exempt_visibilities, list_all_fetch_limit, parse_ts,
+    scope_part_to_col, skip_undecodable_row, source_from_str, source_to_str, to_text,
+    visibility_from_str, visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
 };
 
 /// A row's `(tenant, workspace, name)` identity, rendered for a log line
@@ -301,16 +303,22 @@ impl RegistrationStore for SqliteRegistrationStore {
         // present-day `now` and this very statement deleted a live
         // registration as though it had expired.
         //
-        // `visibility <> ?` excludes a `Shadowed` tombstone regardless of
-        // its own `expires_at` — see the trait doc on `delete_expired` for
-        // why deleting one here would let a restart or a later replica's
-        // hydrate fall through to a differently-credentialed parent scope.
+        // `visibility NOT IN (?, ?)` excludes every row that masks its
+        // parent scope — a `Shadowed` tombstone and a `Disabled` pause
+        // alike — regardless of its own `expires_at`; see the trait doc on
+        // `delete_expired` for why deleting one here would let a restart or
+        // a later replica's hydrate fall through to a
+        // differently-credentialed parent scope. The exempt values come
+        // from [`expiry_exempt_visibilities`] so this backend and
+        // `postgres.rs` cannot disagree about the set.
+        let [shadowed, disabled] = expiry_exempt_visibilities();
         let result = sqlx::query(
             "DELETE FROM mcp_registrations \
-             WHERE expires_at IS NOT NULL AND expires_at <= ? AND visibility <> ?",
+             WHERE expires_at IS NOT NULL AND expires_at <= ? AND visibility NOT IN (?, ?)",
         )
         .bind(to_text(now))
-        .bind(visibility_to_str(&Visibility::Shadowed))
+        .bind(shadowed)
+        .bind(disabled)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -332,7 +340,7 @@ mod tests {
     use super::super::{is_list_all_truncated, list_all_fetch_limit};
     use super::*;
     use std::collections::HashMap;
-    use synapse_registration_store::RegistrationSource;
+    use synapse_registration_store::{RegistrationSource, Visibility};
 
     async fn store() -> SqliteRegistrationStore {
         SqliteRegistrationStore::connect("sqlite::memory:")

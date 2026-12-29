@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 
-use crate::types::{McpScope, Visibility};
+use crate::types::McpScope;
 use crate::{RegistrationStore, RegistrationStoreError, ScopedRegistration};
 
 /// Map key mirroring `synapse_mcp::registry::ScopeKey`: `(tenant, workspace,
@@ -108,10 +108,12 @@ impl RegistrationStore for MemoryRegistrationStore {
     async fn delete_expired(&self, now: DateTime<Utc>) -> Result<u64, RegistrationStoreError> {
         let mut registrations = self.registrations.write();
         let before = registrations.len();
-        // A `Shadowed` tombstone is never deleted here regardless of its
-        // `expires_at` — see this trait method's own doc for why.
+        // A row that masks its parent scope — a `Shadowed` tombstone or a
+        // `Disabled` pause — is never deleted here regardless of its
+        // `expires_at`. See `Visibility::is_expiry_exempt` and this trait
+        // method's own doc for why.
         registrations.retain(|_, reg| {
-            reg.visibility == Visibility::Shadowed
+            reg.visibility.is_expiry_exempt()
                 || !reg.expires_at.is_some_and(|expires_at| expires_at <= now)
         });
         Ok((before - registrations.len()) as u64)

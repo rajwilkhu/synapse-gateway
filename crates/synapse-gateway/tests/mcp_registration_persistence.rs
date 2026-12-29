@@ -379,6 +379,96 @@ async fn a_deregistered_tenant_tombstone_survives_a_restart_and_still_blocks_the
     );
 }
 
+/// The same restart boundary for `Visibility::Disabled`, which needs it more
+/// than the tombstone does.
+///
+/// A tombstone is *created* with `expires_at: None` by `deregister_scoped`,
+/// so the sweep and `hydrate`'s expiry filter are only ever a second line of
+/// defence for it. Nothing clears `expires_at` when a row is disabled —
+/// pausing keeps the rest of the registration intact, which is the point — so
+/// a disabled row with a real, elapsed TTL is an ordinary shape, and the
+/// exemptions in `delete_expired` and `hydrate` are the *only* thing standing
+/// between it and a parent scope's differently-credentialed row of the same
+/// name. The sequence below is the one that would expose it: disable a TTL'd
+/// tenant row, sweep long after that TTL, restart, hydrate.
+#[tokio::test]
+async fn a_disabled_registration_survives_a_restart_and_still_blocks_the_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "disabled-restart.db");
+    let tenant = McpScope::tenant("acme");
+
+    {
+        let store: Arc<dyn RegistrationStore> =
+            Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+        let registry_a = McpRegistry::with_store(store);
+
+        registry_a
+            .register(
+                "github".to_string(),
+                "https://fleet.internal/mcp".to_string(),
+                None,
+            )
+            .await;
+
+        // The tenant's own row, paused, carrying the expiry it was registered
+        // with — exactly what a disable of a TTL'd registration produces.
+        assert!(
+            registry_a
+                .register_scoped(ScopedRegistration {
+                    scope: tenant.clone(),
+                    name: "github".to_string(),
+                    url: "https://tenant.internal/mcp".to_string(),
+                    policy: None,
+                    headers: HashMap::from([(
+                        "Authorization".to_string(),
+                        "Bearer tenant-key".to_string(),
+                    )]),
+                    visibility: Visibility::Disabled,
+                    source: RegistrationSource::Runtime,
+                    expires_at: Some(Utc::now() + chrono::Duration::seconds(3600)),
+                })
+                .await
+        );
+
+        assert!(registry_a
+            .resolve_scoped_at(&tenant, "github", Utc::now())
+            .is_none());
+
+        // An expiry sweep running long after that TTL would have elapsed.
+        let far_future = Utc::now() + chrono::Duration::days(365);
+        let sweep_store: Arc<dyn RegistrationStore> =
+            Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+        sweep_store.delete_expired(far_future).await.unwrap();
+    }
+
+    let store_b: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    let registry_b = McpRegistry::with_store(Arc::clone(&store_b));
+    registry_b.hydrate().await.unwrap();
+
+    assert!(
+        registry_b
+            .resolve_scoped_at(&tenant, "github", Utc::now())
+            .is_none(),
+        "after a sweep and a restart, the tenant's disabled row must still block resolution — \
+         it must not fall through to the fleet's differently-credentialed registration"
+    );
+
+    // And the credential is still there to re-enable with: the whole reason
+    // this state exists rather than reusing a tombstone.
+    let row = store_b
+        .get(&tenant, "github")
+        .await
+        .unwrap()
+        .expect("the disabled row must still be in the store after the sweep");
+    assert_eq!(row.visibility, Visibility::Disabled);
+    assert_eq!(
+        row.headers.get("Authorization").map(String::as_str),
+        Some("Bearer tenant-key"),
+        "a disabled row keeps its credential across the sweep and the restart"
+    );
+}
+
 /// IMPORTANT 5: `deregister_scoped`'s own headline claim — a tombstone is
 /// `upsert`ed into the store, never `delete`d.
 #[tokio::test]

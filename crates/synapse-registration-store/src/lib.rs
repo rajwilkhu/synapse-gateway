@@ -84,6 +84,20 @@ pub trait RegistrationStore: Send + Sync {
     /// header validation (and the exemption for a `Visibility::Shadowed`
     /// tombstone, whose `url`/`headers` are deliberately unvalidated and
     /// possibly empty) is the registry's concern, not this trait's.
+    ///
+    /// A backend must store `reg.url`/`reg.policy`/`reg.headers` for a
+    /// [`Visibility::Disabled`] row exactly as it does for a `Visible` one.
+    /// A disabled row is a paused registration, not a tombstone: it is
+    /// returned to `Visible` by a later `upsert`, and the credential it
+    /// carries is what makes that possible without the caller re-supplying
+    /// a key. Blanking those fields for any non-`Visible` row — the natural
+    /// generalisation from how a tombstone is stored — loses the customer's
+    /// credential.
+    ///
+    /// `upsert` is also how a disabled row is re-enabled: there is no
+    /// separate visibility-flip operation on this trait, and none is
+    /// needed, since an upsert of the same `(scope, name)` hot-swaps the
+    /// row's content.
     async fn upsert(&self, reg: &ScopedRegistration) -> Result<(), RegistrationStoreError>;
 
     /// Fetch the row at exactly `(scope, name)`, or `None` if no row
@@ -93,7 +107,9 @@ pub trait RegistrationStore: Send + Sync {
     /// one: `get` on a tombstoned `(scope, name)` returns
     /// `Some(registration)` with `visibility == Visibility::Shadowed`,
     /// distinct from the `None` a truly unregistered `(scope, name)`
-    /// returns.
+    /// returns. The same holds for a [`Visibility::Disabled`] row, which
+    /// additionally comes back with the `url`/`policy`/`headers` it was
+    /// paused with — reading those back is how a caller re-enables it.
     async fn get(
         &self,
         scope: &McpScope,
@@ -143,20 +159,27 @@ pub trait RegistrationStore: Send + Sync {
     /// `t <= now`. A row with `expires_at: None` never expires and is
     /// never touched by this method.
     ///
-    /// **A `Visibility::Shadowed` row is never deleted by this method,
-    /// regardless of its `expires_at`.** A tombstone is never read back out
-    /// by resolution — only its presence (not its content or expiry)
-    /// matters to a caller walking a scope's ancestor chain — so an expired
-    /// tombstone is not "cleanup due," the way an expired `Visible` row is.
-    /// Deleting one anyway would let a restart, or a later replica's
-    /// hydrate, see no row at all where the tombstone used to be and fall
-    /// through to a differently-credentialed parent scope — exactly what a
-    /// tombstone exists to prevent. Every in-tree caller that creates a
-    /// tombstone (`synapse_mcp::registry::McpRegistry::deregister_scoped`)
-    /// already persists it with `expires_at: None`, so this exclusion is a
-    /// second, independent guard against the same failure mode — belt and
-    /// braces for a tombstone written by a caller or an older build that
-    /// did not.
+    /// **A row whose `visibility` masks its parent scope — a
+    /// `Visibility::Shadowed` tombstone or a `Visibility::Disabled` pause,
+    /// exactly the set [`Visibility::is_expiry_exempt`] names — is never
+    /// deleted by this method, regardless of its `expires_at`.** A masking
+    /// row is never read back out by resolution — only its presence (not
+    /// its content or expiry) matters to a caller walking a scope's
+    /// ancestor chain — so an expired one is not "cleanup due," the way an
+    /// expired `Visible` row is. Deleting one anyway would let a restart, or
+    /// a later replica's hydrate, see no row at all where the mask used to
+    /// be and fall through to a differently-credentialed parent scope —
+    /// exactly what the mask exists to prevent.
+    ///
+    /// For a tombstone this is belt and braces: every in-tree caller that
+    /// creates one (`synapse_mcp::registry::McpRegistry::deregister_scoped`)
+    /// already persists it with `expires_at: None`, so the exclusion is a
+    /// second, independent guard for a tombstone written by a caller or an
+    /// older build that did not. For a `Disabled` row it is the **primary**
+    /// guard: nothing clears `expires_at` when a registration is paused —
+    /// pausing keeps the rest of the row intact, which is its whole purpose
+    /// — so a disabled row carrying a real, already-elapsed TTL is an
+    /// ordinary shape rather than an exotic one.
     ///
     /// Returns the number of rows removed.
     async fn delete_expired(&self, now: DateTime<Utc>) -> Result<u64, RegistrationStoreError>;

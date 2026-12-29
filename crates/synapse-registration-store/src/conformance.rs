@@ -62,6 +62,17 @@
 //! sweeps as already-expired). A suite whose inputs are all comfortably
 //! mid-range proves less than its case count suggests.
 //!
+//! A fifteenth case, `a_disabled_visibility_round_trips_and_retains_its_headers`,
+//! came with `Visibility::Disabled` — the reversible, credential-keeping pause
+//! that sits beside the `Shadowed` tombstone. It is a distinct contract from
+//! the tombstone's, not a rename of it: a tombstone's `url`/`headers` are
+//! deliberately empty and never read back, so nothing above would catch a
+//! backend that blanked or dropped them, while a disabled row's whole purpose
+//! is to still hold the credential when it is switched back on.
+//! `delete_expired_removes_only_rows_past_now` grew a matching expired-
+//! `Disabled` row alongside its expired-tombstone one, since both visibilities
+//! mask their parent scope and so share the same exemption from the sweep.
+//!
 //! `concurrent_upserts_of_one_scope_yield_one_row_and_one_winner` uses a
 //! `tokio::sync::Barrier` to line every racer up at the same starting line and
 //! `tokio::spawn` to put them on the runtime's task scheduler. It only proves what
@@ -575,6 +586,28 @@ pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn Registrati
         .await
         .expect("upsert expired tombstone");
 
+    // A `Visibility::Disabled` row with an already-past `expires_at`. It is
+    // exempt for the same reason the tombstone above is, and the reason is
+    // *stronger* here: a disabled row masks its parent scope exactly as a
+    // tombstone does, so sweeping it would make a server the tenant
+    // deliberately paused start resolving again — at the parent scope, with
+    // the parent's credentials. The expiry it carries is one it inherited
+    // from the live registration that was paused; unlike `deregister_scoped`,
+    // which clears `expires_at` when it writes a tombstone, pausing a row
+    // keeps the rest of it intact, so a real past expiry on a `Disabled` row
+    // is an ordinary shape, not an exotic one.
+    let mut expired_disabled = sample_registration(
+        scope.clone(),
+        "expired-disabled-server",
+        "https://expired-disabled.internal/mcp",
+    );
+    expired_disabled.visibility = Visibility::Disabled;
+    expired_disabled.expires_at = Some(now - chrono::Duration::seconds(10));
+    store
+        .upsert(&expired_disabled)
+        .await
+        .expect("upsert expired disabled row");
+
     let removed = store
         .delete_expired(now)
         .await
@@ -635,6 +668,19 @@ pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn Registrati
         surviving_tombstone.visibility,
         Visibility::Shadowed,
         "the surviving row must still be the tombstone, not some other row"
+    );
+    let surviving_disabled = store
+        .get(&scope, "expired-disabled-server")
+        .await
+        .expect("get")
+        .expect(
+            "a Disabled row must survive delete_expired even past its own expires_at — sweeping \
+             it would un-mask the parent scope a paused server is masking",
+        );
+    assert_eq!(
+        surviving_disabled.visibility,
+        Visibility::Disabled,
+        "the surviving row must still be disabled, not some other row"
     );
 }
 
@@ -789,6 +835,100 @@ pub async fn a_shadowed_visibility_round_trips_distinctly_from_an_absent_row(
         absent.is_none(),
         "a row that was never upserted must be None — distinct from a Shadowed tombstone, \
          which is Some"
+    );
+}
+
+// --- `Visibility::Disabled`: a reversible pause that keeps its credential. ---
+
+/// A `Visibility::Disabled` row round-trips as `Some(registration)` with
+/// `visibility == Visibility::Disabled` **and its `headers` intact**, and a
+/// later `upsert` can return it to `Visibility::Visible`.
+///
+/// The retained credential is the whole point, and it is what separates this
+/// state from a `Shadowed` tombstone: a tombstone's `url`/`headers` are
+/// deliberately empty and never read back, so a backend could blank them (or
+/// skip persisting them) without any case above noticing. A `Disabled` row
+/// exists precisely so a customer can pause an MCP server and switch it back
+/// on later without re-supplying the key, which means the `headers` column
+/// has to survive the disable. Both halves are asserted: the disable keeps
+/// the header, and the re-enable produces a row equal in every field to the
+/// one that was paused.
+///
+/// `list_for_scope` is checked for the same reason it is checked for a
+/// tombstone: "disabled" reads even more like "hide this from listings" than
+/// "shadowed" does, and a backend that filtered it out of the admin/replica
+/// enumeration path would make a paused server look deleted — and, worse,
+/// make a `hydrate` over `list_all` see no row at all where the mask used to
+/// be.
+pub async fn a_disabled_visibility_round_trips_and_retains_its_headers(
+    store: Arc<dyn RegistrationStore>,
+) {
+    let scope = McpScope::tenant("conformance-disabled-tenant");
+    let name = "pausable-server";
+    let visible = sample_registration(scope.clone(), name, "https://pausable.internal/mcp");
+
+    store.upsert(&visible).await.expect("upsert visible");
+
+    let disabled = ScopedRegistration {
+        visibility: Visibility::Disabled,
+        ..visible.clone()
+    };
+    store.upsert(&disabled).await.expect("upsert disabled");
+
+    let paused = store
+        .get(&scope, name)
+        .await
+        .expect("get")
+        .expect("a Disabled row is a present row, not an absent one — get must return Some");
+    assert_eq!(
+        paused.visibility,
+        Visibility::Disabled,
+        "the disabled state must round-trip as its own visibility, neither collapsed to \
+         Visible nor laundered into a Shadowed tombstone"
+    );
+    assert_eq!(
+        paused.url, visible.url,
+        "a Disabled row keeps its url — unlike a tombstone, it is meant to be switched back on"
+    );
+    assert_eq!(
+        paused.headers, visible.headers,
+        "a Disabled row keeps its headers: pausing a server must not cost the customer the \
+         credential they would need to re-enable it"
+    );
+    assert_eq!(
+        paused.policy, visible.policy,
+        "a Disabled row keeps its policy for the same reason it keeps its headers"
+    );
+
+    let listing = store
+        .list_for_scope(&scope, 100, None)
+        .await
+        .expect("list_for_scope must succeed with a disabled row present");
+    assert!(
+        listing
+            .iter()
+            .any(|r| r.name == name && r.visibility == Visibility::Disabled),
+        "list_for_scope must surface a Disabled row, not filter it out of the result: {listing:?}"
+    );
+
+    store
+        .upsert(&visible)
+        .await
+        .expect("upsert visible again — re-enabling is an ordinary upsert");
+
+    let reenabled = store
+        .get(&scope, name)
+        .await
+        .expect("get")
+        .expect("the re-enabled row must exist");
+    assert_eq!(
+        reenabled.visibility,
+        Visibility::Visible,
+        "disabling must be reversible: a later upsert returns the row to Visible"
+    );
+    assert_eq!(
+        reenabled.headers, visible.headers,
+        "and the re-enabled row carries the same headers it was paused with"
     );
 }
 
@@ -1197,6 +1337,7 @@ pub async fn run_conformance_suite(store: Arc<dyn RegistrationStore>) {
     delete_expired_removes_only_rows_past_now(Arc::clone(&store)).await;
     concurrent_upserts_of_one_scope_yield_one_row_and_one_winner(Arc::clone(&store)).await;
     a_shadowed_visibility_round_trips_distinctly_from_an_absent_row(Arc::clone(&store)).await;
+    a_disabled_visibility_round_trips_and_retains_its_headers(Arc::clone(&store)).await;
     upsert_rejects_a_scope_with_workspace_but_no_tenant(Arc::clone(&store)).await;
     upsert_rejects_an_empty_string_tenant_or_workspace_component(Arc::clone(&store)).await;
     list_all_returns_every_row_at_every_scope(Arc::clone(&store)).await;

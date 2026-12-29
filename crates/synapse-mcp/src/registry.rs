@@ -495,6 +495,16 @@ impl McpRegistry {
     /// `reg.headers`, returning `false` without inserting (or writing
     /// through) on failure.
     ///
+    /// **A `Visibility::Disabled` registration is validated exactly as a
+    /// `Visible` one, not as a tombstone.** The exemption above rests
+    /// entirely on a tombstone's `url`/`headers` never being read back out;
+    /// a disabled row's are, since its whole purpose is to be returned to
+    /// `Visible` by a later `upsert`, at which point those fields go on the
+    /// wire. Skipping validation for it would accept an invalid URL or a
+    /// malformed header that lies dormant and becomes live the moment
+    /// visibility flips back — a deferred defect reported nowhere near the
+    /// mistake that caused it.
+    ///
     /// **Write-through, not write-behind.** When a store is attached, it is
     /// written to *before* memory is mutated; a failing store write returns
     /// `false` and leaves memory exactly as it was, so memory can never run
@@ -535,7 +545,14 @@ impl McpRegistry {
                     };
                     self.write_through_outcome(reg).await
                 }
-                Visibility::Visible => match (
+                // `Disabled` is validated exactly as `Visible` is, and
+                // deliberately does *not* join the arm above. A tombstone's
+                // url/headers are never read back out by anything; a paused
+                // row's are, the moment it is upserted back to `Visible`.
+                // Short-circuiting here would let a malformed URL or a
+                // CRLF-bearing header sit dormant and go live later, with no
+                // error at the point the mistake was made.
+                Visibility::Visible | Visibility::Disabled => match (
                     validate_upstream_url(&reg.url),
                     validate_outbound_headers(&reg.headers),
                 ) {
@@ -630,14 +647,19 @@ impl McpRegistry {
     ///
     /// A row already past its `expires_at` as of now is skipped rather than
     /// hydrated and immediately re-expired on the next read — **except** a
-    /// `Visibility::Shadowed` tombstone, which is always hydrated regardless
-    /// of its `expires_at`. A tombstone is never read back out by
-    /// resolution (see [`McpRegistry::deregister_scoped`]'s own doc), so its
-    /// `expires_at` has no consumer and must never be treated as a reason
-    /// to drop it — doing so would let a restart (or a later replica's
-    /// hydrate) see no row at all where a tombstone used to be and fall
-    /// through to the parent scope, exactly what the tombstone exists to
-    /// prevent. `now` is sampled once up front so this method's own pass
+    /// row that masks its parent scope (a `Visibility::Shadowed` tombstone
+    /// or a `Visibility::Disabled` pause, exactly the set
+    /// [`Visibility::is_expiry_exempt`] names), which is always hydrated
+    /// regardless of its `expires_at`. A masking row is never read back out
+    /// by resolution (see [`McpRegistry::deregister_scoped`]'s own doc), so
+    /// its `expires_at` has no consumer and must never be treated as a
+    /// reason to drop it — doing so would let a restart (or a later
+    /// replica's hydrate) see no row at all where the mask used to be and
+    /// fall through to the parent scope, exactly what the mask exists to
+    /// prevent. For a `Disabled` row this filter is the primary guard
+    /// rather than a backstop: nothing clears `expires_at` when a
+    /// registration is paused, so a paused row with an elapsed TTL is
+    /// ordinary. `now` is sampled once up front so this method's own pass
     /// over the result cannot race against itself.
     ///
     /// Returns `Ok(0)` without touching the store when `self` was built via
@@ -665,7 +687,7 @@ impl McpRegistry {
                 Ok(rows
                     .into_iter()
                     .filter(|reg| {
-                        reg.visibility == Visibility::Shadowed || !is_registration_expired(reg, now)
+                        reg.visibility.is_expiry_exempt() || !is_registration_expired(reg, now)
                     })
                     .fold(0usize, |hydrated, reg| {
                         self.insert_scoped(reg);
@@ -901,10 +923,11 @@ impl McpRegistry {
 
     /// Resolve `name` for `scope` as of `now`, walking the ancestor chain
     /// most-specific first (workspace → tenant → fleet). The first entry
-    /// found at any level terminates the walk: a `Visibility::Shadowed`
-    /// entry (a tombstone) terminates it with `None` rather than continuing
-    /// on to the parent scope. Returns `None` immediately, without walking
-    /// anything, when `scope` itself is invalid.
+    /// found at any level terminates the walk: an entry that masks its
+    /// parent scope (a `Visibility::Shadowed` tombstone or a
+    /// `Visibility::Disabled` pause) terminates it with `None` rather than
+    /// continuing on to the parent scope. Returns `None` immediately,
+    /// without walking anything, when `scope` itself is invalid.
     ///
     /// Discards which level of the chain actually matched; use
     /// [`McpRegistry::resolve_scoped_detailed_at`] when the caller has to
@@ -986,20 +1009,22 @@ impl McpRegistry {
 
     /// Look up `name` at exactly one scope level (no chain-walking). Returns
     /// `None` when absent at this level (the walk should continue to the
-    /// parent), `Some(None)` when the entry here is a `Visibility::Shadowed`
-    /// tombstone (the walk must stop, resolving to nothing), and
-    /// `Some(Some(upstream))` when a live, visible, unexpired entry is
-    /// found. An unexpired visible entry that has expired is lazily dropped
-    /// and treated as absent.
+    /// parent), `Some(None)` when the entry here masks its parent scope — a
+    /// `Visibility::Shadowed` tombstone or a `Visibility::Disabled` pause,
+    /// exactly the set [`Visibility::masks_parent_scope`] names — so the
+    /// walk must stop, resolving to nothing, and `Some(Some(upstream))`
+    /// when a live, visible, unexpired entry is found. A visible entry that
+    /// has expired is lazily dropped and treated as absent.
     ///
-    /// The `Shadowed` check runs **before** the expiry check: a tombstone's
-    /// own `expires_at` (inherited from the registration it replaced, or
-    /// set directly via `register_scoped`) must never cause it to be
-    /// lazily pruned and the walk to fall through to the parent scope. A
-    /// tombstone that could expire would let a tenant's deregistered,
+    /// The masking check runs **before** the expiry check: a masking row's
+    /// own `expires_at` (inherited from the registration it replaced or
+    /// paused, or set directly via `register_scoped`) must never cause it to
+    /// be lazily pruned and the walk to fall through to the parent scope. A
+    /// mask that could expire would let a tenant's deregistered or paused,
     /// TTL'd entry silently unmask a differently-credentialed fleet
     /// registration once its clock ran out — exactly the failure this
-    /// resolver exists to prevent.
+    /// resolver exists to prevent, and the sharper of the two for a paused
+    /// row, since the tenant has been told that server is off.
     fn lookup_scope_level(
         &self,
         level: &McpScope,
@@ -1009,7 +1034,7 @@ impl McpRegistry {
         let key = scope_key(level, name);
         let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
         match guard.get(&key) {
-            Some(entry) if entry.visibility == Visibility::Shadowed => Some(None),
+            Some(entry) if entry.visibility.masks_parent_scope() => Some(None),
             Some(entry) if is_expired(&entry.upstream, now) => {
                 guard.remove(&key);
                 None
@@ -2061,5 +2086,179 @@ mod tests {
         assert!(r
             .resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
             .is_none());
+    }
+
+    /// A `Visibility::Disabled` row terminates the ancestor walk exactly as a
+    /// `Shadowed` tombstone does.
+    ///
+    /// This is the whole isolation claim of the disabled state. If a disabled
+    /// row fell through to the parent scope instead, a tenant that believes
+    /// it has paused its own `github` server would silently be routed to the
+    /// *operator's* fleet-scoped `github`, with the operator's credentials —
+    /// strictly worse than the bug tombstones exist to prevent, because here
+    /// the tenant has been told the server is off.
+    ///
+    /// The negative assertion maps to `url` rather than using `is_none()` so
+    /// that a regression reports *which* upstream leaked, not merely that
+    /// something resolved.
+    #[tokio::test]
+    async fn a_disabled_row_blocks_inheritance_rather_than_exposing_the_parent() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        )
+        .await;
+        assert!(
+            r.register_scoped(scoped(
+                McpScope::tenant("acme"),
+                "github",
+                "https://tenant.internal/mcp",
+                Visibility::Disabled,
+            ))
+            .await
+        );
+
+        assert_eq!(
+            r.resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+                .map(|upstream| upstream.url),
+            None,
+            "a Disabled row must terminate the walk at its own scope, not fall through to the \
+             fleet's differently-credentialed registration of the same name"
+        );
+
+        // Positive control: the mask is scope-local. A second tenant with no
+        // row of its own still inherits the fleet seed, so the assertion above
+        // is pinning the disabled row's masking and not a registry in which
+        // nothing resolves at all.
+        assert_eq!(
+            r.resolve_scoped_at(&McpScope::tenant("other"), "github", now)
+                .expect("a tenant with no row of its own must still inherit the fleet seed")
+                .url,
+            "https://fleet.internal/mcp"
+        );
+    }
+
+    /// The `Disabled` check, like the `Shadowed` one, runs **before**
+    /// `lookup_scope_level`'s expiry check.
+    ///
+    /// A disabled row ordinarily keeps whatever `expires_at` the live
+    /// registration it paused carried — nothing clears it, unlike
+    /// `deregister_scoped`, which writes its tombstone with `expires_at:
+    /// None`. So a disabled row whose inherited TTL has elapsed is an
+    /// everyday shape, and if the expiry check ran first it would be lazily
+    /// pruned and the walk would fall straight through to the parent: a
+    /// paused server would quietly un-pause itself, pointed at someone else's
+    /// upstream, the moment its old clock ran out.
+    #[tokio::test]
+    async fn a_disabled_row_with_a_past_expiry_still_blocks_inheritance() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        )
+        .await;
+
+        assert!(
+            r.register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("acme"),
+                name: "github".to_string(),
+                url: "https://tenant.internal/mcp".to_string(),
+                policy: None,
+                headers: HashMap::new(),
+                visibility: Visibility::Disabled,
+                source: RegistrationSource::Runtime,
+                expires_at: Some(now - chrono::Duration::seconds(10)),
+            })
+            .await
+        );
+
+        assert_eq!(
+            r.resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+                .map(|upstream| upstream.url),
+            None,
+            "a Disabled row must keep blocking inheritance once its inherited expires_at is in \
+             the past, rather than being lazily pruned and un-masking the parent"
+        );
+    }
+
+    /// A `Disabled` registration is validated exactly as a `Visible` one is
+    /// — it does **not** take the tombstone's validation short-circuit.
+    ///
+    /// A tombstone is exempt because its `url`/`headers` are never read back
+    /// out by anything. A disabled row's are: its entire purpose is to be
+    /// returned to `Visible` later, at which point those very fields become
+    /// live. Accepting a malformed URL or a CRLF-bearing header here would
+    /// bank a defect that surfaces only when the row is switched back on,
+    /// with no error at the point the mistake was actually made.
+    #[tokio::test]
+    async fn a_disabled_registration_still_validates_its_url_and_headers() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+
+        // A fleet seed, so the "nothing was stored" assertion below has
+        // something to fall through to: a rejected registration must leave no
+        // mask behind.
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        )
+        .await;
+
+        let disabled_with = |url: &str, headers: HashMap<String, String>| ScopedRegistration {
+            scope: McpScope::tenant("acme"),
+            name: "github".to_string(),
+            url: url.to_string(),
+            policy: None,
+            headers,
+            visibility: Visibility::Disabled,
+            source: RegistrationSource::Runtime,
+            expires_at: None,
+        };
+
+        assert_eq!(
+            r.register_scoped_detailed(disabled_with("not-a-url", HashMap::new()))
+                .await,
+            RegisterOutcome::Invalid,
+            "a Disabled registration must not be exempted from url validation the way a \
+             Shadowed tombstone is"
+        );
+        assert_eq!(
+            r.register_scoped_detailed(disabled_with(
+                "https://tenant.internal/mcp",
+                HashMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer injected\r\nx-evil: 1".to_string(),
+                )]),
+            ))
+            .await,
+            RegisterOutcome::Invalid,
+            "a Disabled registration must not be exempted from outbound header validation \
+             either — those headers go on the wire the moment it is re-enabled"
+        );
+
+        // Neither rejection may have been written: a rejected row that landed
+        // anyway would mask the fleet seed while reporting Invalid.
+        assert_eq!(
+            r.resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+                .expect("a rejected Disabled registration must not have been stored as a mask")
+                .url,
+            "https://fleet.internal/mcp"
+        );
+
+        // Positive control: a well-formed Disabled registration is accepted.
+        assert_eq!(
+            r.register_scoped_detailed(disabled_with(
+                "https://tenant.internal/mcp",
+                HashMap::from([("Authorization".to_string(), "Bearer kept".to_string())]),
+            ))
+            .await,
+            RegisterOutcome::Registered,
+        );
     }
 }

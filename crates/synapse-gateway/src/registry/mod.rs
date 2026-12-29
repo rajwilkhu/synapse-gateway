@@ -45,8 +45,9 @@
 //!
 //! **Shared backend helpers.** `scope_part_to_col`/`col_to_scope_part`,
 //! `to_text`/`parse_ts`, `visibility_to_str`/`visibility_from_str`,
-//! `source_to_str`/`source_from_str`, and `db_err` live here, not
-//! duplicated in `sqlite.rs` and `postgres.rs` the way they were before
+//! `expiry_exempt_visibilities`, `source_to_str`/`source_from_str`, and
+//! `db_err` live here, not duplicated in `sqlite.rs` and `postgres.rs`
+//! the way they were before
 //! Task 7 — `tasks/mod.rs` hoists its own two backends' shared helpers the
 //! same way. This is more than ordinary deduplication: the decision to load
 //! *one* migration file into both backends (see `postgres.rs`'s module doc)
@@ -244,6 +245,7 @@ pub(crate) fn visibility_to_str(visibility: &Visibility) -> &'static str {
     match visibility {
         Visibility::Visible => "visible",
         Visibility::Shadowed => "shadowed",
+        Visibility::Disabled => "disabled",
     }
 }
 
@@ -252,10 +254,35 @@ pub(crate) fn visibility_from_str(s: &str) -> Result<Visibility, RegistrationSto
     match s {
         "visible" => Ok(Visibility::Visible),
         "shadowed" => Ok(Visibility::Shadowed),
+        "disabled" => Ok(Visibility::Disabled),
         other => Err(RegistrationStoreError::Backend(format!(
             "unknown visibility {other:?}"
         ))),
     }
+}
+
+/// The stored `visibility` values whose rows
+/// [`RegistrationStore::delete_expired`] must never remove, however stale
+/// their `expires_at` — the SQL-side spelling of
+/// `Visibility::is_expiry_exempt`, which neither backend can call from
+/// inside a query.
+///
+/// Both backends bind these into a `visibility NOT IN (...)` clause rather
+/// than each listing the values itself, so the two cannot drift from each
+/// other on which states are exempt, and the spellings come from
+/// [`visibility_to_str`] rather than being written out again, so they
+/// cannot drift from what `upsert` actually wrote either. What holds all of
+/// it to the Rust-side predicate is the conformance suite: a masking row
+/// (tombstone or paused) with an already-past `expires_at` must still be
+/// there after a sweep, and
+/// `delete_expired_removes_only_rows_past_now` asserts that against every
+/// backend.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) fn expiry_exempt_visibilities() -> [&'static str; 2] {
+    [
+        visibility_to_str(&Visibility::Shadowed),
+        visibility_to_str(&Visibility::Disabled),
+    ]
 }
 
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]

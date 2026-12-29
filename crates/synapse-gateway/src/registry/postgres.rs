@@ -71,13 +71,13 @@ use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 
 use synapse_registration_store::{
-    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration, Visibility,
+    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration,
 };
 
 use super::{
-    col_to_scope_part, db_err, list_all_fetch_limit, parse_ts, scope_part_to_col,
-    skip_undecodable_row, source_from_str, source_to_str, to_text, visibility_from_str,
-    visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
+    col_to_scope_part, db_err, expiry_exempt_visibilities, list_all_fetch_limit, parse_ts,
+    scope_part_to_col, skip_undecodable_row, source_from_str, source_to_str, to_text,
+    visibility_from_str, visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
 };
 
 /// `sqlite.rs`'s `row_identity`, for `PgRow` — see its doc.
@@ -274,15 +274,20 @@ impl RegistrationStore for PostgresRegistrationStore {
         // sides agree lexicographically and chronologically, and
         // `sqlite.rs`'s identical comment for the inclusivity rationale.
         //
-        // `visibility <> $2` excludes a `Shadowed` tombstone regardless of
-        // its own `expires_at` — see the trait doc on `delete_expired` and
-        // `sqlite.rs`'s identical predicate for why.
+        // `visibility NOT IN ($2, $3)` excludes every row that masks its
+        // parent scope — a `Shadowed` tombstone and a `Disabled` pause
+        // alike — regardless of its own `expires_at`; see the trait doc on
+        // `delete_expired` and `sqlite.rs`'s identical predicate for why.
+        // The exempt values come from [`expiry_exempt_visibilities`], shared
+        // with that backend so the two cannot disagree about the set.
+        let [shadowed, disabled] = expiry_exempt_visibilities();
         let result = sqlx::query(
             "DELETE FROM mcp_registrations \
-             WHERE expires_at IS NOT NULL AND expires_at <= $1 AND visibility <> $2",
+             WHERE expires_at IS NOT NULL AND expires_at <= $1 AND visibility NOT IN ($2, $3)",
         )
         .bind(to_text(now))
-        .bind(visibility_to_str(&Visibility::Shadowed))
+        .bind(shadowed)
+        .bind(disabled)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
