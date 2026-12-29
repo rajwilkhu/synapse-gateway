@@ -2668,6 +2668,12 @@ async fn an_operators_paused_fleet_row_is_disclosed_to_nobody() {
     for headers in [
         &[][..],
         &[("x-synapse-tenant", "")][..],
+        // A workspace header with no tenant: still resolves to fleet, since
+        // a workspace can never stand in for a missing tenant. The shape
+        // the brief singled out, so it is covered explicitly rather than
+        // assumed to behave like the bare case above.
+        &[("x-synapse-workspace", "finance")][..],
+        &[("x-synapse-tenant", ""), ("x-synapse-workspace", "finance")][..],
         &[("x-synapse-tenant", "tenant-a")][..],
     ] {
         let (status, bytes) = get_server(&app, headers, "github").await;
@@ -2757,4 +2763,277 @@ async fn an_rbac_denied_server_is_invisible_to_get_even_when_paused() {
         !String::from_utf8_lossy(&denied_bytes).contains("crm.example.com"),
         "the denial must not leak the paused server's upstream"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Every transition leaves the row serving or masking
+// ---------------------------------------------------------------------------
+//
+// A `Visible` row whose lease has elapsed is neither: resolution walks
+// *past* it to the parent scope, so a tenant that believes it just resumed
+// its own server is dialled at the operator's upstream with the operator's
+// credentials, and the next sweep deletes the row and the credential it was
+// holding. Two guards, at the source and at the boundary: a pause clears
+// `expires_at`, and a resume that would still produce an expired row is
+// refused.
+
+/// Pausing clears the row's TTL — the same thing `deregister_scoped` does
+/// when it makes a tombstone from a live entry, and for the same reason: a
+/// non-serving row's lease has no consumer, and leaving one there is how
+/// the expired-`Visible` state gets manufactured in the first place.
+#[tokio::test]
+async fn pausing_a_server_clears_the_lease_it_was_registered_with() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("tenant-a"),
+                name: "crm".to_string(),
+                url: "https://crm.example.com/mcp".to_string(),
+                policy: None,
+                headers: HashMap::from([("authorization".to_string(), "Bearer key".to_string())]),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: Some(Utc::now() + chrono::Duration::seconds(30)),
+            })
+            .await
+    );
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "crm",
+        &json!({ "url": "https://crm.example.com/mcp", "enabled": false }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let persisted = store
+        .last_upsert()
+        .expect("an accepted update must write the row through to the store");
+    assert_eq!(persisted.visibility, Visibility::Disabled);
+    assert_eq!(
+        persisted.expires_at, None,
+        "a paused row must carry no lease: keeping one lets the pause expire into a row that \
+         neither serves nor masks, and lets any replica whose build predates the sweep \
+         exemption delete the mask outright"
+    );
+    assert_eq!(
+        persisted.headers.get("authorization").map(String::as_str),
+        Some("Bearer key"),
+        "and clearing the lease must not take the credential with it"
+    );
+
+    // The pause therefore survives arbitrarily far into the future — the
+    // property the cleared lease buys, asserted rather than argued.
+    assert_eq!(
+        registry
+            .resolve_scoped_at(
+                &McpScope::tenant("tenant-a"),
+                "crm",
+                Utc::now() + chrono::Duration::days(365)
+            )
+            .map(|upstream| upstream.url),
+        None,
+        "a year later the pause must still mask, not have lapsed into nothing"
+    );
+}
+
+/// The defence-in-depth half, for a row paused before that rule existed (or
+/// by a writer that does not follow it): resuming a registration whose
+/// lease already elapsed is refused with a `409`, rather than writing a
+/// `Visible` row that resolution would walk past to the operator's fleet
+/// seed while the caller is told `204`.
+#[tokio::test]
+async fn resuming_a_server_whose_lease_already_elapsed_is_refused() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    // The operator's fleet row: what the tenant would be re-pointed at.
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://fleet.internal/mcp",
+    )
+    .await;
+    // A paused row carrying an elapsed lease — exactly what a pause looked
+    // like before `updated_registration` started clearing it.
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("tenant-a"),
+                name: "github".to_string(),
+                url: "https://tenant.example.com/mcp".to_string(),
+                policy: None,
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer tenant-key".to_string()
+                )]),
+                visibility: Visibility::Disabled,
+                source: RegistrationSource::Runtime,
+                expires_at: Some(Utc::now() - chrono::Duration::seconds(10)),
+            })
+            .await
+    );
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "github",
+        &json!({ "url": "https://tenant.example.com/mcp", "enabled": true }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "resuming a lapsed registration must be refused, not answered 204 with a row that \
+         neither serves nor masks: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        json_body(&bytes)["error"]["code"],
+        json!("registration_lease_elapsed"),
+        "and the refusal must blame the row's lease, not the payload (400) or the store (503)"
+    );
+
+    assert!(
+        store.last_upsert().is_none(),
+        "nothing may be written: an expired Visible row is the hazard being refused"
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "github"),
+        None,
+        "the row must still mask the operator's fleet seed — a refused resume that un-masked \
+         it would be the exact failure in a different costume"
+    );
+
+    // A rotation on the same row still works, and heals it: the pause is
+    // rewritten with no lease, so a later resume succeeds.
+    let (status, _) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "github",
+        &json!({ "url": "https://tenant.example.com/mcp" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        store.last_upsert().and_then(|row| row.expires_at),
+        None,
+        "the rotation must write the pause with no lease, healing the legacy row"
+    );
+    let (status, _) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "github",
+        &json!({ "url": "https://tenant.example.com/mcp", "enabled": true }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "and the healed row resumes normally"
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "github"),
+        Some("https://tenant.example.com/mcp".to_string())
+    );
+}
+
+/// A workspace caller sees a row paused at its own **tenant**, because the
+/// live read discloses across the whole tenant for a reason that applies
+/// here unchanged: `x-synapse-workspace` is never verified, so a
+/// workspace-exact boundary is bypassed by dropping the header.
+#[tokio::test]
+async fn a_workspace_caller_sees_a_row_paused_at_its_own_tenant() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+
+    seed_with(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "crm",
+        "https://crm.example.com/mcp",
+        Visibility::Disabled,
+        &[("authorization", "Bearer key")],
+    )
+    .await;
+
+    let with_workspace = [
+        ("x-synapse-tenant", "tenant-a"),
+        ("x-synapse-workspace", "finance"),
+    ];
+    let (workspace_status, workspace_bytes) = get_server(&app, &with_workspace, "crm").await;
+    let (tenant_status, tenant_bytes) =
+        get_server(&app, &[("x-synapse-tenant", "tenant-a")], "crm").await;
+
+    assert_eq!(
+        workspace_status,
+        StatusCode::OK,
+        "a workspace caller must see its own tenant's paused row — dropping the unverified \
+         workspace header would show it anyway, so withholding it buys no isolation: {}",
+        String::from_utf8_lossy(&workspace_bytes)
+    );
+    assert_eq!(tenant_status, StatusCode::OK);
+    assert_eq!(
+        workspace_bytes, tenant_bytes,
+        "and the two callers must see the same row, as they do on the live read"
+    );
+    assert_eq!(json_body(&workspace_bytes)["enabled"], json!(false));
+}
+
+/// A tombstone at the caller's exact scope still masks a row paused at its
+/// tenant: the chain reports the first row it finds, so a workspace
+/// deletion is not quietly overridden by the tenant's pause.
+#[tokio::test]
+async fn a_workspace_tombstone_still_masks_a_paused_tenant_row() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+    let with_workspace = [
+        ("x-synapse-tenant", "tenant-a"),
+        ("x-synapse-workspace", "finance"),
+    ];
+
+    seed_with(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "crm",
+        "https://crm.example.com/mcp",
+        Visibility::Disabled,
+        &[("authorization", "Bearer key")],
+    )
+    .await;
+    seed(
+        &registry,
+        McpScope::workspace("tenant-a", "finance"),
+        "crm",
+        "https://ws.example.com/mcp",
+    )
+    .await;
+    let (status, _) = delete_server(&app, &with_workspace, "crm").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, bytes) = get_server(&app, &with_workspace, "crm").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the workspace's own tombstone must win over the tenant's pause, exactly as it would \
+         in resolution: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    // The control: the same tenant row *is* visible to a caller without the
+    // workspace header, so the 404 above is the tombstone and not the chain
+    // failing to look.
+    let (status, _) = get_server(&app, &[("x-synapse-tenant", "tenant-a")], "crm").await;
+    assert_eq!(status, StatusCode::OK);
 }

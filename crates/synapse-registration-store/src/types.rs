@@ -129,18 +129,38 @@ impl Visibility {
     /// which is in turn what sizes the array both durable backends bind
     /// into their sweep predicate.
     ///
-    /// **What this does and does not enforce.** Stable Rust cannot prove an
-    /// array lists every variant of an enum (there is no
-    /// `variant_count`-style guarantee without a derive macro), so adding a
-    /// variant and forgetting this constant does not fail *here*. It fails
-    /// immediately next door: `synapse::registry::visibility_to_str` and
+    /// **What this does and does not enforce — and it is less than it was.**
+    /// Stable Rust cannot prove an array lists every variant of an enum
+    /// (there is no `variant_count`-style guarantee without a derive
+    /// macro), so adding a variant and forgetting this constant does not
+    /// fail *here*. It fails immediately next door:
+    /// `synapse::registry::visibility_to_str` and
     /// `McpRegistry::register_scoped_detailed` both match exhaustively, so
     /// a new variant cannot reach a store or a registration without being
     /// named in both — and whoever is already editing those is one line
-    /// from this list. What `ALL` buys is the *downstream* half, which no
-    /// exhaustive match covers: a new variant that masks its parent scope
-    /// changes `EXPIRY_EXEMPT_COUNT`, and that is a hard compile error in
-    /// both backends' destructuring of the sweep values.
+    /// from this list.
+    ///
+    /// Downstream, the compile-time gate now fires for exactly one of the
+    /// two kinds of new variant, which is the correct half rather than both:
+    ///
+    /// - A new **sweepable** (non-masking) variant changes
+    ///   [`Visibility::SWEEPABLE_COUNT`] and so breaks both backends'
+    ///   `let [..] = sweepable_visibilities()` destructuring, forcing their
+    ///   `visibility IN (...)` placeholder lists to grow with it. Without
+    ///   that, a new live state's rows would never be swept and expired
+    ///   registrations would accumulate forever.
+    /// - A new **masking** variant changes `EXPIRY_EXEMPT_COUNT` but not
+    ///   `SWEEPABLE_COUNT`, so it compiles with **no** SQL change — and
+    ///   that is the point of the allow-list, not a gap in it: a value the
+    ///   sweep does not name is a value the sweep does not delete, so a new
+    ///   masking state is exempt the moment it exists, including in replicas
+    ///   whose SQL predates it. The earlier deny-list shape gated this case
+    ///   at the cost of failing *unsafely* for any value it had not been
+    ///   taught.
+    ///
+    /// So: do not read this list as a guarantee that the SQL is protected
+    /// from a new masking state. Nothing gates that, by design, because
+    /// nothing needs to.
     pub const ALL: [Visibility; 3] = [
         Visibility::Visible,
         Visibility::Shadowed,
@@ -150,17 +170,16 @@ impl Visibility {
     /// How many of [`Visibility::ALL`] are exempt from the expiry sweep,
     /// computed rather than written down.
     ///
-    /// This, with [`Visibility::SWEEPABLE_COUNT`] derived from it, is the
-    /// compile-time tie between the Rust predicate and the SQL that cannot
-    /// call it. Both durable backends destructure
-    /// `synapse::registry::sweepable_visibilities()` — an array of
-    /// `SWEEPABLE_COUNT`, this constant's complement — into the values they
-    /// bind, so a visibility that becomes masking (or stops being so)
-    /// breaks the build at both `let [..] =` sites and forces the `IN`
-    /// placeholder list to be corrected alongside it. Without this the
-    /// array was a hand-written `2` that would have gone on compiling,
-    /// silently sweeping the new state's rows and un-masking their parent
-    /// scopes.
+    /// Its complement, [`Visibility::SWEEPABLE_COUNT`], is derived from it
+    /// and is what sizes the array both durable backends destructure out of
+    /// `synapse::registry::sweepable_visibilities()`. So a visibility that
+    /// stops being masking — gaining a sweepable state — breaks the build
+    /// at both `let [..] =` sites and forces the `IN` placeholder list to
+    /// grow with it. A visibility that *becomes* masking changes this
+    /// constant and leaves `SWEEPABLE_COUNT` alone, which compiles
+    /// unchanged on purpose: see [`Visibility::ALL`] for why an allow-list
+    /// needs no gate in that direction, and why the deny-list it replaced
+    /// had one only by being unsafe for values it had not been taught.
     ///
     /// The `while`/`mut` shape below is not a style lapse: a `const` block
     /// cannot use iterator combinators, and `filter().count()` is not

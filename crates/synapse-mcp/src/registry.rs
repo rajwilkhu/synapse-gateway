@@ -1169,12 +1169,22 @@ fn is_expired(entry: &RegisteredUpstream, now: DateTime<Utc>) -> bool {
     is_expiry_past(entry.expires_at, now)
 }
 
-/// Same boundary as [`is_expired`], for a [`ScopedRegistration`] fresh out
-/// of the store rather than an already-constructed [`RegisteredUpstream`]
-/// — used by [`McpRegistry::hydrate`] to skip a persisted row that is
-/// already past its expiry instead of loading it only to immediately
-/// re-expire it.
-fn is_registration_expired(reg: &ScopedRegistration, now: DateTime<Utc>) -> bool {
+/// Whether `reg`'s lease has elapsed as of `now`, on the **one** boundary
+/// (`now >= expires_at`) every expiry decision in this crate shares — used
+/// by [`McpRegistry::hydrate`] to skip a persisted row that is already past
+/// its expiry rather than loading it only to re-expire it immediately.
+///
+/// `pub` because a caller that writes a row has to be able to ask the same
+/// question the resolver will ask of it. The tenant-facing update route
+/// needs exactly this: an `enabled: true` on a row whose lease elapsed
+/// while it was paused would write a `Visible` row that neither serves (the
+/// resolver prunes it) nor masks (it is not a masking visibility), and
+/// resolution would walk straight past it to a differently-credentialed
+/// parent scope. Answering that with a second, locally-written `now >=
+/// expires_at` in the gateway would be a copy of this boundary that could
+/// drift from it, which is the thing [`is_expiry_past`]'s own doc exists to
+/// prevent.
+pub fn is_registration_expired(reg: &ScopedRegistration, now: DateTime<Utc>) -> bool {
     is_expiry_past(reg.expires_at, now)
 }
 

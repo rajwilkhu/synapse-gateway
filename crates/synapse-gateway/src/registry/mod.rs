@@ -281,9 +281,23 @@ pub(crate) fn visibility_to_str(visibility: &Visibility) -> &'static str {
 /// that can be known about an unparseable value is that this build cannot
 /// act on it: masking is the conservative half of the answer, and claiming
 /// the row is a *reversible pause whose credential may be read back out* is
-/// a claim about a state this build has never seen. Anything a future build
-/// means by the value, it still means — nothing here rewrites the stored
-/// column.
+/// a claim about a state this build has never seen.
+///
+/// **What is preserved is the row's masking effect, not the literal in the
+/// column.** Reading never rewrites it — but a *write* to the same
+/// `(scope, name)` does, and one is now reachable: the tenant-facing
+/// `PUT /mcp/servers/{name}` carries the decoded visibility forward, so a
+/// credential rotation over a row this build read as `'some-future-state'`
+/// persists this build's `'shadowed'`, and an explicit `enabled: true`
+/// persists `'visible'`. Both are the honest outcome of a tenant acting on
+/// the row through an API that cannot represent a state it has never heard
+/// of, and neither un-masks anything it should not: the rotation leaves the
+/// row masking, and the resume is the owner's own instruction to serve.
+/// What a newer build loses is any richer meaning it attached to the
+/// original value. Refusing such a write instead would mean threading
+/// "this did not decode" through the store, the registry and the handler to
+/// hold a row hostage to a state nothing in this build can describe — a
+/// worse trade, but a deliberate one rather than an oversight.
 ///
 /// Residual, and deliberately not closed here: a row that is undecodable
 /// for some *other* reason as well (an unreadable `expires_at`, say) is

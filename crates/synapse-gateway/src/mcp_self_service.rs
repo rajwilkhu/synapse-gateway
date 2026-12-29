@@ -101,8 +101,8 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use synapse_mcp::{
-    is_valid_server_name, validate_outbound_headers, validate_upstream_url, DeregisterOutcome,
-    McpRegistry, RegisterOutcome, ResolvedRegistration,
+    is_registration_expired, is_valid_server_name, validate_outbound_headers,
+    validate_upstream_url, DeregisterOutcome, McpRegistry, RegisterOutcome, ResolvedRegistration,
 };
 use synapse_registration_store::{McpScope, RegistrationSource, ScopedRegistration, Visibility};
 
@@ -553,32 +553,72 @@ async fn get_mcp_server(
     }
 }
 
-/// The caller's **own** paused row at exactly `scope`, or `None`.
+/// The caller's **own** paused row, or `None`.
 ///
-/// Two filters, both load-bearing:
+/// Three parts, each doing something a reader should not have to infer:
 ///
-/// - `Visibility::Disabled` specifically, not
-///   [`Visibility::masks_parent_scope`]: a `Shadowed` tombstone masks too,
-///   and must keep answering `404` through this route (see
-///   [`get_mcp_server`]). This is the one place on this surface where the
-///   two masking states are deliberately *not* treated alike.
-/// - [`discloses_full_detail`], which is what makes "own" mean own. The
-///   scope here is [`scope_from_ctx`]'s, and for a caller with no verified
-///   tenant that is [`McpScope::fleet`] — so without this filter an
-///   unidentified caller would read an operator's paused fleet row in full,
-///   `url` and all. The predicate answers `false` for any pairing without
-///   two tenants, which covers exactly that case; `GET` has no fleet guard
-///   of its own, deliberately, so the pairing is reachable.
+/// - **Which scopes count as the caller's own** ([`own_tenant_chain`]): the
+///   caller's exact scope first, then its tenant scope. A workspace caller
+///   must be able to see a row paused at its own tenant, because the live
+///   read discloses across the whole tenant for a reason that applies here
+///   unchanged — `x-synapse-workspace` is never verified, so a
+///   workspace-exact boundary is bypassed by dropping a header (see
+///   [`discloses_full_detail`]). A fleet-resolving caller has **no** own
+///   scopes at all, which is the disclosure guard: `GET` carries no fleet
+///   guard, deliberately, so an unidentified caller does reach this code,
+///   and without that emptiness it would read an operator's paused fleet
+///   row in full, `url` and all.
+/// - **Only the first row the chain finds** is considered, which is what
+///   keeps masking intact: a workspace tombstone over a paused tenant row
+///   must stay a `404`, not report the tenant's pause, exactly as
+///   resolution would stop at the tombstone.
+/// - **`Visibility::Disabled` specifically**, not
+///   [`Visibility::masks_parent_scope`]: a `Shadowed` tombstone masks too
+///   and must keep answering `404` (see [`get_mcp_server`]). This is the
+///   one place on this surface where the two masking states are
+///   deliberately not treated alike, so the predicate every other reader
+///   was told to share is the wrong tool here.
+///
+/// **Ownership is established by the lookup, not by a comparison.**
+/// `McpRegistry::registration_at_scope` returns only rows at the scope it
+/// was asked for, and stamps that same scope onto what it returns, so a
+/// `discloses_full_detail(&row.scope, scope)` here would compare a value
+/// with itself and reduce to `scope.tenant.is_some()` — correct, but a
+/// tautology wearing an ownership comparison's clothes, which is how this
+/// first shipped. [`own_tenant_chain`] states the surviving half directly.
+/// If that method ever returns the *stored* scope instead, or the registry
+/// grows key normalisation, a real comparison has to come back — and
+/// `the_own_tenant_chain_is_exactly_what_full_detail_would_disclose` is the
+/// test that ties the two together so the change is not silent.
 fn paused_at_own_scope(
     registry: &McpRegistry,
     scope: &McpScope,
     name: &str,
     now: DateTime<Utc>,
 ) -> Option<ScopedRegistration> {
-    registry
-        .registration_at_scope(scope, name, now)
+    own_tenant_chain(scope)
+        .iter()
+        .find_map(|level| registry.registration_at_scope(level, name, now))
         .filter(|row| row.visibility == Visibility::Disabled)
-        .filter(|row| discloses_full_detail(&row.scope, scope))
+}
+
+/// The scopes whose rows are the caller's **own**, most specific first:
+/// `scope` itself, then its tenant scope when `scope` names a workspace.
+///
+/// Empty for a fleet-resolving caller — a caller with no verified tenant
+/// owns nothing, and an operator's fleet row is never its own. That
+/// emptiness is load-bearing on this surface's disclosure rule rather than
+/// a degenerate case: see [`paused_at_own_scope`].
+///
+/// Deliberately **not** `McpRegistry`'s ancestor chain, which ends at the
+/// fleet: inheriting an operator's row is what that chain is for, and
+/// owning one is what this is for.
+fn own_tenant_chain(scope: &McpScope) -> Vec<McpScope> {
+    match (&scope.tenant, &scope.workspace) {
+        (None, _) => Vec::new(),
+        (Some(_), None) => vec![scope.clone()],
+        (Some(tenant), Some(_)) => vec![scope.clone(), McpScope::tenant(tenant)],
+    }
 }
 
 /// `PUT /mcp/servers/{name}` — update the `url`, and optionally the
@@ -610,10 +650,21 @@ fn paused_at_own_scope(
 ///   than defaulting to `true`, and why a write-only `headers` cannot have
 ///   a replace semantic.
 ///
+/// **Every transition this route writes leaves the row either serving or
+/// masking.** A row that is neither — a `Visible` row whose lease has
+/// already elapsed — does not merely fail to work: resolution walks *past*
+/// it to the parent scope, so the tenant is dialled at the operator's
+/// upstream with the operator's credentials, and the next sweep deletes the
+/// row and its retained credential. Two things hold the invariant up, at
+/// the source and at the boundary: a row written as `Disabled` carries no
+/// `expires_at` at all ([`updated_registration`]), and a resume that would
+/// nonetheless produce an expired `Visible` row is refused with
+/// [`lease_elapsed`] ([`serves_or_masks`]).
+///
 /// `204`/`400`/`503` come from [`RegisterOutcome`], mapped exactly as
-/// `register_mcp_server` maps them; `204` rather than `POST`'s `201`
-/// because nothing was created and the caller already knows the name it
-/// addressed.
+/// `register_mcp_server` maps them, plus the `409` above; `204` rather than
+/// `POST`'s `201` because nothing was created and the caller already knows
+/// the name it addressed.
 ///
 /// **Read-then-write, deliberately.** The row is re-written whole by
 /// `register_scoped_detailed` rather than having its visibility flipped in
@@ -651,7 +702,8 @@ async fn update_in_scope(
     name: &str,
     req: UpdateRequest,
 ) -> Response {
-    match registry.registration_at_scope(scope, name, Utc::now()) {
+    let now = Utc::now();
+    match registry.registration_at_scope(scope, name, now) {
         None => not_found(),
         // Validation runs over the **effective** row — the one about to be
         // written, carried-forward `headers` included — rather than over
@@ -664,6 +716,9 @@ async fn update_in_scope(
             let candidate = updated_registration(existing, req);
             match validated_upstream_url(name, &candidate.url, &candidate.headers) {
                 Err(reason) => invalid_request(&reason),
+                // Never write a row that neither serves nor masks — see
+                // [`serves_or_masks`] and [`updated_registration`]'s doc.
+                Ok(_) if !serves_or_masks(&candidate, now) => lease_elapsed(),
                 Ok(url) => match registry
                     .register_scoped_detailed(ScopedRegistration { url, ..candidate })
                     .await
@@ -697,9 +752,36 @@ fn requested_visibility(enabled: Option<bool>, current: Visibility) -> Visibilit
 
 /// `existing` with the update's `url` substituted, its `policy`/`headers`
 /// substituted **only where the body supplied them** (see
-/// [`UpdateRequest`]), and everything else — scope, name, `source`,
-/// `expires_at`, and the visibility [`requested_visibility`] settles —
-/// carried forward.
+/// [`UpdateRequest`]), the visibility [`requested_visibility`] settles, and
+/// scope, name and `source` carried forward.
+///
+/// **A row written as [`Visibility::Disabled`] carries no `expires_at`**,
+/// whatever the row being paused carried — the one field that is *not*
+/// carried forward, and the exact decision
+/// `McpRegistry::deregister_scoped` makes when it creates a tombstone from
+/// a live entry. The reasoning is the same in both places and is worth
+/// stating rather than inheriting:
+///
+/// - A non-serving row's lease has no consumer. Resolution stops at a
+///   masking row before it ever looks at expiry
+///   ([`Visibility::masks_parent_scope`] is checked first), so the TTL
+///   measures nothing while the row is paused.
+/// - Keeping it manufactures a row that neither serves nor masks. A pause
+///   whose lease elapses, then `enabled: true`, would write an **expired
+///   `Visible`** row: the resolver prunes it and walks on to the parent
+///   scope, so the tenant is dialled at the operator's upstream with the
+///   operator's credentials — while a `204` says the server was resumed —
+///   and the next sweep deletes the row outright, taking the retained
+///   credential with it.
+/// - A replica whose build predates Task 1's sweep exemption deletes any
+///   expired masking row regardless of what this build exempts, so a live
+///   TTL on a pause is a mask with a timer on it across a rolling deploy.
+///
+/// Clearing it here rather than guarding the resume is what makes the
+/// invariant [`update_mcp_server`] states hold at the source: **every
+/// transition this route writes leaves the row either serving or masking.**
+/// `update_in_scope` additionally refuses a resume of a row that is
+/// *already* expired, which covers rows written before this rule existed.
 ///
 /// The `url` here is the one straight off the wire;
 /// [`update_in_scope`] replaces it with `validate_upstream_url`'s canonical
@@ -709,13 +791,38 @@ fn requested_visibility(enabled: Option<bool>, current: Visibility) -> Visibilit
 /// [`scoped_registration`] leaves it so: `register_scoped` runs
 /// `normalize_policy` itself.
 fn updated_registration(existing: ScopedRegistration, req: UpdateRequest) -> ScopedRegistration {
+    let visibility = requested_visibility(req.enabled, existing.visibility);
+    let expires_at = match &visibility {
+        Visibility::Disabled => None,
+        _ => existing.expires_at,
+    };
     ScopedRegistration {
         url: req.url,
         policy: req.policy.unwrap_or(existing.policy),
         headers: req.headers.unwrap_or(existing.headers),
-        visibility: requested_visibility(req.enabled, existing.visibility),
+        visibility,
+        expires_at,
         ..existing
     }
+}
+
+/// Whether the row an update is about to write would be left **neither
+/// serving nor masking**: a non-masking visibility whose lease has already
+/// elapsed.
+///
+/// Only reachable for a row that was paused *before*
+/// [`updated_registration`] started clearing `expires_at` on a pause (or
+/// paused by some other writer that does not), and only on a resume — a
+/// `Visible` row that was already expired is reported absent by
+/// `registration_at_scope` and so answers `404` long before this. Refusing
+/// is the honest answer: the lease elapsed while the server was paused, no
+/// value in the body can change that, and writing it anyway is the
+/// re-pointing failure [`updated_registration`]'s doc describes.
+/// `is_registration_expired` is `synapse_mcp`'s own boundary rather than a
+/// second `now >= expires_at` written here, so this cannot drift from what
+/// the resolver will conclude about the same row.
+fn serves_or_masks(candidate: &ScopedRegistration, now: DateTime<Utc>) -> bool {
+    candidate.visibility.masks_parent_scope() || !is_registration_expired(candidate, now)
 }
 
 /// `DELETE /mcp/servers/{name}` — tombstone a registration the caller's own
@@ -848,11 +955,20 @@ fn found(name: &str, resolved: &ResolvedRegistration, caller_scope: &McpScope) -
             "inherited": false,
             // Always `true` on this path: resolution returns live rows only,
             // and a masking row terminates the walk with `None`. Reported
-            // explicitly all the same, so that a client can read one field
-            // for the answer rather than inferring "enabled" from the
-            // absence of the paused body's own field — see [`paused`].
+            // explicitly all the same, so that a client reading its **own**
+            // row gets the answer in a field rather than inferring it from
+            // the absence of the paused body's — see [`paused`], and the
+            // `inherited: true` arm below for where that does not hold.
             "enabled": true,
         })),
+        // No `enabled` here, deliberately: the inherited body carries a
+        // name and nothing else, and adding a field that describes the
+        // *operator's* row would widen it for no gain — an inherited row
+        // that resolved at all is live by construction, so the field would
+        // say only what the `200` already says. The consequence is that
+        // "read one field" is a guarantee about a caller's **own** row;
+        // a client that must distinguish inherited-and-live from
+        // inherited-and-paused cannot, and must not be told it can.
         false => Json(json!({
             "name": name,
             "inherited": true,
@@ -931,6 +1047,28 @@ fn invalid_request(reason: &str) -> Response {
             "type": "invalid_request",
             "code": "invalid_request",
             "message": reason,
+        }})),
+    )
+        .into_response()
+}
+
+/// `409` for the one update this route refuses on the row's account rather
+/// than the body's: resuming a paused registration whose lease elapsed
+/// while it was paused.
+///
+/// Not a `400`, which would blame a payload that is fine, and not a `503`,
+/// which would blame the store. The remedy is a `POST` to register the
+/// server again with a fresh TTL, and the message says so — this is the one
+/// state on this surface a caller cannot talk its way out of by editing the
+/// request. See [`updated_registration`] for why writing the row anyway
+/// would be worse than refusing it.
+fn lease_elapsed() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "error": {
+            "type": "conflict",
+            "code": "registration_lease_elapsed",
+            "message": "this registration's ttl elapsed while it was disabled; register it again to resume it",
         }})),
     )
         .into_response()
@@ -1084,7 +1222,14 @@ mod tests {
     /// not change the row's lifetime.
     #[test]
     fn an_update_replaces_what_the_body_supplies_and_carries_the_rest_of_the_row_forward() {
-        let existing = existing_row();
+        let existing = ScopedRegistration {
+            // A *live* row, so this case is about carrying a lease forward;
+            // `existing_row()`'s own `Disabled` state is the one case where
+            // the lease is deliberately dropped instead, pinned by
+            // `a_pause_is_written_without_a_lease_and_every_other_transition_keeps_it`.
+            visibility: Visibility::Visible,
+            ..existing_row()
+        };
         let expires_at = existing.expires_at;
         let updated = updated_registration(
             existing,
@@ -1107,7 +1252,11 @@ mod tests {
             updated.headers.get("authorization").map(String::as_str),
             Some("Bearer new")
         );
-        assert_eq!(updated.visibility, Visibility::Disabled);
+        assert_eq!(
+            updated.visibility,
+            Visibility::Visible,
+            "an absent `enabled` carries the row's own visibility forward, whatever it is"
+        );
         assert_eq!(updated.source, RegistrationSource::Declarative);
         assert_eq!(
             updated.expires_at, expires_at,
@@ -1179,6 +1328,147 @@ mod tests {
             explicit.headers,
             Some(HashMap::new()),
             "an explicit empty map means clear"
+        );
+    }
+
+    /// The tie the reviewer found missing: `own_tenant_chain`'s answer and
+    /// what [`discloses_full_detail`] would disclose for a row pinned to the
+    /// caller's own scope must agree, scope shape by scope shape.
+    ///
+    /// `paused_at_own_scope` cannot use the predicate directly — the row it
+    /// filters carries the very scope it was looked up at, so the
+    /// comparison would be a value against itself. This asserts the
+    /// equivalence instead, so that if `registration_at_scope` ever returns
+    /// the stored scope (making a real comparison possible again), or the
+    /// disclosure rule changes, the two cannot drift apart silently.
+    #[test]
+    fn the_own_tenant_chain_is_exactly_what_full_detail_would_disclose() {
+        [
+            McpScope::fleet(),
+            McpScope::tenant("acme"),
+            McpScope::workspace("acme", "finance"),
+        ]
+        .iter()
+        .for_each(|scope| {
+            assert_eq!(
+                !own_tenant_chain(scope).is_empty(),
+                discloses_full_detail(scope, scope),
+                "a scope owns rows exactly when a row at that scope would be disclosed to a \
+                 caller resolving there: {scope:?}"
+            );
+        });
+    }
+
+    /// The chain itself: most specific first, the tenant scope behind a
+    /// workspace, and **empty** for a fleet-resolving caller — the last
+    /// being the disclosure guard, not a degenerate case.
+    #[test]
+    fn the_own_tenant_chain_covers_the_tenant_behind_a_workspace_and_never_the_fleet() {
+        assert_eq!(own_tenant_chain(&McpScope::fleet()), Vec::new());
+        assert_eq!(
+            own_tenant_chain(&McpScope::tenant("acme")),
+            vec![McpScope::tenant("acme")]
+        );
+        assert_eq!(
+            own_tenant_chain(&McpScope::workspace("acme", "finance")),
+            vec![
+                McpScope::workspace("acme", "finance"),
+                McpScope::tenant("acme")
+            ],
+            "a workspace caller's own scopes are its own and its tenant's, in that order — the \
+             order is what lets a workspace tombstone mask a paused tenant row"
+        );
+        // Never the fleet, at any depth: inheriting an operator's row is the
+        // ancestor chain's job, owning one is not possible.
+        assert!(own_tenant_chain(&McpScope::workspace("acme", "finance"))
+            .iter()
+            .all(|scope| scope.tenant.is_some()));
+    }
+
+    /// The invariant `PUT` holds: a written row either serves or masks.
+    #[test]
+    fn a_row_that_neither_serves_nor_masks_is_refused() {
+        let now = Utc::now();
+        let row = |visibility: Visibility, expires_at: Option<DateTime<Utc>>| ScopedRegistration {
+            expires_at,
+            visibility,
+            ..existing_row()
+        };
+
+        assert!(serves_or_masks(&row(Visibility::Visible, None), now));
+        assert!(serves_or_masks(
+            &row(
+                Visibility::Visible,
+                Some(now + chrono::Duration::seconds(30))
+            ),
+            now
+        ));
+        assert!(
+            !serves_or_masks(
+                &row(
+                    Visibility::Visible,
+                    Some(now - chrono::Duration::seconds(1))
+                ),
+                now
+            ),
+            "an expired Visible row is the one state that neither serves nor masks: resolution \
+             walks past it to a differently-credentialed parent scope"
+        );
+        // A masking row is unaffected by its own expiry, exactly as
+        // `lookup_scope_level` and the sweep treat it.
+        Visibility::ALL
+            .iter()
+            .filter(|visibility| visibility.masks_parent_scope())
+            .for_each(|visibility| {
+                assert!(serves_or_masks(
+                    &row(visibility.clone(), Some(now - chrono::Duration::seconds(1))),
+                    now
+                ));
+            });
+    }
+
+    /// Pausing clears the lease; nothing else does. Asserted here as well as
+    /// over HTTP because this is the function that decides it.
+    #[test]
+    fn a_pause_is_written_without_a_lease_and_every_other_transition_keeps_it() {
+        // One instance, so the two legs compare the *same* instant rather
+        // than two `Utc::now()`-derived ones a few microseconds apart.
+        let existing = existing_row();
+        let expires_at = existing.expires_at;
+        assert!(expires_at.is_some(), "precondition: the row has a lease");
+
+        let paused = updated_registration(
+            ScopedRegistration {
+                visibility: Visibility::Visible,
+                ..existing.clone()
+            },
+            UpdateRequest {
+                url: "https://new.example.com/mcp".to_string(),
+                policy: None,
+                headers: None,
+                enabled: Some(false),
+            },
+        );
+        assert_eq!(paused.visibility, Visibility::Disabled);
+        assert_eq!(
+            paused.expires_at, None,
+            "a row written as Disabled carries no lease — the same decision \
+             `deregister_scoped` makes for a tombstone, for the same reason"
+        );
+
+        let resumed = updated_registration(
+            existing,
+            UpdateRequest {
+                url: "https://new.example.com/mcp".to_string(),
+                policy: None,
+                headers: None,
+                enabled: Some(true),
+            },
+        );
+        assert_eq!(
+            resumed.expires_at, expires_at,
+            "a resume is not a renewal either: it carries the lease it finds, and \
+             `serves_or_masks` is what refuses one that has already elapsed"
         );
     }
 
