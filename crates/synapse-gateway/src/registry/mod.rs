@@ -45,7 +45,7 @@
 //!
 //! **Shared backend helpers.** `scope_part_to_col`/`col_to_scope_part`,
 //! `to_text`/`parse_ts`, `visibility_to_str`/`visibility_from_str`,
-//! `expiry_exempt_visibilities`, `source_to_str`/`source_from_str`, and
+//! `sweepable_visibilities`, `source_to_str`/`source_from_str`, and
 //! `db_err` live here, not duplicated in `sqlite.rs` and `postgres.rs`
 //! the way they were before
 //! Task 7 — `tasks/mod.rs` hoists its own two backends' shared helpers the
@@ -309,40 +309,53 @@ pub(crate) fn visibility_from_str(s: &str) -> Visibility {
 }
 
 /// The stored `visibility` values whose rows
-/// [`RegistrationStore::delete_expired`] must never remove, however stale
-/// their `expires_at` — the SQL-side spelling of
-/// `Visibility::is_expiry_exempt`, which neither backend can call from
+/// [`RegistrationStore::delete_expired`] is allowed to remove once their
+/// `expires_at` has elapsed — the SQL-side spelling of
+/// `!Visibility::is_expiry_exempt`, which neither backend can call from
 /// inside a query.
 ///
-/// Both backends bind these into a `visibility NOT IN (...)` clause rather
-/// than each listing the values itself, so the two cannot drift from each
-/// other on which states are exempt, and the spellings come from
+/// **An allow-list (`visibility IN (...)`), deliberately, rather than the
+/// deny-list of exempt values this used to be.** Both read the same
+/// predicate and agree on every value either build knows; they differ
+/// exactly on a value *neither this build nor its SQL has ever heard of* —
+/// a row a newer replica wrote over the same store. A deny-list deletes
+/// that row (it is not among the values excluded) and so un-masks its
+/// parent scope the moment some inherited `expires_at` elapses; an
+/// allow-list keeps it (it is not among the values permitted). Only the
+/// allow-list fails safe for values that do not exist yet, which is the
+/// same reason [`visibility_from_str`] retains a row it cannot decode
+/// rather than dropping it — two columns, one hazard: a lost mask resolves
+/// the scope at its parent's differently-credentialed registration.
+///
+/// Both backends bind these rather than each listing the values itself, so
+/// the two cannot drift from each other, and the spellings come from
 /// [`visibility_to_str`] rather than being written out again, so they
 /// cannot drift from what `upsert` actually wrote either.
 ///
 /// **Nothing here is hand-counted.** The membership test is
 /// `Visibility::is_expiry_exempt` itself, applied over `Visibility::ALL`,
-/// and the length is `Visibility::EXPIRY_EXEMPT_COUNT`, computed from the
-/// same two. A visibility that becomes masking therefore changes this
-/// array's type, which is a compile error at both backends' `let [..] =`
-/// destructuring and forces their `NOT IN` placeholder lists to be
-/// corrected with it — rather than compiling on unchanged and sweeping the
-/// new state's rows out from under their parent scopes. The conformance
-/// suite's `delete_expired_removes_only_rows_past_now` is the runtime half
-/// of the same guarantee, asserted against every backend.
+/// and the length is `Visibility::SWEEPABLE_COUNT`, derived from
+/// `EXPIRY_EXEMPT_COUNT` and that same array. A visibility that becomes
+/// masking therefore changes this array's type, which is a compile error at
+/// both backends' `let [..] =` destructuring and forces their `IN`
+/// placeholder lists to be corrected with it — rather than compiling on
+/// unchanged and sweeping the new state's rows out from under their parent
+/// scopes. The conformance suite's
+/// `delete_expired_removes_only_rows_past_now` is the runtime half of the
+/// same guarantee, asserted against every backend.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
-pub(crate) fn expiry_exempt_visibilities() -> [&'static str; Visibility::EXPIRY_EXEMPT_COUNT] {
-    let mut exempt = Visibility::ALL
+pub(crate) fn sweepable_visibilities() -> [&'static str; Visibility::SWEEPABLE_COUNT] {
+    let mut sweepable = Visibility::ALL
         .iter()
-        .filter(|visibility| visibility.is_expiry_exempt())
+        .filter(|visibility| !visibility.is_expiry_exempt())
         .map(visibility_to_str);
     // `from_fn` fills slot 0 upwards, so this consumes the filtered
     // iterator in order; the `expect` is unreachable by construction, since
-    // `EXPIRY_EXEMPT_COUNT` counts exactly the elements this filter yields.
+    // `SWEEPABLE_COUNT` counts exactly the elements this filter yields.
     std::array::from_fn(|_| {
-        exempt
+        sweepable
             .next()
-            .expect("EXPIRY_EXEMPT_COUNT counts the exempt values this filter yields")
+            .expect("SWEEPABLE_COUNT counts the sweepable values this filter yields")
     })
 }
 

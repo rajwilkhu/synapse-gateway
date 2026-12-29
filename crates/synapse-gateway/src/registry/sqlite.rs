@@ -55,8 +55,8 @@ use synapse_registration_store::{
 };
 
 use super::{
-    col_to_scope_part, db_err, expiry_exempt_visibilities, list_all_fetch_limit, parse_ts,
-    scope_part_to_col, skip_undecodable_row, source_from_str, source_to_str, to_text,
+    col_to_scope_part, db_err, list_all_fetch_limit, parse_ts, scope_part_to_col,
+    skip_undecodable_row, source_from_str, source_to_str, sweepable_visibilities, to_text,
     visibility_from_str, visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
 };
 
@@ -303,22 +303,24 @@ impl RegistrationStore for SqliteRegistrationStore {
         // present-day `now` and this very statement deleted a live
         // registration as though it had expired.
         //
-        // `visibility NOT IN (?, ?)` excludes every row that masks its
-        // parent scope — a `Shadowed` tombstone and a `Disabled` pause
-        // alike — regardless of its own `expires_at`; see the trait doc on
-        // `delete_expired` for why deleting one here would let a restart or
-        // a later replica's hydrate fall through to a
-        // differently-credentialed parent scope. The exempt values come
-        // from [`expiry_exempt_visibilities`] so this backend and
+        // `visibility IN (?)` names the states this sweep may delete, which
+        // leaves every row that masks its parent scope — a `Shadowed`
+        // tombstone and a `Disabled` pause alike — untouched regardless of
+        // its own `expires_at`; see the trait doc on `delete_expired` for
+        // why deleting one here would let a restart or a later replica's
+        // hydrate fall through to a differently-credentialed parent scope.
+        // An allow-list and not the deny-list of exempt values it used to
+        // be: see [`sweepable_visibilities`] for the version-skew case the
+        // two predicates answer differently, and why only this one fails
+        // safe. The values come from there so this backend and
         // `postgres.rs` cannot disagree about the set.
-        let [shadowed, disabled] = expiry_exempt_visibilities();
+        let [visible] = sweepable_visibilities();
         let result = sqlx::query(
             "DELETE FROM mcp_registrations \
-             WHERE expires_at IS NOT NULL AND expires_at <= ? AND visibility NOT IN (?, ?)",
+             WHERE expires_at IS NOT NULL AND expires_at <= ? AND visibility IN (?)",
         )
         .bind(to_text(now))
-        .bind(shadowed)
-        .bind(disabled)
+        .bind(visible)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

@@ -2071,17 +2071,13 @@ async fn an_update_with_enabled_true_resumes_a_paused_server() {
         "a resumed server resolves at the tenant's own upstream again"
     );
 
-    // Pinning a consequence of `PUT` being a *replace* and not a merge: a
-    // body that omits `headers` writes no headers, so this resume dropped
-    // the credential the pause had kept. That is the specified semantics
-    // (`PUT` replaces `url`, `policy` and `headers`), and it is reported as
-    // a design concern rather than quietly altered here — the ergonomic
-    // "pause my server" call, `{"url": ..., "enabled": false}`, loses the
-    // very credential `Visibility::Disabled` exists to retain.
-    assert!(
-        persisted.headers.is_empty(),
-        "an omitted `headers` replaces the stored credential with nothing: {:?}",
-        persisted.headers.keys().collect::<Vec<_>>()
+    // The body omitted `headers`, and the resumed row still carries the
+    // credential the pause kept — which is the entire reason a pause keeps
+    // one. A replace semantic here would have resumed a server with no key.
+    assert_eq!(
+        persisted.headers.get("authorization").map(String::as_str),
+        Some("Bearer key"),
+        "resuming without re-sending `headers` must keep the stored credential"
     );
 }
 
@@ -2348,5 +2344,417 @@ async fn an_update_reports_a_store_outage_rather_than_a_false_204() {
         resolves(&registry, &McpScope::tenant("tenant-a"), "crm"),
         Some("https://crm.example.com/mcp".to_string()),
         "write-through, not write-behind: a failed store write leaves memory as it was"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// An update keeps what the body does not mention
+// ---------------------------------------------------------------------------
+//
+// `headers` is write-only on this surface — `GET` never returns it — so a
+// caller has no way to read the current value back and therefore cannot
+// construct a body that preserves it. A replace semantic for a field that
+// cannot be read is unusable by construction, which is why absent means
+// keep and only an explicit value replaces.
+
+/// The rotation case the whole route exists for, with the body a client
+/// actually sends: a new URL and nothing else. The credential and the
+/// governance policy both survive, and the server is still dialable.
+#[tokio::test]
+async fn an_update_without_headers_keeps_the_stored_credential() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    seed_with(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "crm",
+        "https://old.example.com/mcp",
+        Visibility::Visible,
+        &[("authorization", "Bearer stored-key")],
+    )
+    .await;
+    // A policy on the row, to catch the same hazard on the other field: a
+    // credential rotation must not silently drop the governance policy.
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("tenant-a"),
+                name: "crm".to_string(),
+                url: "https://old.example.com/mcp".to_string(),
+                policy: Some("strict-tools".to_string()),
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer stored-key".to_string()
+                )]),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+    );
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "crm",
+        &json!({ "url": "https://new.example.com/mcp" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let persisted = store
+        .last_upsert()
+        .expect("an accepted update must write the row through to the store");
+    assert_eq!(persisted.url, "https://new.example.com/mcp");
+    assert_eq!(
+        persisted.headers.get("authorization").map(String::as_str),
+        Some("Bearer stored-key"),
+        "an absent `headers` must keep the stored credential — `GET` never returns it, so a \
+         caller cannot re-send what it is not allowed to read"
+    );
+    assert_eq!(
+        persisted.policy.as_deref(),
+        Some("strict-tools"),
+        "and an absent `policy` must not silently drop the row's governance policy"
+    );
+
+    // Still dialable at the new upstream, not merely persisted.
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "crm"),
+        Some("https://new.example.com/mcp".to_string())
+    );
+}
+
+/// Clearing is still possible, but only by asking: an explicit empty map
+/// for `headers`, an explicit `null` for `policy`. Absent and explicit must
+/// stay distinguishable or "keep" would have no escape hatch.
+#[tokio::test]
+async fn an_update_with_explicit_empty_headers_clears_the_credential() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("tenant-a"),
+                name: "crm".to_string(),
+                url: "https://crm.example.com/mcp".to_string(),
+                policy: Some("strict-tools".to_string()),
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer stored-key".to_string()
+                )]),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+    );
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "crm",
+        &json!({
+            "url": "https://crm.example.com/mcp",
+            "headers": {},
+            "policy": null
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let persisted = store
+        .last_upsert()
+        .expect("an accepted update must write the row through to the store");
+    assert!(
+        persisted.headers.is_empty(),
+        "an explicit empty `headers` clears the credential deliberately: {:?}",
+        persisted.headers.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        persisted.policy, None,
+        "and an explicit null `policy` clears the policy"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A paused server is visible to the tenant that paused it
+// ---------------------------------------------------------------------------
+//
+// `Visibility::Disabled` masks its parent scope, so resolution returns
+// nothing for it — which would make `enabled: false` a write-only state:
+// settable by `PUT`, observable by nobody, and so impossible for a customer
+// to notice or undo. `GET` therefore checks the caller's own exact scope
+// after the ancestor walk comes back empty. A `Shadowed` tombstone is
+// deliberately *not* covered: a deletion is not a pause.
+
+/// Pause through `PUT`, then read it back: `200` with `enabled: false` and
+/// the tenant's own `url`, even though nothing resolves for that name.
+#[tokio::test]
+async fn a_tenant_can_read_back_a_server_it_has_paused() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    // An operator's fleet row of the same name, so this also pins that a
+    // paused row is reported as the tenant's own rather than letting the
+    // ancestor chain answer with the operator's.
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://fleet.internal/mcp",
+    )
+    .await;
+    seed(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "github",
+        "https://tenant.example.com/mcp",
+    )
+    .await;
+
+    // Live first: the same route reports `enabled: true`, so a client reads
+    // one field rather than inferring the state from a missing one.
+    let (status, bytes) = get_server(&app, &headers, "github").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["enabled"], json!(true));
+
+    let (status, bytes) = put_server(
+        &app,
+        &headers,
+        "github",
+        &json!({ "url": "https://tenant.example.com/mcp", "enabled": false }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "github"),
+        None,
+        "precondition: the paused row resolves to nothing, which is why GET needs a second \
+         lookup to see it at all"
+    );
+
+    let (status, bytes) = get_server(&app, &headers, "github").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a tenant must be able to see the server it paused — otherwise `enabled: false` is a \
+         write-only state and un-pausing is blind: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body = json_body(&bytes);
+    assert_eq!(body["enabled"], json!(false));
+    assert_eq!(body["inherited"], json!(false));
+    assert_eq!(
+        body["url"],
+        json!("https://tenant.example.com/mcp"),
+        "the tenant's own upstream, not the operator's fleet row of the same name"
+    );
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains("fleet.internal"),
+        "and nothing of the operator's row may appear: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    // And the pause is reversible from what the tenant can now see.
+    let (status, _) = put_server(
+        &app,
+        &headers,
+        "github",
+        &json!({ "url": "https://tenant.example.com/mcp", "enabled": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "github"),
+        Some("https://tenant.example.com/mcp".to_string())
+    );
+}
+
+/// A deletion is not a pause. A `Shadowed` tombstone keeps answering the
+/// byte-identical 404, so this route cannot be used to discover that a name
+/// the tenant deleted still has a row behind it — nor to make `DELETE` look
+/// reversible through `GET`.
+#[tokio::test]
+async fn a_tombstoned_row_stays_invisible_to_get_while_a_paused_one_does_not() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    seed(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "deleted",
+        "https://deleted.example.com/mcp",
+    )
+    .await;
+    seed(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "paused",
+        "https://paused.example.com/mcp",
+    )
+    .await;
+
+    let (status, _) = delete_server(&app, &headers, "deleted").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = put_server(
+        &app,
+        &headers,
+        "paused",
+        &json!({ "url": "https://paused.example.com/mcp", "enabled": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (deleted_status, deleted_bytes) = get_server(&app, &headers, "deleted").await;
+    let (absent_status, absent_bytes) = get_server(&app, &headers, "never-registered").await;
+    let (paused_status, _) = get_server(&app, &headers, "paused").await;
+
+    assert_eq!(deleted_status, StatusCode::NOT_FOUND);
+    assert_eq!(absent_status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        deleted_bytes, absent_bytes,
+        "a tombstoned row must stay byte-identical to a name that never existed — a pause is \
+         observable, a deletion is not"
+    );
+    assert_eq!(
+        paused_status,
+        StatusCode::OK,
+        "the control: the paused row of the same vintage *is* visible, so the 404 above is \
+         about the tombstone and not about the second lookup being absent"
+    );
+}
+
+/// The disclosure boundary on the new lookup. A caller with no verified
+/// tenant resolves to [`McpScope::fleet`], so without the own-tenant filter
+/// it would read an operator's paused fleet row in full — `GET` has no
+/// fleet guard of its own, deliberately, so the pairing is reachable.
+#[tokio::test]
+async fn an_operators_paused_fleet_row_is_disclosed_to_nobody() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+
+    seed_with(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://fleet.internal/mcp",
+        Visibility::Disabled,
+        &[("authorization", "Bearer operator-key")],
+    )
+    .await;
+
+    for headers in [
+        &[][..],
+        &[("x-synapse-tenant", "")][..],
+        &[("x-synapse-tenant", "tenant-a")][..],
+    ] {
+        let (status, bytes) = get_server(&app, headers, "github").await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "an operator's paused fleet row is not the caller's own row, whatever scope the \
+             caller resolves to: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("fleet.internal"),
+            "and its upstream must never appear in the body"
+        );
+    }
+}
+
+/// RBAC composes with the new lookup exactly as it does with resolution: a
+/// denied server is invisible whether it is live or paused, through the
+/// same byte-identical 404. Without this the paused path would be the one
+/// place on this surface where a denial could be told from absence.
+#[tokio::test]
+async fn an_rbac_denied_server_is_invisible_to_get_even_when_paused() {
+    let registry = Arc::new(McpRegistry::new());
+    seed_with(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "crm",
+        "https://crm.example.com/mcp",
+        Visibility::Disabled,
+        &[("authorization", "Bearer key")],
+    )
+    .await;
+    seed_with(
+        &registry,
+        McpScope::tenant("tenant-a"),
+        "allowed",
+        "https://allowed.example.com/mcp",
+        Visibility::Disabled,
+        &[("authorization", "Bearer key")],
+    )
+    .await;
+    // Allow both, then deny one: see `an_rbac_denied_server_is_invisible_to_
+    // the_singular_get` for why an `allow` covering the denied server is
+    // what makes the `deny` rule the cause of the 404 rather than
+    // default-deny.
+    let policy = AccessPolicy::from_toml_str(
+        r#"
+        [[rules]]
+        name = "allow-both-servers"
+        effect = "allow"
+        mcp = [
+          { server = "crm", tools = ["*"] },
+          { server = "allowed", tools = ["*"] },
+        ]
+
+        [[rules]]
+        name = "deny-crm-everywhere"
+        effect = "deny"
+        mcp = [{ server = "crm", tools = ["*"] }]
+        "#,
+    )
+    .unwrap();
+    let app = build_app_with_policy(registry, policy);
+    let headers = [("x-synapse-tenant", "tenant-a")];
+
+    // The control: an equally paused server the same policy allows, so the
+    // 404 below is the deny rule and not the lookup being missing.
+    let (allowed_status, allowed_bytes) = get_server(&app, &headers, "allowed").await;
+    assert_eq!(
+        allowed_status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&allowed_bytes)
+    );
+    assert_eq!(json_body(&allowed_bytes)["enabled"], json!(false));
+
+    let (denied_status, denied_bytes) = get_server(&app, &headers, "crm").await;
+    let (unknown_status, unknown_bytes) = get_server(&app, &headers, "never-registered").await;
+    assert_eq!(denied_status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown_status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        denied_bytes, unknown_bytes,
+        "a denied paused server must be byte-identical to an unregistered name"
+    );
+    assert!(
+        !String::from_utf8_lossy(&denied_bytes).contains("crm.example.com"),
+        "the denial must not leak the paused server's upstream"
     );
 }

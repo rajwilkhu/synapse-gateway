@@ -647,3 +647,85 @@ async fn a_row_whose_visibility_does_not_parse_still_masks_its_parent_scope() {
         "a tenant with no row of its own still inherits the fleet seed"
     );
 }
+
+/// The other half of the fail-closed guarantee, on the other column that
+/// can drop a mask: a row whose `visibility` this build cannot parse must
+/// **survive the expiry sweep**, however stale its `expires_at`.
+///
+/// `visibility_from_str` retains such a row at *read* time, but the sweep
+/// is SQL and cannot call it. While that predicate was a deny-list
+/// (`visibility NOT IN ('shadowed','disabled')`) an unknown value was not
+/// among the values excluded, so the sweep deleted it — the same un-masking
+/// the decode guard exists to prevent, reached through `delete_expired`
+/// instead of through hydration, and reachable because nothing clears
+/// `expires_at` when a registration is paused. An allow-list of *sweepable*
+/// states (`visibility IN ('visible')`) is what makes the unknown case fall
+/// on the safe side: it is not among the values permitted, so it stays.
+#[tokio::test]
+async fn a_row_whose_visibility_does_not_parse_survives_the_expiry_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "unknown-visibility-sweep.db");
+    let tenant = McpScope::tenant("acme");
+
+    {
+        let store: Arc<dyn RegistrationStore> =
+            Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+        store
+            .upsert(&sample(
+                McpScope::fleet(),
+                "github",
+                "https://fleet.internal/mcp",
+            ))
+            .await
+            .unwrap();
+        // Paused, carrying the expiry the live registration it paused had:
+        // nothing clears `expires_at` on a pause, so an elapsed one is the
+        // ordinary shape, not an exotic one.
+        store
+            .upsert(&ScopedRegistration {
+                visibility: Visibility::Disabled,
+                expires_at: Some(Utc::now() - chrono::Duration::seconds(10)),
+                ..sample(tenant.clone(), "github", "https://tenant.internal/mcp")
+            })
+            .await
+            .unwrap();
+    }
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&dsn)
+        .await
+        .unwrap();
+    let rewritten = sqlx::query(
+        "UPDATE mcp_registrations SET visibility = 'something-from-the-future' \
+         WHERE tenant = 'acme' AND name = 'github'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(rewritten, 1);
+    pool.close().await;
+
+    let store: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    store
+        .delete_expired(Utc::now() + chrono::Duration::days(365))
+        .await
+        .unwrap();
+
+    let registry = McpRegistry::with_store(Arc::clone(&store));
+    registry.hydrate().await.unwrap();
+    assert_eq!(
+        registry
+            .resolve_scoped_at(&tenant, "github", Utc::now())
+            .map(|upstream| upstream.url),
+        None,
+        "the sweep must not delete a row whose visibility it cannot interpret — deleting it \
+         un-masks the parent scope and resolves the tenant at the operator's fleet upstream"
+    );
+    assert!(
+        store.get(&tenant, "github").await.unwrap().is_some(),
+        "and the row itself must still be in the store, credential and all"
+    );
+}

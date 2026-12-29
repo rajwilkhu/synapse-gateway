@@ -150,15 +150,17 @@ impl Visibility {
     /// How many of [`Visibility::ALL`] are exempt from the expiry sweep,
     /// computed rather than written down.
     ///
-    /// This is the compile-time tie between the Rust predicate and the SQL
-    /// that cannot call it. Both durable backends destructure
-    /// `synapse::registry::expiry_exempt_visibilities()` — an array of this
-    /// length — into the values they bind, so a visibility that becomes
-    /// masking (or stops being so) breaks the build at both `let [.., ..] =`
-    /// sites and forces the `NOT IN` placeholder list to be corrected
-    /// alongside it. Without this the array was a hand-written `2` that
-    /// would have gone on compiling, silently sweeping the new state's rows
-    /// and un-masking their parent scopes.
+    /// This, with [`Visibility::SWEEPABLE_COUNT`] derived from it, is the
+    /// compile-time tie between the Rust predicate and the SQL that cannot
+    /// call it. Both durable backends destructure
+    /// `synapse::registry::sweepable_visibilities()` — an array of
+    /// `SWEEPABLE_COUNT`, this constant's complement — into the values they
+    /// bind, so a visibility that becomes masking (or stops being so)
+    /// breaks the build at both `let [..] =` sites and forces the `IN`
+    /// placeholder list to be corrected alongside it. Without this the
+    /// array was a hand-written `2` that would have gone on compiling,
+    /// silently sweeping the new state's rows and un-masking their parent
+    /// scopes.
     ///
     /// The `while`/`mut` shape below is not a style lapse: a `const` block
     /// cannot use iterator combinators, and `filter().count()` is not
@@ -174,6 +176,23 @@ impl Visibility {
         }
         count
     };
+
+    /// How many of [`Visibility::ALL`] the expiry sweep may delete — the
+    /// complement of [`Visibility::EXPIRY_EXEMPT_COUNT`], and derived from
+    /// it rather than counted again.
+    ///
+    /// This is what sizes the array both durable backends bind into their
+    /// sweep, and the array is an **allow-list** of sweepable spellings
+    /// (`visibility IN (...)`), not a deny-list of exempt ones. The
+    /// difference only shows for a value neither this build nor its SQL has
+    /// ever heard of — a row written by a newer replica over the same store:
+    /// a deny-list sweeps it (it is not among the values named, so it is
+    /// deleted) and un-masks its parent scope, while an allow-list retains
+    /// it (it is not among the values named, so it is kept). A deny-list
+    /// structurally cannot fail safe for values that do not exist yet; this
+    /// is `synapse::registry::visibility_from_str`'s fail-closed decode
+    /// applied to the other column that can drop a mask.
+    pub const SWEEPABLE_COUNT: usize = Visibility::ALL.len() - Visibility::EXPIRY_EXEMPT_COUNT;
 
     /// Whether a row with this visibility **terminates** an ancestor-chain
     /// walk with "nothing resolves" rather than letting the walk continue
@@ -495,8 +514,23 @@ mod tests {
                 .filter(|visibility| visibility.is_expiry_exempt())
                 .count(),
             Visibility::EXPIRY_EXEMPT_COUNT,
-            "EXPIRY_EXEMPT_COUNT must equal the number of exempt variants in ALL — it sizes \
-             the array both durable backends destructure to build their sweep predicate"
+            "EXPIRY_EXEMPT_COUNT must equal the number of exempt variants in ALL"
+        );
+
+        assert_eq!(
+            Visibility::ALL
+                .iter()
+                .filter(|visibility| !visibility.is_expiry_exempt())
+                .count(),
+            Visibility::SWEEPABLE_COUNT,
+            "SWEEPABLE_COUNT must equal the number of *non*-exempt variants in ALL — it sizes \
+             the allow-list array both durable backends destructure to build their sweep \
+             predicate"
+        );
+        assert_eq!(
+            Visibility::SWEEPABLE_COUNT + Visibility::EXPIRY_EXEMPT_COUNT,
+            Visibility::ALL.len(),
+            "every variant is either sweepable or exempt, and exactly one of the two"
         );
     }
 

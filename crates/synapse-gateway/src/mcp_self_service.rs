@@ -54,7 +54,10 @@
 //! ancestor chain is for. What it *discloses* is scoped instead — a row
 //! owned by the caller's own tenant comes back in full, an operator's
 //! fleet row comes back as a name and nothing else (see
-//! [`discloses_full_detail`]).
+//! [`discloses_full_detail`]). `GET` additionally reports a row the caller
+//! has **paused** at its own scope, which resolution cannot see at all
+//! (see [`paused_at_own_scope`]); without that, `PUT`'s `enabled: false`
+//! would be a state a customer could set and never observe or undo.
 //!
 //! Validation is `synapse_mcp::registry`'s — `is_valid_server_name`,
 //! `validate_upstream_url`, `validate_outbound_headers` — never a second
@@ -166,23 +169,66 @@ impl std::fmt::Debug for RedactedHeaders<'_> {
 ///   credential this body supplies.
 /// - `true` → [`Visibility::Visible`].
 ///
-/// There is no `ttl_seconds`: an update replaces `url`, `policy` and
-/// `headers`, and carries the row's `expires_at` forward untouched. An
-/// update is not a renewal, and letting one silently extend (or clear) a
-/// lease would make a credential rotation change the row's lifetime as a
-/// side effect.
+/// **`headers` and `policy` are absent-means-keep**, and that is the only
+/// coherent reading of `PUT` here rather than a concession to `PATCH`:
+///
+/// > `headers` is **write-only**. `GET` never returns it — deliberately,
+/// > since it is an upstream credential and no caller of that route has any
+/// > business reading it back, not even the row's owner. **A replace
+/// > semantic for a field the caller cannot read is unusable by
+/// > construction**: there is no request a client can build that preserves
+/// > a value it is not allowed to see.
+///
+/// So absent (`None`) keeps whatever the row already holds, and present
+/// replaces it — `Some({})` for `headers`, or an explicit `"policy": null`,
+/// being how a caller clears one deliberately. Taking absent as "replace
+/// with nothing" is what the first cut did, and it meant the obvious way to
+/// pause a server, `{"url": "…", "enabled": false}`, destroyed the very
+/// credential [`Visibility::Disabled`] exists to preserve; the identical
+/// hazard sat on a plain URL rotation that omitted the key. Do not "fix"
+/// this back to a plain `HashMap`/`String` with `#[serde(default)]`: the
+/// test `an_update_without_headers_keeps_the_stored_credential` fails
+/// first, and this paragraph is why.
+///
+/// `policy` takes the same shape for consistency within one body — a caller
+/// cannot be asked to reason about absent-keeps for one field and
+/// absent-clears for its neighbour — and because silently dropping a
+/// governance policy on a credential rotation is its own quiet weakening,
+/// even though `GET` does return `policy` and so the write-only argument
+/// above does not apply to it.
+///
+/// There is no `ttl_seconds`: an update carries the row's `expires_at`
+/// forward untouched. An update is not a renewal, and letting one silently
+/// extend (or clear) a lease would make a credential rotation change the
+/// row's lifetime as a side effect.
 ///
 /// No `#[derive(Debug)]`, for the same reason [`RegisterRequest`] has none:
 /// `headers` carries outbound upstream credentials.
 #[derive(Clone, Deserialize)]
 struct UpdateRequest {
     url: String,
+    #[serde(default, deserialize_with = "present_even_if_null")]
+    policy: Option<Option<String>>,
     #[serde(default)]
-    policy: Option<String>,
-    #[serde(default)]
-    headers: HashMap<String, String>,
+    headers: Option<HashMap<String, String>>,
     #[serde(default)]
     enabled: Option<bool>,
+}
+
+/// Deserialize a field so that **absent and `null` stay distinguishable**:
+/// with `#[serde(default)]` beside it, a missing field never reaches this
+/// function and yields `None`, while a present one — `null` included —
+/// comes back as `Some(_)`.
+///
+/// Serde's own `Option<Option<T>>` handling collapses both to `None`, which
+/// is exactly the distinction [`UpdateRequest`] needs: absent keeps the
+/// stored value, explicit `null` clears it.
+fn present_even_if_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
 }
 
 impl std::fmt::Debug for UpdateRequest {
@@ -190,7 +236,7 @@ impl std::fmt::Debug for UpdateRequest {
         f.debug_struct("UpdateRequest")
             .field("url", &self.url)
             .field("policy", &self.policy)
-            .field("headers", &RedactedHeaders(&self.headers))
+            .field("headers", &self.headers.as_ref().map(RedactedHeaders))
             .field("enabled", &self.enabled)
             .finish()
     }
@@ -450,6 +496,19 @@ async fn register_mcp_server(
 /// the caller's own scope or at an ancestor's — see [`found`]. Outbound
 /// `headers` are never included either way: they are upstream credentials,
 /// and this surface has no reason to read them back out.
+///
+/// **A second lookup runs when the chain walk finds nothing**, and only
+/// then: a row the caller has **paused** at its own exact scope comes back
+/// as a `200` with `enabled: false` (see [`paused_at_own_scope`]). Without
+/// it, `Visibility::Disabled` would be a write-only state — `PUT` can set
+/// it, and nothing could observe it, because a masking row terminates the
+/// ancestor walk with `None` and so is invisible to every resolving read.
+/// A customer could then neither see nor un-pause what it could not see.
+///
+/// A `Shadowed` tombstone keeps answering `404`. A deletion is not a pause,
+/// and that distinction is the whole reason the two states are separate:
+/// reporting a deleted server as one that merely exists-but-is-off would
+/// make `DELETE` look reversible through this route.
 async fn get_mcp_server(
     State(state): State<SelfServiceState>,
     Path(name): Path<String>,
@@ -460,28 +519,71 @@ async fn get_mcp_server(
         stamped_ctx_from_extensions(&extensions, &headers, &state.gateway.default_tenant);
     let tenant = rbac_tenant(&ctx, &state.gateway.default_tenant);
     let scope = scope_from_ctx(&ctx);
-    let resolved = is_valid_server_name(&name)
+    let now = Utc::now();
+    // Evaluated at most once, on whichever of the two lookups finds a row:
+    // an RBAC denial must answer exactly the `not_found` an unregistered
+    // name does, on both paths, or a paused row would be the one place on
+    // this surface where the filter could be told apart from absence.
+    let rbac_allows = || {
+        state
+            .gateway
+            .snapshot()
+            .access_policy
+            .allows_mcp_server(&ctx, &tenant, &name)
+    };
+    let valid_name = is_valid_server_name(&name);
+    let resolved = valid_name
         .then(|| {
             state
                 .registry
-                .resolve_scoped_detailed_at(&scope, &name, Utc::now())
+                .resolve_scoped_detailed_at(&scope, &name, now)
         })
         .flatten()
-        .filter(|_| {
-            state
-                .gateway
-                .snapshot()
-                .access_policy
-                .allows_mcp_server(&ctx, &tenant, &name)
-        });
+        .filter(|_| rbac_allows());
     match resolved {
-        None => not_found(),
         Some(resolved) => found(&name, &resolved, &scope),
+        None => match valid_name
+            .then(|| paused_at_own_scope(&state.registry, &scope, &name, now))
+            .flatten()
+            .filter(|_| rbac_allows())
+        {
+            Some(row) => paused(&name, &row),
+            None => not_found(),
+        },
     }
 }
 
-/// `PUT /mcp/servers/{name}` — replace `url`, `policy` and `headers` on a
-/// row the caller owns **at its own exact scope**, without destroying it.
+/// The caller's **own** paused row at exactly `scope`, or `None`.
+///
+/// Two filters, both load-bearing:
+///
+/// - `Visibility::Disabled` specifically, not
+///   [`Visibility::masks_parent_scope`]: a `Shadowed` tombstone masks too,
+///   and must keep answering `404` through this route (see
+///   [`get_mcp_server`]). This is the one place on this surface where the
+///   two masking states are deliberately *not* treated alike.
+/// - [`discloses_full_detail`], which is what makes "own" mean own. The
+///   scope here is [`scope_from_ctx`]'s, and for a caller with no verified
+///   tenant that is [`McpScope::fleet`] — so without this filter an
+///   unidentified caller would read an operator's paused fleet row in full,
+///   `url` and all. The predicate answers `false` for any pairing without
+///   two tenants, which covers exactly that case; `GET` has no fleet guard
+///   of its own, deliberately, so the pairing is reachable.
+fn paused_at_own_scope(
+    registry: &McpRegistry,
+    scope: &McpScope,
+    name: &str,
+    now: DateTime<Utc>,
+) -> Option<ScopedRegistration> {
+    registry
+        .registration_at_scope(scope, name, now)
+        .filter(|row| row.visibility == Visibility::Disabled)
+        .filter(|row| discloses_full_detail(&row.scope, scope))
+}
+
+/// `PUT /mcp/servers/{name}` — update the `url`, and optionally the
+/// `policy` and `headers`, of a row the caller owns **at its own exact
+/// scope**, without destroying it.
 ///
 /// The route a credential rotation goes through, and the only one that can
 /// pause a server. Four properties, in the order the handler establishes
@@ -501,10 +603,12 @@ async fn get_mcp_server(
 /// - **The body is validated exactly as `POST`'s is**, through the shared
 ///   [`validated_upstream_url`] — `tenant_facing_host_policy` included, or
 ///   this route would be an SSRF the `POST` guard does not cover.
-/// - **The row's `visibility` is carried forward** unless `enabled` says
-///   otherwise, and its `expires_at` and `source` always are. See
-///   [`UpdateRequest`] for why `enabled` is optional rather than defaulting
-///   to `true`.
+/// - **What the body does not supply is carried forward**: the row's
+///   `visibility` unless `enabled` says otherwise, its `headers`/`policy`
+///   unless the body contains them, and its `expires_at` and `source`
+///   always. See [`UpdateRequest`] for why `enabled` is optional rather
+///   than defaulting to `true`, and why a write-only `headers` cannot have
+///   a replace semantic.
 ///
 /// `204`/`400`/`503` come from [`RegisterOutcome`], mapped exactly as
 /// `register_mcp_server` maps them; `204` rather than `POST`'s `201`
@@ -549,17 +653,27 @@ async fn update_in_scope(
 ) -> Response {
     match registry.registration_at_scope(scope, name, Utc::now()) {
         None => not_found(),
-        Some(existing) => match validated_upstream_url(name, &req.url, &req.headers) {
-            Err(reason) => invalid_request(&reason),
-            Ok(url) => match registry
-                .register_scoped_detailed(updated_registration(existing, url, req))
-                .await
-            {
-                RegisterOutcome::Registered => StatusCode::NO_CONTENT.into_response(),
-                RegisterOutcome::Invalid => invalid_request("invalid mcp registration"),
-                RegisterOutcome::StoreUnavailable => store_unavailable(),
-            },
-        },
+        // Validation runs over the **effective** row — the one about to be
+        // written, carried-forward `headers` included — rather than over
+        // the request body, because an absent `headers` means "keep" and it
+        // is what gets stored that has to be valid. Re-validating a value
+        // this surface already validated on the way in costs nothing and
+        // refuses to carry forward one that some other writer left
+        // malformed.
+        Some(existing) => {
+            let candidate = updated_registration(existing, req);
+            match validated_upstream_url(name, &candidate.url, &candidate.headers) {
+                Err(reason) => invalid_request(&reason),
+                Ok(url) => match registry
+                    .register_scoped_detailed(ScopedRegistration { url, ..candidate })
+                    .await
+                {
+                    RegisterOutcome::Registered => StatusCode::NO_CONTENT.into_response(),
+                    RegisterOutcome::Invalid => invalid_request("invalid mcp registration"),
+                    RegisterOutcome::StoreUnavailable => store_unavailable(),
+                },
+            }
+        }
     }
 }
 
@@ -581,22 +695,24 @@ fn requested_visibility(enabled: Option<bool>, current: Visibility) -> Visibilit
     }
 }
 
-/// `existing` with the update's `url`/`policy`/`headers` substituted and
-/// everything else — scope, name, `source`, `expires_at`, and the
-/// visibility [`requested_visibility`] settles — carried forward.
+/// `existing` with the update's `url` substituted, its `policy`/`headers`
+/// substituted **only where the body supplied them** (see
+/// [`UpdateRequest`]), and everything else — scope, name, `source`,
+/// `expires_at`, and the visibility [`requested_visibility`] settles —
+/// carried forward.
+///
+/// The `url` here is the one straight off the wire;
+/// [`update_in_scope`] replaces it with `validate_upstream_url`'s canonical
+/// form before the row is written, having validated this whole value.
 ///
 /// `policy` is left unnormalized for the same reason
 /// [`scoped_registration`] leaves it so: `register_scoped` runs
 /// `normalize_policy` itself.
-fn updated_registration(
-    existing: ScopedRegistration,
-    url: String,
-    req: UpdateRequest,
-) -> ScopedRegistration {
+fn updated_registration(existing: ScopedRegistration, req: UpdateRequest) -> ScopedRegistration {
     ScopedRegistration {
-        url,
-        policy: req.policy,
-        headers: req.headers,
+        url: req.url,
+        policy: req.policy.unwrap_or(existing.policy),
+        headers: req.headers.unwrap_or(existing.headers),
         visibility: requested_visibility(req.enabled, existing.visibility),
         ..existing
     }
@@ -728,17 +844,54 @@ fn found(name: &str, resolved: &ResolvedRegistration, caller_scope: &McpScope) -
             "name": name,
             "url": upstream.url,
             "policy": upstream.policy,
-            "source": match upstream.source {
-                RegistrationSource::Runtime => "runtime",
-                RegistrationSource::Declarative => "declarative",
-            },
+            "source": source_json(&upstream.source),
             "inherited": false,
+            // Always `true` on this path: resolution returns live rows only,
+            // and a masking row terminates the walk with `None`. Reported
+            // explicitly all the same, so that a client can read one field
+            // for the answer rather than inferring "enabled" from the
+            // absence of the paused body's own field — see [`paused`].
+            "enabled": true,
         })),
         false => Json(json!({
             "name": name,
             "inherited": true,
         })),
     }
+    .into_response()
+}
+
+fn source_json(source: &RegistrationSource) -> &'static str {
+    match source {
+        RegistrationSource::Runtime => "runtime",
+        RegistrationSource::Declarative => "declarative",
+    }
+}
+
+/// The `200` body for a row the caller has **paused** at its own scope,
+/// which resolution cannot see — see [`get_mcp_server`] for why this second
+/// lookup exists at all.
+///
+/// Identical in shape to [`found`]'s own-row body, with `enabled: false`,
+/// because it *is* the caller's own row and the same disclosure rule
+/// applies: the `url` and `policy` are the tenant's own, and showing them
+/// is what makes a paused server something a customer can inspect and
+/// un-pause rather than a state it can only write. `headers` is omitted
+/// here exactly as it is everywhere else on this surface — the credential a
+/// pause retains is retained for the *upstream*, never for a reader.
+///
+/// `inherited: false` is not merely copied: [`paused_at_own_scope`] has
+/// already established the row is owned by the caller's own tenant, so
+/// nothing is being withheld.
+fn paused(name: &str, row: &ScopedRegistration) -> Response {
+    Json(json!({
+        "name": name,
+        "url": row.url,
+        "policy": row.policy,
+        "source": source_json(&row.source),
+        "inherited": false,
+        "enabled": false,
+    }))
     .into_response()
 }
 
@@ -910,14 +1063,10 @@ mod tests {
         });
     }
 
-    /// An update carries the row's scope, name, `source` and `expires_at`
-    /// forward untouched, and replaces exactly the three fields it is
-    /// documented to replace. The expiry in particular: an update is not a
-    /// renewal, and a rotation must not change the row's lifetime.
-    #[test]
-    fn an_update_replaces_three_fields_and_carries_the_rest_of_the_row_forward() {
-        let expires_at = Utc::now() + chrono::Duration::seconds(600);
-        let existing = ScopedRegistration {
+    /// A row to update, with a value in every field so that nothing a test
+    /// asserts about carrying forward can pass by coincidence.
+    fn existing_row() -> ScopedRegistration {
+        ScopedRegistration {
             scope: McpScope::tenant("acme"),
             name: "crm".to_string(),
             url: "https://old.example.com/mcp".to_string(),
@@ -925,15 +1074,27 @@ mod tests {
             headers: HashMap::from([("authorization".to_string(), "Bearer old".to_string())]),
             visibility: Visibility::Disabled,
             source: RegistrationSource::Declarative,
-            expires_at: Some(expires_at),
-        };
+            expires_at: Some(Utc::now() + chrono::Duration::seconds(600)),
+        }
+    }
+
+    /// An update carries the row's scope, name, `source` and `expires_at`
+    /// forward untouched, and replaces what the body actually supplied. The
+    /// expiry in particular: an update is not a renewal, and a rotation must
+    /// not change the row's lifetime.
+    #[test]
+    fn an_update_replaces_what_the_body_supplies_and_carries_the_rest_of_the_row_forward() {
+        let existing = existing_row();
+        let expires_at = existing.expires_at;
         let updated = updated_registration(
             existing,
-            "https://new.example.com/mcp".to_string(),
             UpdateRequest {
                 url: "https://new.example.com/mcp".to_string(),
-                policy: Some("strict-tools".to_string()),
-                headers: HashMap::from([("authorization".to_string(), "Bearer new".to_string())]),
+                policy: Some(Some("strict-tools".to_string())),
+                headers: Some(HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer new".to_string(),
+                )])),
                 enabled: None,
             },
         );
@@ -949,10 +1110,75 @@ mod tests {
         assert_eq!(updated.visibility, Visibility::Disabled);
         assert_eq!(updated.source, RegistrationSource::Declarative);
         assert_eq!(
-            updated.expires_at,
-            Some(expires_at),
+            updated.expires_at, expires_at,
             "an update is not a renewal: the row's lease is carried forward, neither extended \
              nor cleared"
+        );
+    }
+
+    /// Absent keeps, explicit replaces — including explicitly emptying.
+    /// `headers` is write-only on this surface (`GET` never returns it), so
+    /// a replace semantic for an absent field would be unsatisfiable by any
+    /// caller: there is no body that preserves a value you may not read.
+    #[test]
+    fn an_absent_headers_or_policy_keeps_the_stored_one_and_an_explicit_one_replaces_it() {
+        let kept = updated_registration(
+            existing_row(),
+            UpdateRequest {
+                url: "https://new.example.com/mcp".to_string(),
+                policy: None,
+                headers: None,
+                enabled: None,
+            },
+        );
+        assert_eq!(
+            kept.headers.get("authorization").map(String::as_str),
+            Some("Bearer old"),
+            "an absent `headers` must keep the credential the row already holds"
+        );
+        assert_eq!(
+            kept.policy.as_deref(),
+            Some("lenient"),
+            "and an absent `policy` must not silently drop a governance policy"
+        );
+
+        let cleared = updated_registration(
+            existing_row(),
+            UpdateRequest {
+                url: "https://new.example.com/mcp".to_string(),
+                policy: Some(None),
+                headers: Some(HashMap::new()),
+                enabled: None,
+            },
+        );
+        assert!(
+            cleared.headers.is_empty(),
+            "an explicit empty map is how a caller clears the credential deliberately"
+        );
+        assert_eq!(cleared.policy, None, "and an explicit null clears a policy");
+    }
+
+    /// The deserializer's half of the same rule: a missing field and an
+    /// explicit `null` must stay distinguishable, which serde's own
+    /// `Option<Option<T>>` handling collapses.
+    #[test]
+    fn an_absent_field_and_an_explicit_null_deserialize_differently() {
+        let absent: UpdateRequest =
+            serde_json::from_value(json!({ "url": "https://crm.example.com/mcp" })).unwrap();
+        assert_eq!(absent.policy, None, "absent means keep");
+        assert_eq!(absent.headers, None, "absent means keep");
+
+        let explicit: UpdateRequest = serde_json::from_value(json!({
+            "url": "https://crm.example.com/mcp",
+            "policy": null,
+            "headers": {},
+        }))
+        .unwrap();
+        assert_eq!(explicit.policy, Some(None), "explicit null means clear");
+        assert_eq!(
+            explicit.headers,
+            Some(HashMap::new()),
+            "an explicit empty map means clear"
         );
     }
 
@@ -961,7 +1187,10 @@ mod tests {
         let req = UpdateRequest {
             url: "https://crm.example.com/mcp".to_string(),
             policy: None,
-            headers: HashMap::from([("authorization".to_string(), "Bearer hunter2".to_string())]),
+            headers: Some(HashMap::from([(
+                "authorization".to_string(),
+                "Bearer hunter2".to_string(),
+            )])),
             enabled: Some(false),
         };
         let dbg = format!("{req:?}");
