@@ -349,14 +349,33 @@ pub(crate) fn visibility_from_str(s: &str) -> Visibility {
 /// **Nothing here is hand-counted.** The membership test is
 /// `Visibility::is_expiry_exempt` itself, applied over `Visibility::ALL`,
 /// and the length is `Visibility::SWEEPABLE_COUNT`, derived from
-/// `EXPIRY_EXEMPT_COUNT` and that same array. A visibility that becomes
-/// masking therefore changes this array's type, which is a compile error at
-/// both backends' `let [..] =` destructuring and forces their `IN`
-/// placeholder lists to be corrected with it — rather than compiling on
-/// unchanged and sweeping the new state's rows out from under their parent
-/// scopes. The conformance suite's
-/// `delete_expired_removes_only_rows_past_now` is the runtime half of the
-/// same guarantee, asserted against every backend.
+/// `EXPIRY_EXEMPT_COUNT` and that same array.
+///
+/// **Which direction that gates, precisely** — because the allow-list
+/// inversion changed it, and the obvious reading is now the wrong one:
+///
+/// - A visibility that is or becomes **sweepable** is in this array, so it
+///   changes `SWEEPABLE_COUNT` and the array's type, which is a compile
+///   error at both backends' `let [..] =` destructuring and forces their
+///   `IN` placeholder lists to grow with it. Without that, a new live
+///   state's rows would never be swept and expired registrations would
+///   accumulate forever.
+/// - A visibility that is or becomes **masking** is *absent* from this
+///   array, changes `EXPIRY_EXEMPT_COUNT` only, and compiles here with **no
+///   change at all** — including none to the SQL. That is the allow-list
+///   working, not a hole in it: a value the sweep does not name is a value
+///   the sweep does not delete, so a new masking state is exempt the moment
+///   it exists, in every replica, including ones whose SQL predates it. The
+///   deny-list this replaced gated that case only by being unsafe for every
+///   value it had not been taught, which is the version-skew hazard
+///   described above.
+///
+/// So do not read the destructuring as a guard on *masking* states. It is a
+/// guard on sweepable ones, and masking states need none. See
+/// [`Visibility::ALL`]'s own doc, which says the same thing from the other
+/// side. The conformance suite's
+/// `delete_expired_removes_only_rows_past_now` is the runtime half,
+/// asserted against every backend.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 pub(crate) fn sweepable_visibilities() -> [&'static str; Visibility::SWEEPABLE_COUNT] {
     let mut sweepable = Visibility::ALL

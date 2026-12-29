@@ -656,11 +656,27 @@ impl McpRegistry {
     /// reason to drop it — doing so would let a restart (or a later
     /// replica's hydrate) see no row at all where the mask used to be and
     /// fall through to the parent scope, exactly what the mask exists to
-    /// prevent. For a `Disabled` row this filter is the primary guard
-    /// rather than a backstop: nothing clears `expires_at` when a
-    /// registration is paused, so a paused row with an elapsed TTL is
-    /// ordinary. `now` is sampled once up front so this method's own pass
-    /// over the result cannot race against itself.
+    /// prevent.
+    ///
+    /// **Why the exemption still earns its keep for a `Disabled` row, now
+    /// that the route which pauses one clears its `expires_at`.** The
+    /// tenant-facing `PUT /mcp/servers/{name}` writes every pause with
+    /// `expires_at: None` — the same thing
+    /// [`McpRegistry::deregister_scoped`] does for a tombstone, and for the
+    /// same reasons — so a paused row with an elapsed TTL is no longer the
+    /// ordinary shape this doc once called it. It remains a *reachable*
+    /// one, which is the whole point of keeping the filter:
+    ///
+    /// - rows paused by a build that predates that rule are still in
+    ///   durable stores, and nothing migrates them;
+    /// - [`McpRegistry::register_scoped`] takes a caller's
+    ///   `ScopedRegistration` verbatim, so any direct caller — a test, a
+    ///   future route, a third-party embedder — can still persist a
+    ///   `Disabled` row carrying a live or elapsed lease.
+    ///
+    /// A filter that trusted the writer instead would drop exactly those
+    /// masks at the next boot. `now` is sampled once up front so this
+    /// method's own pass over the result cannot race against itself.
     ///
     /// Returns `Ok(0)` without touching the store when `self` was built via
     /// [`McpRegistry::new`] (no store attached) — hydrating a storeless
@@ -2217,14 +2233,17 @@ mod tests {
     /// The `Disabled` check, like the `Shadowed` one, runs **before**
     /// `lookup_scope_level`'s expiry check.
     ///
-    /// A disabled row ordinarily keeps whatever `expires_at` the live
-    /// registration it paused carried — nothing clears it, unlike
-    /// `deregister_scoped`, which writes its tombstone with `expires_at:
-    /// None`. So a disabled row whose inherited TTL has elapsed is an
-    /// everyday shape, and if the expiry check ran first it would be lazily
-    /// pruned and the walk would fall straight through to the parent: a
-    /// paused server would quietly un-pause itself, pointed at someone else's
-    /// upstream, the moment its old clock ran out.
+    /// A disabled row carrying an elapsed `expires_at` is not what the
+    /// tenant-facing pause route produces any more — it clears the lease, as
+    /// `deregister_scoped` does for a tombstone — but it is still a row this
+    /// resolver can be handed: an older build wrote pauses with their
+    /// leases intact, and `register_scoped` takes any caller's
+    /// `ScopedRegistration` verbatim, as this test does. If the expiry check
+    /// ran first, such a row would be lazily pruned and the walk would fall
+    /// straight through to the parent: a paused server would quietly
+    /// un-pause itself, pointed at someone else's upstream, the moment its
+    /// old clock ran out. The ordering is what makes that unreachable
+    /// regardless of which writer produced the row.
     #[tokio::test]
     async fn a_disabled_row_with_a_past_expiry_still_blocks_inheritance() {
         let r = McpRegistry::new();

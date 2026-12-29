@@ -171,15 +171,20 @@ pub trait RegistrationStore: Send + Sync {
     /// be and fall through to a differently-credentialed parent scope —
     /// exactly what the mask exists to prevent.
     ///
-    /// For a tombstone this is belt and braces: every in-tree caller that
-    /// creates one (`synapse_mcp::registry::McpRegistry::deregister_scoped`)
-    /// already persists it with `expires_at: None`, so the exclusion is a
-    /// second, independent guard for a tombstone written by a caller or an
-    /// older build that did not. For a `Disabled` row it is the **primary**
-    /// guard: nothing clears `expires_at` when a registration is paused —
-    /// pausing keeps the rest of the row intact, which is its whole purpose
-    /// — so a disabled row carrying a real, already-elapsed TTL is an
-    /// ordinary shape rather than an exotic one.
+    /// For **both** masking states this is now belt and braces as far as
+    /// the in-tree writers go, and a backend must still not rely on that.
+    /// Every in-tree caller that creates a tombstone
+    /// (`synapse_mcp::registry::McpRegistry::deregister_scoped`) persists it
+    /// with `expires_at: None`, and the only in-tree writer of a
+    /// `Visibility::Disabled` row (the tenant-facing
+    /// `PUT /mcp/servers/{name}`) clears it for the same reasons. What keeps
+    /// the exclusion load-bearing rather than decorative is everything
+    /// those two do not cover: a row written by an **older build** before
+    /// either rule existed, and any **direct caller of this trait** —
+    /// `upsert` takes the `ScopedRegistration` it is given verbatim, so a
+    /// masking row carrying a live or already-elapsed TTL is a shape a
+    /// conforming backend must expect to be handed and must refuse to
+    /// sweep.
     ///
     /// Returns the number of rows removed.
     async fn delete_expired(&self, now: DateTime<Utc>) -> Result<u64, RegistrationStoreError>;

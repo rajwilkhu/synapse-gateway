@@ -591,11 +591,12 @@ pub async fn delete_expired_removes_only_rows_past_now(store: Arc<dyn Registrati
     // *stronger* here: a disabled row masks its parent scope exactly as a
     // tombstone does, so sweeping it would make a server the tenant
     // deliberately paused start resolving again — at the parent scope, with
-    // the parent's credentials. The expiry it carries is one it inherited
-    // from the live registration that was paused; unlike `deregister_scoped`,
-    // which clears `expires_at` when it writes a tombstone, pausing a row
-    // keeps the rest of it intact, so a real past expiry on a `Disabled` row
-    // is an ordinary shape, not an exotic one.
+    // the parent's credentials. The in-tree route that pauses a row now
+    // clears its `expires_at`, as `deregister_scoped` does for a tombstone,
+    // so this is not the shape a fresh pause produces — but `upsert` takes
+    // whatever a caller hands it, and older builds persisted pauses with
+    // their leases intact, so a conforming backend must expect a `Disabled`
+    // row with a real past expiry and must not sweep it.
     let mut expired_disabled = sample_registration(
         scope.clone(),
         "expired-disabled-server",

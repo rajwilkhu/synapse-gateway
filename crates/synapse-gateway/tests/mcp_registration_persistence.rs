@@ -384,13 +384,16 @@ async fn a_deregistered_tenant_tombstone_survives_a_restart_and_still_blocks_the
 ///
 /// A tombstone is *created* with `expires_at: None` by `deregister_scoped`,
 /// so the sweep and `hydrate`'s expiry filter are only ever a second line of
-/// defence for it. Nothing clears `expires_at` when a row is disabled —
-/// pausing keeps the rest of the registration intact, which is the point — so
-/// a disabled row with a real, elapsed TTL is an ordinary shape, and the
-/// exemptions in `delete_expired` and `hydrate` are the *only* thing standing
-/// between it and a parent scope's differently-credentialed row of the same
-/// name. The sequence below is the one that would expose it: disable a TTL'd
-/// tenant row, sweep long after that TTL, restart, hydrate.
+/// defence for it. The tenant-facing pause route now clears `expires_at`
+/// too, so a disabled row with an elapsed TTL is no longer what a fresh
+/// pause writes — but it is still what an **older build** persisted and what
+/// any direct `register_scoped`/`upsert` caller can persist today, and for
+/// such a row the exemptions in `delete_expired` and `hydrate` are the
+/// *only* thing standing between it and a parent scope's
+/// differently-credentialed row of the same name. The sequence below is the
+/// one that would expose it, and it seeds the row the way those writers do:
+/// a TTL'd disabled tenant row, a sweep long after that TTL, a restart, a
+/// hydrate.
 #[tokio::test]
 async fn a_disabled_registration_survives_a_restart_and_still_blocks_the_parent() {
     let dir = tempfile::tempdir().unwrap();
@@ -657,10 +660,13 @@ async fn a_row_whose_visibility_does_not_parse_still_masks_its_parent_scope() {
 /// (`visibility NOT IN ('shadowed','disabled')`) an unknown value was not
 /// among the values excluded, so the sweep deleted it — the same un-masking
 /// the decode guard exists to prevent, reached through `delete_expired`
-/// instead of through hydration, and reachable because nothing clears
-/// `expires_at` when a registration is paused. An allow-list of *sweepable*
-/// states (`visibility IN ('visible')`) is what makes the unknown case fall
-/// on the safe side: it is not among the values permitted, so it stays.
+/// instead of through hydration, and reachable for any masking row that
+/// carries a lease at all — one an older build paused, or any direct
+/// `upsert` caller wrote, since the route that pauses a row clears its
+/// `expires_at` but the store accepts whatever it is handed. An allow-list
+/// of *sweepable* states (`visibility IN ('visible')`) is what makes the
+/// unknown case fall on the safe side: it is not among the values
+/// permitted, so it stays.
 #[tokio::test]
 async fn a_row_whose_visibility_does_not_parse_survives_the_expiry_sweep() {
     let dir = tempfile::tempdir().unwrap();
@@ -678,9 +684,10 @@ async fn a_row_whose_visibility_does_not_parse_survives_the_expiry_sweep() {
             ))
             .await
             .unwrap();
-        // Paused, carrying the expiry the live registration it paused had:
-        // nothing clears `expires_at` on a pause, so an elapsed one is the
-        // ordinary shape, not an exotic one.
+        // Paused with the lease the live registration carried — written
+        // straight through `upsert`, the way an older build's pause route
+        // did and any direct caller still can, since the store takes a
+        // `ScopedRegistration` verbatim.
         store
             .upsert(&ScopedRegistration {
                 visibility: Visibility::Disabled,
