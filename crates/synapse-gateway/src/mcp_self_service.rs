@@ -1290,8 +1290,7 @@ fn updated_registration(existing: ScopedRegistration, req: UpdateRequest) -> Sco
 /// `registration_at_scope` and so answers `404` long before this. Refusing
 /// is the honest answer: the lease elapsed while the server was not
 /// serving, no value in the body can change that, and writing it anyway is
-/// the
-/// re-pointing failure [`updated_registration`]'s doc describes.
+/// the re-pointing failure [`updated_registration`]'s doc describes.
 /// `is_registration_expired` is `synapse_mcp`'s own boundary rather than a
 /// second `now >= expires_at` written here, so this cannot drift from what
 /// the resolver will conclude about the same row.

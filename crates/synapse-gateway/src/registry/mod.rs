@@ -709,8 +709,18 @@ pub(crate) struct DecodedColumns {
 }
 
 /// Decode every fallible column of one row under [`retain_if_masking`]'s
-/// rule — the function both backends call, and the reason neither builds a
-/// `ScopedRegistration` with a `?` in its struct literal any more.
+/// rule — the function both backends call, and the reason no column whose
+/// *decode* can fail per-row is `?`-ed inside a `ScopedRegistration` struct
+/// literal any more.
+///
+/// Be exact about the claim: `name`, `url` and `policy` are still
+/// `row.try_get(..)?` inside both literals. Those are driver-level
+/// extractions against `NOT NULL` `TEXT` columns — they can only fail
+/// table-wide (a schema or connection fault), in which case the three
+/// `try_get`s above the literal have already failed, so no masking row
+/// reaches the literal and survives to be dropped by one. The class this
+/// removes is the *value-decode* one, where a column's content is
+/// per-row-undecodable and the row's visibility is the thing at stake.
 ///
 /// **That literal is what this exists to remove.** Rust evaluates
 /// struct-literal fields in source order, so `headers`'s retain-or-refuse
@@ -738,14 +748,28 @@ pub(crate) struct DecodedColumns {
 ///   build would plausibly extend (an `Imported` or `Migrated` source for a
 ///   marketplace cutover), and before this every older replica over that
 ///   store dropped every row carrying it, masks included.
-/// - `expires_at` → `None`. A masking row's lease has no consumer at all:
-///   `lookup_scope_level` checks `masks_parent_scope()` *before* expiry and
-///   [`Visibility::is_expiry_exempt`] keeps the sweep off it, so there is
-///   no observable difference between the lease this build cannot read and
-///   none. (`to_text`'s clamp means no in-tree writer produces an
-///   unparseable value, so this arm is the least likely of the three — it
-///   is closed here because the series has to end somewhere, and the cost
-///   of closing it is one fallback.)
+/// - `expires_at` → `None`. A masking row's lease has no consumer **while
+///   the row masks**: `lookup_scope_level` checks `masks_parent_scope()`
+///   *before* expiry and [`Visibility::is_expiry_exempt`] keeps the sweep
+///   off it, so nothing the mask depends on reads this field. **It is not
+///   unobservable, and the claim that it is was wrong.** A resume is the
+///   one path that reads it: `mcp_self_service`'s `serves_or_masks`
+///   inspects the candidate row's `expires_at`, so a pause whose lease this
+///   build could not read answers `204` where a readable, elapsed one
+///   answers `409`. The substitution is still the right trade — a
+///   resumable pause beats a dropped mask — but it is a changed answer, not
+///   an invisible one.
+///
+///   It carries `headers`' sibling clobber too, and for the same reason: a
+///   `PUT` or `DELETE` persists the substituted `None`, destroying the
+///   stored lease exactly as it destroys the ciphertext (see
+///   [`retain_if_masking`] and [`headers_from_column`]). Restore the
+///   writing build, or the key, *before* any further write to such a row.
+///
+///   (`to_text`'s clamp means no in-tree writer produces an unparseable
+///   value, so this arm is the least likely of the three — it is closed
+///   here because the series has to end somewhere, and the cost of closing
+///   it is one fallback.)
 ///
 /// A non-masking row still fails exactly as it did before, column for
 /// column; what changed is only what happens to a row whose visibility is

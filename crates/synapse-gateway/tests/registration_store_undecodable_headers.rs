@@ -21,6 +21,13 @@
 //! Each masking case also asserts the substitute the store reads back, so
 //! none of them can pass by the column having decoded after all.
 //!
+//! **The filename says `headers` and this binary covers three columns.**
+//! `headers` was the column the rule was written for and the name predates
+//! the generalisation; the file was not renamed because `axonal.toml`'s
+//! targets are keyed on features rather than filenames, so a rename is
+//! churn with no change in coverage. Read the name as the rule's origin,
+//! not its scope.
+//!
 //! **No environment is mutated here, deliberately.** A `v1:` column with
 //! `SYNAPSE_REGISTRY_ENCRYPTION_KEY` unset is exactly the state key loss or
 //! rotation produces, and it is the state this binary wants, so the
