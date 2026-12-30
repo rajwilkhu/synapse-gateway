@@ -1185,6 +1185,29 @@ async fn update_in_scope(
         // BEFORE any further write" is the whole mitigation. Do not weaken
         // the retention rule instead — retention is correct, and resolution
         // never reads a masking row's headers.
+        //
+        // **The marker-free alternative, and why it is worse rather than
+        // merely insufficient.** Two independent readers of this gap have
+        // reached for the same idea: skip the marker and smuggle a sentinel
+        // entry into the substituted header map, so the row carries its own
+        // "could not be decoded" flag with no new field anywhere. Do not.
+        // `McpRegistry::deregister_scoped` copies `entry.upstream.headers`
+        // into the tombstone it builds and upserts that, so the sentinel is
+        // *persisted*, and persisted readable: in the clear with the key
+        // unset, and under the current key if one was rotated in. (A `PUT`
+        // writes the same map by the same route.) One `DELETE` therefore
+        // converts a row
+        // whose credential was unreadable-but-recoverable into one holding
+        // permanently readable garbage, and the next reader of that column
+        // has no way to tell the sentinel from a header a tenant chose. That
+        // is a worse outcome than the gap, reached by a plausible fix, which
+        // is why it is written down next to the gap rather than left to be
+        // re-derived. The marker has to live outside the header map, on a
+        // field that reading populates and writing never persists.
+        //
+        // (The weaker objection — that a resumed row would dial upstream
+        // carrying a junk header — is true but secondary: it is one bad
+        // request, where the above is irreversible data corruption.)
         Some(existing) => {
             let candidate = updated_registration(existing, req);
             match validated_upstream_url(name, &candidate.url, &candidate.headers) {
