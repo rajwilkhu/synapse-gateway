@@ -419,7 +419,7 @@ pub fn apps_with_auth(
 /// Like [`apps_with_auth`], mounting governed A2A discovery + proxy routes,
 /// governed MCP catalog (`GET /mcp/servers`) + `/mcp/{server}` routes, the
 /// tenant-facing self-service registration routes (`POST /mcp/servers`,
-/// `GET`/`DELETE /mcp/servers/{name}` — see [`crate::mcp_self_service`]), and
+/// `GET`/`PUT`/`DELETE /mcp/servers/{name}` — see [`crate::mcp_self_service`]), and
 /// both `/internal/a2a/agents` and `/internal/mcp/servers` admin routes.
 pub fn apps_with_registries(
     gateway: Arc<Gateway>,

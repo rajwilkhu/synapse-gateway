@@ -84,6 +84,20 @@ pub trait RegistrationStore: Send + Sync {
     /// header validation (and the exemption for a `Visibility::Shadowed`
     /// tombstone, whose `url`/`headers` are deliberately unvalidated and
     /// possibly empty) is the registry's concern, not this trait's.
+    ///
+    /// A backend must store `reg.url`/`reg.policy`/`reg.headers` for a
+    /// [`Visibility::Disabled`] row exactly as it does for a `Visible` one.
+    /// A disabled row is a paused registration, not a tombstone: it is
+    /// returned to `Visible` by a later `upsert`, and the credential it
+    /// carries is what makes that possible without the caller re-supplying
+    /// a key. Blanking those fields for any non-`Visible` row — the natural
+    /// generalisation from how a tombstone is stored — loses the customer's
+    /// credential.
+    ///
+    /// `upsert` is also how a disabled row is re-enabled: there is no
+    /// separate visibility-flip operation on this trait, and none is
+    /// needed, since an upsert of the same `(scope, name)` hot-swaps the
+    /// row's content.
     async fn upsert(&self, reg: &ScopedRegistration) -> Result<(), RegistrationStoreError>;
 
     /// Fetch the row at exactly `(scope, name)`, or `None` if no row
@@ -93,7 +107,9 @@ pub trait RegistrationStore: Send + Sync {
     /// one: `get` on a tombstoned `(scope, name)` returns
     /// `Some(registration)` with `visibility == Visibility::Shadowed`,
     /// distinct from the `None` a truly unregistered `(scope, name)`
-    /// returns.
+    /// returns. The same holds for a [`Visibility::Disabled`] row, which
+    /// additionally comes back with the `url`/`policy`/`headers` it was
+    /// paused with — reading those back is how a caller re-enables it.
     async fn get(
         &self,
         scope: &McpScope,
@@ -143,20 +159,32 @@ pub trait RegistrationStore: Send + Sync {
     /// `t <= now`. A row with `expires_at: None` never expires and is
     /// never touched by this method.
     ///
-    /// **A `Visibility::Shadowed` row is never deleted by this method,
-    /// regardless of its `expires_at`.** A tombstone is never read back out
-    /// by resolution — only its presence (not its content or expiry)
-    /// matters to a caller walking a scope's ancestor chain — so an expired
-    /// tombstone is not "cleanup due," the way an expired `Visible` row is.
-    /// Deleting one anyway would let a restart, or a later replica's
-    /// hydrate, see no row at all where the tombstone used to be and fall
-    /// through to a differently-credentialed parent scope — exactly what a
-    /// tombstone exists to prevent. Every in-tree caller that creates a
-    /// tombstone (`synapse_mcp::registry::McpRegistry::deregister_scoped`)
-    /// already persists it with `expires_at: None`, so this exclusion is a
-    /// second, independent guard against the same failure mode — belt and
-    /// braces for a tombstone written by a caller or an older build that
-    /// did not.
+    /// **A row whose `visibility` masks its parent scope — a
+    /// `Visibility::Shadowed` tombstone or a `Visibility::Disabled` pause,
+    /// exactly the set [`Visibility::is_expiry_exempt`] names — is never
+    /// deleted by this method, regardless of its `expires_at`.** A masking
+    /// row is never read back out by resolution — only its presence (not
+    /// its content or expiry) matters to a caller walking a scope's
+    /// ancestor chain — so an expired one is not "cleanup due," the way an
+    /// expired `Visible` row is. Deleting one anyway would let a restart, or
+    /// a later replica's hydrate, see no row at all where the mask used to
+    /// be and fall through to a differently-credentialed parent scope —
+    /// exactly what the mask exists to prevent.
+    ///
+    /// For **both** masking states this is now belt and braces as far as
+    /// the in-tree writers go, and a backend must still not rely on that.
+    /// Every in-tree caller that creates a tombstone
+    /// (`synapse_mcp::registry::McpRegistry::deregister_scoped`) persists it
+    /// with `expires_at: None`, and the only in-tree writer of a
+    /// `Visibility::Disabled` row (the tenant-facing
+    /// `PUT /mcp/servers/{name}`) clears it for the same reasons. What keeps
+    /// the exclusion load-bearing rather than decorative is everything
+    /// those two do not cover: a row written by an **older build** before
+    /// either rule existed, and any **direct caller of this trait** —
+    /// `upsert` takes the `ScopedRegistration` it is given verbatim, so a
+    /// masking row carrying a live or already-elapsed TTL is a shape a
+    /// conforming backend must expect to be handed and must refuse to
+    /// sweep.
     ///
     /// Returns the number of rows removed.
     async fn delete_expired(&self, now: DateTime<Utc>) -> Result<u64, RegistrationStoreError>;
@@ -169,22 +197,33 @@ pub trait RegistrationStore: Send + Sync {
     /// every persisted row back into memory at boot, across every tenant
     /// and workspace a fresh process — or a second replica — has never
     /// seen before, not just a scope a caller already knows to ask about.
+    /// `McpRegistry::resync` then re-reads it, periodically, for the same
+    /// reason applied to a *running* replica: a registration made
+    /// elsewhere is at a scope this process has no reason to ask about by
+    /// name. A backend may therefore be called here repeatedly for the
+    /// life of the process, not once at startup.
     ///
     /// Ordering is unspecified beyond being stable for a given backend
     /// (the in-tree backends sort ascending by `(tenant, workspace,
-    /// name)`). There is no keyset cursor: hydration reads the whole table
-    /// once at boot rather than paging through it the way an
+    /// name)`). There is no keyset cursor: both callers read the whole
+    /// table in one call rather than paging through it the way an
     /// admin-facing listing (`list_for_scope`) must.
     ///
     /// **A backend may cap how many rows it returns, and may omit a row it
-    /// could not decode — neither is an error.** Both exist because this is
-    /// the *boot* path and its input is tenant-driven:
+    /// could not decode — neither is an error.** Both exist because this
+    /// read is on the *boot* path and its input is tenant-driven:
     ///
     /// - A cap bounds what one tenant's unbounded `POST`/`DELETE` history
     ///   (self-service registration is not rate-limited or capped per
     ///   scope, and every `DELETE` leaves a permanent tombstone) can make
-    ///   every replica allocate at startup. The in-tree backends cap at
-    ///   50_000 rows and warn when they hit it.
+    ///   every replica allocate at startup — and, with a periodic re-sync
+    ///   configured, on every tick thereafter. The in-tree backends cap at
+    ///   50_000 rows and warn when they hit it; a caller should surface that
+    ///   truncation more loudly than a log line, since a replica missing
+    ///   some registrations otherwise looks healthy (`synapse-gateway`
+    ///   records `synapse_registry_list_all_truncated_total`, counting the
+    ///   read at boot as well as each re-sync's, since the boot read is the
+    ///   only one when no re-sync is configured).
     /// - An undecodable row is logged (naming its tenant, workspace and
     ///   name) and skipped rather than returned as `Err`, because an `Err`
     ///   here stops a replica booting at all: a process that starts having

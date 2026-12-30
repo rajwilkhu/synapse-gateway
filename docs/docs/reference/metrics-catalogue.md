@@ -103,6 +103,8 @@ See [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
 | `synapse_mcp_requests_total` | Counter | requests | `server`, `tool`, `outcome` |
 | `synapse_mcp_request_duration_seconds` | Histogram | seconds | `server`, `tool` |
 | `synapse_registry_expiry_sweep_total` | Counter | sweeps | `outcome` |
+| `synapse_registry_resync_total` | Counter | re-syncs | `outcome` |
+| `synapse_registry_list_all_truncated_total` | Counter | reads | — |
 
 - `server` is the MCP server name from `/mcp/{server}`, and `tool` is the MCP tool name on
   `tools/call` or `"_list"` on `tools/list`.
@@ -115,9 +117,21 @@ See [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
   [MCP registration store](../configuration/environment-variables.md#mcp-registration-store)
   (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`); `outcome` is `ok` or `error`. Emitted only when
   `SYNAPSE_REGISTRY_BACKEND` attaches a store. It carries no `server` or `tool` label: a sweep is
-  fleet-wide and not tied to any one request. The three self-service registration routes
-  (`POST /mcp/servers`, `GET`/`DELETE /mcp/servers/{name}`) emit **no** metrics at all — see the
+  fleet-wide and not tied to any one request. The four self-service registration routes
+  (`POST /mcp/servers`, `GET`/`PUT`/`DELETE /mcp/servers/{name}`) emit **no** metrics at all — see the
   [MCP roadmap](../synapse-family/mcp/roadmap.md).
+- `synapse_registry_resync_total` counts background re-reads of that same store
+  (`SYNAPSE_REGISTRY_RESYNC_SECS`), which is what makes a registration written on one replica
+  visible on the others without restarting them; `outcome` is `ok` or `error`, exactly one per
+  tick, so the labels sum to the number of ticks. Emitted only when that variable is set to a
+  non-zero interval *and* a store is attached.
+- `synapse_registry_list_all_truncated_total` counts unscoped reads of that store which hit the
+  50,000-row cap and therefore left registrations unloaded. Unlabelled, and **not** a re-sync
+  outcome: the read the gateway performs while hydrating at boot is counted too, which is the only
+  report when `SYNAPSE_REGISTRY_RESYNC_SECS` is unset and that boot read is the sole `list_all` the
+  process performs. Any non-zero value means this replica is serving a partial registry and some
+  scopes resolve at an ancestor or not at all; it is a condition that persists until the table
+  shrinks or the cap is raised, so alert on the value, not on a rate.
 
 See [synapse-mcp](../synapse-family/mcp/overview.md) and
 [HTTP API](./http-api.md#mcp-tool-gateway).

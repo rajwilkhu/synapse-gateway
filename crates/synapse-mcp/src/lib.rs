@@ -57,8 +57,9 @@ pub mod seed;
 pub use admin::mcp_admin_router;
 pub use gateway::{mcp_gateway_router, GatewayMetrics, IdentityHeaderRule, McpGatewayConfig};
 pub use registry::{
-    is_valid_server_name, validate_outbound_headers, validate_upstream_url, DeregisterOutcome,
-    McpRegistration, McpRegistry, RegisterOutcome, RegisteredUpstream, ResolvedRegistration,
+    is_registration_expired, is_valid_server_name, validate_outbound_headers,
+    validate_upstream_url, DeregisterOutcome, McpRegistration, McpRegistry, RegisterOutcome,
+    RegisteredUpstream, ResolvedRegistration,
 };
 pub use seed::{
     build_seed_registrations, expand_headers_with_env, parse_seed_toml, parse_seed_toml_with_env,

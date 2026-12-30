@@ -40,13 +40,33 @@ command = "cargo clippy -p synapse-gateway --features 'server tasks-sqlite' --te
 [projects."crates/synapse-gateway".targets.test-tasks-sqlite]
 command = "cargo test -p synapse-gateway --features 'server tasks-sqlite'"
 
-# The durable MCP registration-store backend (Task 5) is feature-gated (registrations-sqlite)
-# and in neither `default` nor `server` — the same gap tasks-sqlite's targets above close for
-# the A2A task store. registrations-sqlite's integration suite needs no external service
+# The durable MCP registration-store backend (Task 5) is feature-gated (registrations-sqlite).
+# These targets were added when it was in neither `default` nor `server`, closing the same gap
+# tasks-sqlite's targets above close for the A2A task store. It has since been promoted into
+# `default` (see the comment on `[features]` in crates/synapse-gateway/Cargo.toml), so the plain
+# `test` and `lint` targets now cover it too and these are belt-and-braces rather than the only
+# coverage — which is also what the at-rest-encryption note below relies on.
+# registrations-sqlite's integration suite needs no external service
 # (SqliteRegistrationStore::connect("sqlite::memory:") is self-contained, like
 # SqliteTaskStore's), so its target actually runs the tests, including the
 # EXPLAIN-QUERY-PLAN case proving list_for_scope's query is an index range scan,
 # not a table scan.
+#
+# No target was added for at-rest header encryption, and none is needed. `aes-gcm` is
+# reachable only through the two registrations-* features, which already have the
+# lint/test/build targets here, and both of that work's test binaries are gated on
+# `registrations-sqlite` (one of them additionally on `server`), so this target and the
+# default `test` target both run them — `registrations-sqlite` being default-on:
+#   - tests/registration_store_header_encryption.rs sets SYNAPSE_REGISTRY_ENCRYPTION_KEY
+#     and reads the stored column back with raw SQL;
+#   - tests/registration_store_undecodable_headers.rs deliberately sets nothing, and
+#     pins what hydration does with a row one of whose columns this process cannot
+#     decode — a key it lacks for `headers`, or a `source`/`expires_at` value a newer
+#     build wrote (a masking row keeps its mask, a visible one is skipped).
+# Nothing about it is a new cargo feature: the key is runtime configuration, so there is
+# no off-by-default code path left unexercised. The conformance case the first binary
+# also runs (`a_header_map_with_awkward_names_and_values_round_trips`) is covered by
+# test-conformance below as well.
 [projects."crates/synapse-gateway".targets.lint-registrations-sqlite]
 command = "cargo clippy -p synapse-gateway --features 'server registrations-sqlite' --tests -- -D warnings"
 

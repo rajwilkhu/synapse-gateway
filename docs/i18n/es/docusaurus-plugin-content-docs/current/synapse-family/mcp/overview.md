@@ -25,10 +25,13 @@ MCP funciona en dos modos de despliegue dentro de Synapse:
      `16 MiB`) en `SYNAPSE_ADDR` detrás de `GatewayAuth` (`SPIFFE mTLS`, `STS RFC 8693` +
      `DPoP RFC 9449`, o JWTs `OIDC`).
    - Permite que un tenant registre sus propios upstreams en ese mismo listener mediante
-     `POST /mcp/servers`, `GET /mcp/servers/{name}` y `DELETE /mcp/servers/{name}`, cada uno
+     `POST /mcp/servers`, `GET /mcp/servers/{name}`, `PUT /mcp/servers/{name}` y
+     `DELETE /mcp/servers/{name}`, cada uno
      propiedad del alcance verificado de tenant o workspace del cliente y resuelto del más
-     específico al menos específico (workspace → tenant → flota). Las filas de toda la flota las
-     sigue sembrando el operador. Consulta
+     específico al menos específico (workspace → tenant → flota). `PUT` es la ruta de rotación de
+     credenciales y la única que puede pausar un servidor: unos `headers` ausentes conservan la
+     credencial almacenada, así que rotar nunca significa destruir y volver a crear. Las filas de
+     toda la flota las sigue sembrando el operador. Consulta
      [Registro](registration.md#self-service-registration).
    - Vincula cada `Mcp-Session-Id` a `(server, principal)` en una tabla LRU acotada de 1024
      sesiones y mantiene un pool LRU multitenant concurrente de 256 clientes `rmcp` upstream que

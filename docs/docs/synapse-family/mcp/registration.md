@@ -53,7 +53,7 @@ process environment at startup:
 
 ## Tenant-scoped self-service registration {#self-service-registration}
 
-Besides the operator-only admin API below, `synapse-gateway` mounts three tenant-facing routes on
+Besides the operator-only admin API below, `synapse-gateway` mounts four tenant-facing routes on
 `SYNAPSE_ADDR` behind `GatewayAuth`, so a tenant can register its own upstream MCP servers without
 an operator editing `config/mcp.toml`:
 
@@ -61,6 +61,7 @@ an operator editing `config/mcp.toml`:
 |---|---|
 | `POST /mcp/servers` | Register (or hot-swap) an upstream at the caller's own scope. |
 | `GET /mcp/servers/{name}` | Read one registration back. |
+| `PUT /mcp/servers/{name}` | Update a registration the caller's own scope owns — rotate its credential, or pause and resume it. |
 | `DELETE /mcp/servers/{name}` | Tombstone a registration the caller's own scope owns. |
 
 There is **no new list route**. `GET /mcp/servers` is the pre-existing governed catalog, and it is
@@ -144,6 +145,61 @@ answer whether or not the server exists anywhere in or out of its scope.
 `404` body for "RBAC denies you this server" as for "no such server". Existence is never revealed to
 a caller who is not allowed the server.
 
+### Granting RBAC on self-service servers {#rbac-on-self-service-servers}
+
+This is configuration rather than code, and it is the one place a reader will otherwise conclude
+self-service registration is broken.
+
+[RBAC](../../configuration/access-policy.md) is **default-deny** when the policy is enforcing
+(`SYNAPSE_ACCESS_POLICY_MODE=required`, or `optional` with the file present): `allows_mcp_server`
+starts from "denied" and only a matching `effect = "allow"` rule flips it. A customer-registered
+server therefore resolves through the scope chain and is still denied by both gates — the catalog
+omits it and `/mcp/{name}` answers `-32003` — until a rule names it.
+
+Customer server names are arbitrary and created at runtime, so **no startup policy can enumerate
+them**. Both `server` and `tools` are wildcard globs, so the grant an operator writes is a `*`
+scoped to that tenant's principal:
+
+```toml title="config/access_policy.toml"
+# Let every caller attributed to `acme` use the servers `acme` registers for itself.
+# `server = "*"` is what makes a name created at runtime grantable at all.
+[[rules]]
+name = "acme-self-service-mcp"
+effect = "allow"
+tenants = ["acme"]
+mcp = [
+  { server = "*", tools = ["*"] },
+]
+
+# Deny still wins, and it composes per-tool: destructive tools stay blocked on
+# every server, self-service ones included, without naming any of them.
+[[rules]]
+name = "block-destructive-tools-everywhere"
+effect = "deny"
+mcp = [
+  { server = "*", tools = ["delete_*", "drop_*", "destroy_*"] },
+]
+```
+
+With those two rules, `acme`'s own `crm` is discoverable and callable, `crm`'s `delete_record` is
+refused on `tools/call` and hidden from `tools/list`, and a caller attributed to any other tenant
+matches neither rule and is denied outright.
+
+Note the asymmetry between the two gates, because it is easy to misread: a `deny` rule removes a
+server from **discovery** only when it blocks *all* that server's tools (`tools = ["*"]`). The
+narrower deny above leaves the server discoverable and blocks the matching tools individually, which
+is what you want — an agent sees the server and the tools it may actually call.
+
+:::warning[A wildcard allow is only as scoped as the tenant it names]
+
+`tenants = ["acme"]` matches the tenant the gateway **resolved** for the request, and under the
+default `SYNAPSE_AUTH_MODE=disabled` that is `x-synapse-tenant` read straight off the wire. A rule
+scoped to a tenant principal is then scoped to a *caller-asserted* identity, and `server = "*"` is a
+broad grant to assert into. Pair this pattern with `SYNAPSE_AUTH_MODE=strict` and a tenant-bearing
+token, as the [scope caveat](#scopes-and-resolution) above says.
+
+:::
+
 ### `POST /mcp/servers` {#post-mcpservers}
 
 ```bash
@@ -152,7 +208,7 @@ curl -s -X POST https://gateway.internal/mcp/servers \
   -H 'x-synapse-tenant: acme' \
   -d '{
     "name": "crm",
-    "url": "https://crm.acme.internal/mcp",
+    "url": "https://crm.acme.example.com/mcp",
     "ttl_seconds": 3600,
     "policy": "strict-tools",
     "headers": { "Authorization": "Bearer acme-crm-token" }
@@ -160,8 +216,9 @@ curl -s -X POST https://gateway.internal/mcp/servers \
 ```
 
 The body takes the same fields as `POST /internal/mcp/servers` (`name`, `url`, `ttl_seconds`,
-`policy`, `headers`), checked by the same validators, and `headers` are likewise stored verbatim
-without `${ENV_VAR}` expansion. There is **no** `tenant`, `workspace`, or `scope` field: the owning
+`policy`, `headers`), checked by the same validators **plus a tenant-facing URL policy the operator
+routes do not apply** (see [below](#tenant-facing-url-policy)), and `headers` are likewise stored
+verbatim without `${ENV_VAR}` expansion. There is **no** `tenant`, `workspace`, or `scope` field: the owning
 scope comes only from the caller's resolved identity (see the
 [auth-mode caveat](#scopes-and-resolution) above for what "resolved" is worth in each mode), and a
 body claiming another tenant's scope is not merely ignored — the field does not exist to
@@ -170,9 +227,15 @@ deserialize.
 | Status | When |
 |---|---|
 | `201 Created` | Registered. The body echoes `name`, the canonicalized `url`, and the `scope` it was written at (`{"tenant": …, "workspace": …}`). |
-| `400 Bad Request` | `name`, `url`, or `headers` fail validation, or `name` is the reserved name `servers`. |
+| `400 Bad Request` | `name`, `url`, or `headers` fail validation, `name` is the reserved name `servers`, or the body is not valid JSON. |
 | `403 Forbidden` | The caller resolved at fleet scope, i.e. has no tenant (see [below](#fleet-rows-are-operator-seeded)). |
+| `413 Payload Too Large` | The body exceeded the 2 MB limit axum buffers on this router. |
+| `415 Unsupported Media Type` | The request did not declare `Content-Type: application/json`. |
+| `422 Unprocessable Entity` | The body is valid JSON but a required field is missing or has the wrong type. |
 | `503 Service Unavailable` | A durable [registration store](#durable-registration-store) is attached and the write to it failed. Nothing was registered; memory is never allowed to run ahead of the store. |
+
+Every refusal on this surface also carries a stable `error.code` — see
+[Refusal codes](#refusal-codes) for the table a client can map.
 
 Registering a name that already exists at the same scope hot-swaps its URL, policy, headers, and
 expiry, exactly as the admin route does at fleet scope.
@@ -182,6 +245,128 @@ static `/mcp/servers` segment over the `ANY /mcp/{server}` proxy parameter, so a
 could be read and deleted but never actually called. The operator admin route and declarative config
 do not enforce the restriction, so an operator can still create such a row.
 
+### The tenant-facing URL policy {#tenant-facing-url-policy}
+
+`POST /mcp/servers` and `PUT /mcp/servers/{name}` apply two rules **on top of** the shared
+`validate_upstream_url`, and only on these two routes. The gateway dials a registered upstream from
+its own network position with its own identity headers attached, so a tenant-supplied host that the
+tenant could not reach itself would be an SSRF:
+
+- **`https` only.** A plain `http://` URL is refused with `upstream_not_https`, even though
+  `config/mcp.toml` and `POST /internal/mcp/servers` accept one — an operator seed legitimately
+  points at `http://erp-mcp.internal:8080/mcp` inside the cluster.
+- **A DNS name, and a publicly routable one.** An IP literal is refused outright rather than
+  range-checked, so **a public address such as `https://8.8.8.8/mcp` is refused too**, with
+  `upstream_host_not_dns_name` rather than `upstream_host_not_public`. A DNS name ending in
+  `.local`, `.internal`, `.svc`, or `.localhost`, and the bare host `localhost`, are refused with
+  `upstream_host_not_public`.
+
+:::warning[A public name that resolves privately still passes]
+
+This is a parse-time check on the URL, not a check on what the name resolves to, so a public DNS
+name pointing at a private address (DNS rebinding) is accepted. Closing that needs enforcement in
+the dialler at resolution time, which this codebase does not do. Keep egress policy at the network
+layer rather than treating this rule as an egress control.
+
+:::
+
+### `PUT /mcp/servers/{name}` {#put-mcpserversname}
+
+The route a credential rotation goes through, and the only one that can pause a server. It updates
+a row at **exactly** the caller's own scope — an inherited fleet seed, another tenant's row, and a
+name nobody registered all answer the same `404` the `GET` gives, so an update can never convert an
+inherited row into one of the caller's own.
+
+```bash
+curl -s -X PUT https://gateway.internal/mcp/servers/crm \
+  -H 'Content-Type: application/json' \
+  -H 'x-synapse-tenant: acme' \
+  -d '{
+    "url": "https://crm.acme.example.com/mcp",
+    "headers": { "Authorization": "Bearer acme-crm-token-v2" }
+  }'
+```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `url` | string | Yes | The new upstream URL, validated exactly as `POST`'s is — the [tenant-facing URL policy](#tenant-facing-url-policy) included. |
+| `policy` | string \| null | No | **Absent keeps** the stored policy; a value replaces it; an explicit `null` clears it. |
+| `headers` | object | No | **Absent keeps** the stored credential; a value replaces it; an explicit `{}` clears it. |
+| `enabled` | boolean | No | **Absent keeps** the row's current state; `false` pauses it; `true` resumes it. |
+
+There is no `name` field — the target comes from the path — and no `ttl_seconds`: an update carries
+the row's existing expiry forward untouched, **except on a pause, which clears it** (see
+[Pausing and resuming](#pausing-and-resuming)), because an update is not a renewal.
+
+:::info[Absent `headers` keeps the stored credential — and that asymmetry is deliberate]
+
+`headers` is **write-only**: `GET /mcp/servers/{name}` never returns it, not even to the row's
+owner. A replace semantic for a field the caller cannot read would be unusable by construction —
+there is no body a client could build that preserves a value it is not allowed to see. So the
+obvious way to pause a server, `{"url": "…", "enabled": false}`, keeps the very credential the
+paused state exists to preserve, and a plain URL rotation does not silently blank it. Send
+`"headers": {}` to clear it on purpose.
+
+:::
+
+| Status | When |
+|---|---|
+| `204 No Content` | Updated. Nothing was created and the caller already knows the name it addressed, so there is no body and no `201`. |
+| `400 Bad Request` | `url` or the effective `headers` fail validation, or the body is not valid JSON. |
+| `403 Forbidden` | The caller resolved at fleet scope, i.e. has no tenant. Checked before the name is inspected. |
+| `404 Not Found` | No row at exactly the caller's own scope. Byte-identical to the `GET` `404`. |
+| `409 Conflict` | `registration_lease_elapsed` — see [below](#pausing-and-resuming). |
+| `413` / `415` / `422` | As on `POST`. |
+| `503 Service Unavailable` | The durable store write failed. Nothing was changed. |
+
+Validation runs over the **effective** row — the one about to be written, carried-forward `headers`
+included — rather than over the request body, because it is what gets stored that has to be valid.
+
+The row is re-written whole rather than patched in place, so two concurrent writes to the same
+`(scope, name)` are last-writer-wins. That is this surface's behaviour everywhere, not an accident
+of this route: `POST` is an upsert too.
+
+### Pausing and resuming a server {#pausing-and-resuming}
+
+`"enabled": false` writes the row as **`Disabled`**: a reversible pause that keeps its credential.
+It is a third visibility beside the live row and the `Shadowed` tombstone a `DELETE` writes, and it
+behaves like a tombstone in exactly one respect — **it blocks inheritance**:
+
+- **A paused server stops resolving.** `/mcp/{name}` fails with the same "unknown or expired" error
+  an unregistered name gives, and the name disappears from the catalog.
+- **It does not fall through to the parent scope.** A tenant that pauses its own `crm` does not
+  start being dialled at a fleet `crm` of the same name, with the operator's differently scoped
+  credential. This is the same reason a tombstone terminates the walk (see
+  [Tombstones](#tombstones)) — a paused row masks rather than disappears.
+- **It is not a fleet seed exposed to the tenant.** Pausing exposes nothing that was hidden; it
+  withdraws a row the caller owns.
+
+:::warning[Pausing clears the row's TTL, and a lease that already elapsed cannot be resumed]
+
+A row written as `Disabled` carries **no `expires_at`**, whatever the row being paused carried.
+A non-serving row's lease measures nothing — resolution stops at a masking row before it looks at
+expiry — and a live lease on a masking row is deleted by the expiry sweep of any replica whose build
+predates the exemption for masking rows.
+
+Resuming a row whose lease had *already* elapsed before this rule existed answers
+**`409 registration_lease_elapsed`** rather than writing an expired live row. Such a row would
+neither serve nor mask: the resolver would prune it, walk on to the parent scope, and dial the
+tenant at the operator's upstream with the operator's credential — while the `204` said the server
+was resumed. Re-register the name with `POST` instead; a fresh `ttl_seconds` is what the row needs.
+
+:::
+
+A paused server is **readable through `GET /mcp/servers/{name}` and absent from the catalog**, and
+both halves are deliberate. The catalog is the agent-facing discovery surface and omits every
+non-serving row, so a management UI cannot enumerate a tenant's paused servers from it — it has to
+address each name it already knows. There is no route that lists them, and none is planned here; the
+behaviour is described rather than papered over.
+
+`PUT` with `enabled` absent carries the current visibility forward *whatever it is* — a `Shadowed`
+tombstone included. A tenant that deleted a server and then updates it keeps a deleted server;
+re-creating one is `POST`'s job, which has always been able to upsert over a tombstone at the
+caller's own scope.
+
 ### `GET /mcp/servers/{name}` {#get-mcpserversname}
 
 Resolves one name through the caller's scope chain, exactly as the data plane does. **What the `200`
@@ -190,10 +375,22 @@ body contains depends on who owns the row that resolved:**
 ```json title="A row owned by the caller's own tenant"
 {
   "name": "crm",
-  "url": "https://crm.acme.internal/mcp",
+  "url": "https://crm.acme.example.com/mcp",
   "policy": "strict-tools",
   "source": "runtime",
-  "inherited": false
+  "inherited": false,
+  "enabled": true
+}
+```
+
+```json title="The caller's own row, paused"
+{
+  "name": "crm",
+  "url": "https://crm.acme.example.com/mcp",
+  "policy": "strict-tools",
+  "source": "runtime",
+  "inherited": false,
+  "enabled": false
 }
 ```
 
@@ -210,12 +407,22 @@ disclosure boundary is the **tenant**, not the exact scope: a workspace caller s
 rows in full, deliberately, because `x-synapse-workspace` is not an authenticated boundary in any
 auth mode, so a workspace-exact boundary would be bypassed by simply dropping the header.
 
-Outbound `headers` are omitted in **both** shapes. They are upstream credentials, and no caller of
-this route has reason to read them back, not even the registration's owner.
+`enabled` is reported only on a row the caller **owns**, which is the one case where reading a
+single field answers the question. The inherited shape carries no `enabled` field at all: adding one
+would describe the *operator's* row, and an inherited row that resolved is live by construction, so
+the field would say only what the `200` already says. A client that must tell an inherited-and-live
+row from an inherited-and-paused one cannot, and must not be told it can.
+
+Outbound `headers` are omitted in **every** shape, the paused one included. They are upstream
+credentials, and no caller of this route has reason to read them back, not even the registration's
+owner — the credential a pause retains is retained for the upstream, never for a reader.
 
 A `404` with a single fixed body covers every reason a name cannot be served — unregistered,
-registered only in another tenant's scope, RBAC-denied, or malformed. The byte identity is the
-point: anything that varied by reason would let a prober map another tenant's registrations.
+registered only in another tenant's scope, RBAC-denied, malformed, or **tombstoned by a `DELETE`**.
+The byte identity is the point: anything that varied by reason would let a prober map another
+tenant's registrations. A tombstone keeps answering `404` rather than reporting itself as a paused
+row, because a deletion is not a pause and reporting it as one would make `DELETE` look reversible
+through this route.
 
 ### `DELETE /mcp/servers/{name}` {#delete-mcpserversname}
 
@@ -226,10 +433,63 @@ point: anything that varied by reason would let a prober map another tenant's re
 | `404 Not Found` | No row at exactly the caller's own scope, including a name that resolves for the caller only because an **ancestor** scope registered it. Byte-identical to the `GET` `404`, and identical for both reasons. |
 | `503 Service Unavailable` | The durable store's tombstone write failed. Nothing was deregistered, and the registration is still live and still routing traffic. |
 
+### Refusal codes {#refusal-codes}
+
+Every refusal these routes return carries a stable machine-readable reason in `error.code` of the
+existing envelope, so a client maps a code rather than string-matching prose:
+
+```json title="A refusal body"
+{
+  "error": {
+    "type": "invalid_request",
+    "code": "upstream_not_https",
+    "message": "upstream url must use https on a tenant-registered server"
+  }
+}
+```
+
+`error.type` stays the broad class and `code` narrows within it. Fourteen codes across five
+statuses:
+
+| `error.code` | Status | `error.type` | What the caller must change |
+|---|---|---|---|
+| `invalid_server_name` | `400` | `invalid_request` | `name` is not `1..=128` ASCII `[A-Za-z0-9._-]` bytes, or is `.`/`..`. |
+| `reserved_server_name` | `400` | `invalid_request` | `name` is `servers`, which would shadow this router's own path segment. |
+| `invalid_upstream_url` | `400` | `invalid_request` | `url` carries userinfo, a fragment, a backslash, whitespace, a control character, or an empty host. |
+| `upstream_not_https` | `400` | `invalid_request` | `url` is not `https://` — a plain `http://` URL, or no recognised scheme at all. |
+| `upstream_host_not_dns_name` | `400` | `invalid_request` | The host is an IP literal. **Including a public one such as `8.8.8.8`** — the rule is "name a DNS host", not "name a routable address". |
+| `upstream_host_not_public` | `400` | `invalid_request` | The host is a DNS name ending in `.local`, `.internal`, `.svc`, or `.localhost`, or is `localhost` itself. |
+| `invalid_outbound_headers` | `400` | `invalid_request` | A header name or value is not a legal HTTP header. The message names the offending header **name** and never its value. |
+| `malformed_request_body` | `400` | `invalid_request` | The body is not valid JSON. |
+| `request_body_unreadable` | `400` | `invalid_request` | The body could not be read to completion — a client that went away mid-body, or a transport fault. |
+| `invalid_request` | `400` | `invalid_request` | The registry refused the row for a rule this surface does not mirror. **Unreachable today** — this surface establishes every rule the registry checks before calling it — and kept as a drift detector for the first rule the registry grows that these routes do not mirror. Deliberately not specific even so: the registry reports *that* it refused, not which rule applied, so there is no sentence to map. Fall back to the prose. |
+| `invalid_request_body` | `422` | `unprocessable_entity` | The body is valid JSON but a required field is missing or has the wrong type. |
+| `unsupported_media_type` | `415` | `unsupported_media_type` | The request did not declare `Content-Type: application/json`. |
+| `request_body_too_large` | `413` | `payload_too_large` | The body exceeded the 2 MB limit. Send less — the payload is often valid JSON, which is why this is not reported as malformed. |
+| `registration_lease_elapsed` | `409` | `conflict` | A resume whose lease elapsed while the row was not serving — a pause, or any other masking state a lease outlived. The one refusal made on the row's account rather than the body's. See [Pausing and resuming](#pausing-and-resuming). |
+
+No code and no message beside it ever carries a credential or any part of one: the header validator
+reports names only, and a `url` carrying userinfo is refused before any message on this surface
+quotes a host.
+
+Three responses are **not** in this table, because each has exactly one byte-identical body and
+nothing to narrow — but a client still has to handle their codes, so they are named here rather than
+left to be met in production:
+
+| `error.code` | Status | When |
+|---|---|---|
+| `not_found` | `404` | Every reason a name cannot be served, as [above](#get-mcpserversname). The byte identity is itself the disclosure guard. |
+| `forbidden` | `403` | The caller resolved at fleet scope on a write route. |
+| `registration_store_unavailable` | `503` | A durable store is attached and the write to it failed. Nothing was changed. |
+
+So a client maps **seventeen** codes in total: the fourteen above plus these three. The `503` is the
+one most easily missed, since it appears only once a store is attached and only when that store is
+down.
+
 ### Fleet rows are operator-seeded only {#fleet-rows-are-operator-seeded}
 
-`POST /mcp/servers` and `DELETE /mcp/servers/{name}` **reject a caller that resolves at fleet
-scope — one with no tenant at all — with `403`** and write nothing. They cannot create or tombstone fleet-wide rows at all. The asymmetry is
+`POST /mcp/servers`, `PUT /mcp/servers/{name}` and `DELETE /mcp/servers/{name}` **reject a caller
+that resolves at fleet scope — one with no tenant at all — with `403`** and write nothing. They cannot create or tombstone fleet-wide rows at all. The asymmetry is
 deliberate and you will hit it: a fleet row is inherited by every tenant and a fleet tombstone would
 blind every tenant at once, so fleet rows stay operator-seeded through `config/mcp.toml`
 (`SYNAPSE_MCP_PATH`), a `SynapseMcpServer` CRD, or the loopback admin API.
@@ -240,7 +500,7 @@ back in the `{"name": …, "inherited": true}` shape.
 
 ### Observability on these routes {#self-service-observability}
 
-The three self-service routes are **not yet metered or ledgered**: they take no quota lease, record
+The four self-service routes are **not yet metered or ledgered**: they take no quota lease, record
 no request metrics, write no `mcp_call` usage-ledger rows, and run no
 [Service Extension](../../configuration/service-extensions.md) callout. The catalog route
 (`GET /mcp/servers`) and the `/mcp/{server}` data plane do all of those, and are unchanged. Letting
@@ -258,43 +518,147 @@ and shared through it:
 | `SYNAPSE_REGISTRY_BACKEND` | — | `sqlite` or `postgres`. Unset or empty attaches no store — the zero-change default. |
 | `SYNAPSE_REGISTRY_DSN` | — | Connection string for the registration store, its own pool. Required once `SYNAPSE_REGISTRY_BACKEND` is set; naming a backend without one fails startup. |
 | `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS` | `60` | How often, in seconds, the background sweep deletes expired rows from the store. Records `synapse_registry_expiry_sweep_total{outcome}`. |
+| `SYNAPSE_REGISTRY_RESYNC_SECS` | — (off) | How often, in seconds, a running replica re-reads the store, so a registration, pause, or deregistration made on another replica reaches this one without restarting it. Unset or `0` leaves it off, **and that is the default** — see the [MCP roadmap](roadmap.md). Records `synapse_registry_resync_total{outcome}`. |
+| `SYNAPSE_REGISTRY_ENCRYPTION_KEY` | — (off) | 32 raw bytes as standard base64 with canonical padding (`openssl rand -base64 32`). Set it to encrypt outbound `headers` at rest. **Unset or empty means the column is written in cleartext, and that is the default** — see [Credentials at rest](#credentials-at-rest). A value this build cannot use stops the gateway at startup. |
 
-Each backend sits behind its own non-default Cargo feature — `registrations-sqlite` and
-`registrations-postgres` — and naming a backend this binary was not compiled with fails startup with
-a message saying which feature is missing. Both backends create their schema on connect from the
-same `migrations/0003_mcp_registrations.sql`, so there is no separate migration runner to invoke.
+`registrations-sqlite` is a **default** Cargo feature, so a stock build — the published image
+included — serves `SYNAPSE_REGISTRY_BACKEND=sqlite` out of the box. Naming a backend this binary was
+not compiled with fails startup with a message saying which feature is missing. Both backends create
+their schema on connect from the same `migrations/0003_mcp_registrations.sql`, so there is no
+separate migration runner to invoke.
 
-:::danger[Credentials at rest]
+:::warning[The published image cannot serve `SYNAPSE_REGISTRY_BACKEND=postgres`]
+
+`registrations-postgres` is opt-in and **the published image does not enable it**.
+[`crates/synapse-gateway/Dockerfile`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/Dockerfile)
+builds `--features "ledger-postgres ledger-pubsub ledger-sns"` — all three of them *ledger*
+backends. The Postgres ledger and the Postgres registration store are **separate features**, and
+having the first does not give you the second, so setting `SYNAPSE_REGISTRY_BACKEND=postgres` on
+that image refuses to boot:
+
+```
+registry backend postgres requested but this binary was not compiled with the registrations-postgres feature
+```
+
+To run a Postgres registration store, add `registrations-postgres` to that `--features` list and
+build your own image. Either way the gateway fails closed at startup rather than running silently
+storeless, so this is a boot failure you meet once and not a drift you discover later.
+
+:::
+
+### Credentials at rest {#credentials-at-rest}
 
 A registration's `headers` — the field whose purpose is `Authorization: Bearer …` — are serialised
-to JSON and written to the store **verbatim and unencrypted**. Before tenant-scoped registration
-these values lived only in process memory, reaching it through `config/mcp.toml`'s
+to JSON and written into the store. Before tenant-scoped registration these values lived only in
+process memory, reaching it through `config/mcp.toml`'s
 [`${ENV_VAR}` expansion](#env-var-credential-expansion) precisely so they were never in a file; a
-self-service registration persists them. So:
+self-service registration persists them.
+
+:::danger[Encryption is off unless you set a key, and there is no backfill]
+
+**With `SYNAPSE_REGISTRY_ENCRYPTION_KEY` unset — the default, and what every deployment predating
+it runs — the `headers` column holds cleartext JSON.** Nothing redacts it in the store, so:
 
 - **`SYNAPSE_REGISTRY_DSN` points at a secret store** and must be treated as one — restrictive
   filesystem permissions on a SQLite file, an encrypted volume, or Postgres TDE.
-- **Database backups, snapshots, and read replicas now carry every tenant's upstream credentials.**
-  Anyone who can restore a backup can read them.
+- **Database backups, snapshots, and read replicas carry every tenant's upstream credentials**, in
+  cleartext with no key configured and as recoverable ciphertext with one — which is then only as
+  protected as wherever that key is kept.
+- **A tombstone keeps the real credential.** `DELETE` copies `url`, `policy` *and* `headers` forward
+  from the row it replaces, with no expiry, and the sweep never removes a tombstone. That has been
+  true of every deregistration since the durable store shipped; it is not new with the paused state.
+- **Setting a key does not reach rows already written.** Only rows written *after* it is set are
+  encrypted, tombstones included. A table that has been accepting registrations keeps its cleartext
+  until each row is rewritten.
 
 `GET /mcp/servers/{name}` never returns `headers`, and `Debug` formatting redacts every value, so
-they do not reach logs or API responses. Nothing redacts them in the store itself.
+they reach neither logs nor API responses either way.
+
+:::
+
+With a key set, each `headers` column is written as AES-256-GCM with a fresh nonce per write, stored
+as `v1:<base64(nonce ‖ ciphertext ‖ tag)>`. The nonce is per-write and not derived from the row, so
+two rows holding equal credentials are not equal ciphertext.
+
+**Reads accept both forms**, so setting the key is a configuration change with no migration: a
+column beginning with `{` is the plaintext JSON object this store has always written and is parsed
+as such, and one beginning with `v1:` is decrypted. The marker is a property of how the column was
+written, not of its contents, so a header *value* that happens to read `v1:…` is ordinary data
+inside an object that still begins with `{`.
+
+At startup, with a backend attached, a key this build cannot parse — not standard base64, or not 32
+bytes once decoded — **stops the gateway**, rather than surfacing on whichever request first wrote a
+registration. No key at all logs one warning naming the exposure and starts normally.
+
+:::warning[Rotating the key destroys credentials; unsetting it does not, until the next write]
+
+The three cases differ, and the obvious summaries are both wrong:
+
+- **Unsetting the key** destroys nothing by itself. The ciphertext is still in the column and
+  restoring the *same* key recovers it.
+- **Rotating to a different key** destroys the plaintext of every row written under the old one.
+  There is nothing to recover it from.
+- **In between: any write to a row whose `headers` could not be decoded re-encodes the column from
+  a substituted empty map** and overwrites the ciphertext. A row read with the wrong key or no key
+  is retained with no headers when its visibility is what protects the scope — a tombstone or a
+  pause — so it hydrates, so a `PUT` or a `DELETE` reaches it instead of a `404`, and either one
+  destroys the stored ciphertext. A paused server resumed in that state comes back with no
+  credential, and restoring the key afterwards recovers nothing.
+
+A `Visible` row whose `headers` cannot be decoded is **skipped** at load instead, with a warning
+naming the row: serving it would dial its upstream unauthenticated. Skipping it resolves that scope
+at its parent, which is the lesser of the two. The expiry sweep will not clear it. The fix is to
+restore the key.
+
+:::
+
+:::note[What encryption at rest does and does not protect]
+
+It protects **read-only** exposure of the stored bytes: backups, snapshots, read replicas, a leaked
+SQLite file. It does **not** protect against an attacker with **write** access to the store, who can
+already exfiltrate any credential by repointing a row's `url` at a server they control and letting
+the gateway deliver the header itself. For the same reason nothing binds a ciphertext to the row it
+sits in — that is a deliberate non-goal, not an oversight.
 
 :::
 
 How the store and memory relate:
 
-- **Write-through, not write-behind.** `POST` and `DELETE` persist first and mutate memory only once
-  the store write succeeded, which is why a store failure is a `503` rather than a success that
-  memory alone believes.
+- **Write-through, not write-behind.** `POST`, `PUT` and `DELETE` persist first and mutate memory
+  only once the store write succeeded, which is why a store failure is a `503` rather than a success
+  that memory alone believes.
 - **A deregistration is persisted as a tombstone, never as a row deletion.** Deleting the row would
   let a restart (or another replica's load) see no row at all and fall through to a
   differently-credentialed parent scope.
-- **Rows are loaded back into memory once, at boot**, before declarative config is reconciled — so a
+- **Rows are loaded back into memory at boot**, before declarative config is reconciled — so a
   `config/mcp.toml` or CRD entry deterministically overrides a stale persisted row of the same name,
   and keeps overriding it on every subsequent reload. A reload re-reconciles declarative config but
-  never re-loads from the store. See the [MCP roadmap](roadmap.md) for what that means across
-  replicas.
+  never re-reads the store. By default that boot load is the **only** read: set
+  `SYNAPSE_REGISTRY_RESYNC_SECS` to add a periodic one, which keeps declarative entries winning and
+  never rolls back a write this replica has just made. See the [MCP roadmap](roadmap.md) for what
+  that means across replicas.
+- **The unscoped read that loads them stops at 50,000 rows.** Past that the replica serves happily
+  while some registrations never loaded, resolving those scopes at an ancestor or not at all. Each
+  truncating read — the boot one included, so this does not depend on a re-sync being configured —
+  logs a warning naming how many rows it fetched and increments
+  `synapse_registry_list_all_truncated_total`. Alert on the value, not on a rate: it is a condition
+  that persists until the table shrinks.
+
+:::warning[Rolling out a build that understands a new state]
+
+Every guard that lives in **reading** code is only as strong as the oldest replica reading. The
+sweep's exemption for masking rows protects against *this* build's sweep. Failing closed on an
+unparseable `visibility` protects against *this* build's decode. Neither protects against a replica
+that predates them: an older build reading a value it does not recognise fails in whatever direction
+*that* code chose, and only the newer build's guard knows the safe direction. The guards that
+survive a rolling deploy are the ones written into the **data** — such as clearing `expires_at` when
+a tombstone or a pause is created — not the ones evaluated at read time.
+
+So when a release teaches the gateway a new visibility or a new column value, the ordering is:
+**a build that can read a new state must be everywhere before any build that writes it.** Deploy the
+reader fleet-wide first, confirm it, and only then enable whatever writes the new value.
+
+:::
 
 ## Admin endpoints {#admin-endpoints}
 

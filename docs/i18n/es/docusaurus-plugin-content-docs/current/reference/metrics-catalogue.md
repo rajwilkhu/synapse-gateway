@@ -107,6 +107,8 @@ Consulta [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aage
 | `synapse_mcp_requests_total` | Counter | peticiones | `server`, `tool`, `outcome` |
 | `synapse_mcp_request_duration_seconds` | Histogram | segundos | `server`, `tool` |
 | `synapse_registry_expiry_sweep_total` | Counter | barridos | `outcome` |
+| `synapse_registry_resync_total` | Counter | resincronizaciones | `outcome` |
+| `synapse_registry_list_all_truncated_total` | Counter | lecturas | — |
 
 - `server` es el nombre del servidor MCP de `/mcp/{server}`, y `tool` es el nombre de la
   herramienta MCP en `tools/call` o `"_list"` en `tools/list`.
@@ -120,9 +122,22 @@ Consulta [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aage
   [almacén de registros MCP](../configuration/environment-variables.md#mcp-registration-store)
   (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`); `outcome` es `ok` o `error`. Solo se emite cuando
   `SYNAPSE_REGISTRY_BACKEND` conecta un almacén. No lleva etiqueta `server` ni `tool`: un barrido
-  abarca toda la flota y no está ligado a ninguna petición concreta. Las tres rutas de registro de
-  autoservicio (`POST /mcp/servers`, `GET`/`DELETE /mcp/servers/{name}`) **no** emiten ninguna
+  abarca toda la flota y no está ligado a ninguna petición concreta. Las cuatro rutas de registro de
+  autoservicio (`POST /mcp/servers`, `GET`/`PUT`/`DELETE /mcp/servers/{name}`) **no** emiten ninguna
   métrica; consulta la [hoja de ruta de MCP](../synapse-family/mcp/roadmap.md).
+- `synapse_registry_resync_total` cuenta las relecturas en segundo plano de ese mismo almacén
+  (`SYNAPSE_REGISTRY_RESYNC_SECS`), que son las que hacen visible en las demás réplicas un registro
+  escrito en una de ellas sin reiniciarlas; `outcome` es `ok` o `error`, exactamente uno por ciclo,
+  así que las etiquetas suman el número de ciclos. Solo se emite cuando esa variable tiene un
+  intervalo distinto de cero *y* hay un almacén conectado.
+- `synapse_registry_list_all_truncated_total` cuenta las lecturas sin alcance de ese almacén que
+  alcanzaron el tope de 50 000 filas y por tanto dejaron registros sin cargar. Sin etiquetas y
+  **no** es un resultado de resincronización: también se cuenta la lectura que la pasarela realiza
+  al hidratar en el arranque, que es el único aviso cuando `SYNAPSE_REGISTRY_RESYNC_SECS` no está
+  definido y esa lectura de arranque es el único `list_all` del proceso. Cualquier valor distinto
+  de cero significa que esta réplica sirve un registro parcial y que algunos alcances se resuelven
+  en un ancestro o no se resuelven; es una condición que persiste hasta que la tabla se reduzca o
+  se eleve el tope, así que alerta sobre el valor, no sobre una tasa.
 
 Consulta [synapse-mcp](../synapse-family/mcp/overview.md) y
 [API HTTP](./http-api.md#mcp-tool-gateway).

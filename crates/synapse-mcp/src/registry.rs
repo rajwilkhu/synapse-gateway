@@ -46,22 +46,41 @@
 //! winning over a stale persisted one, rather than flip-flopping between
 //! them.
 //!
-//! **A known cross-replica gap, not fixed here.** [`McpRegistry::deregister_scoped`]
+//! **Converging a running replica.** [`McpRegistry::resync`] re-reads the
+//! store into memory *while the process runs*, which is what lets a
+//! registration made on replica B reach replica A without A restarting;
+//! `synapse-gateway`'s `spawn_registration_resync`
+//! (`SYNAPSE_REGISTRY_RESYNC_SECS`) is the periodic caller. It is not a
+//! second `hydrate`: hydration owns an empty map and may insert
+//! unconditionally, whereas a re-sync merges into a live one and must
+//! therefore leave alone any entry stamped after it sampled the local-write
+//! counter — a write this replica made while the re-sync's own read was
+//! already in flight, and a declarative row
+//! [`McpRegistry::reconcile_declarative`] placed (which stamps `u64::MAX`
+//! for exactly that purpose, rather than being recognised by the `source`
+//! column a store round trip can carry back). See that method's doc.
+//!
+//! **A known cross-replica gap, narrowed but not closed.**
+//! [`McpRegistry::deregister_scoped`]
 //! decides whether there is anything to tombstone by reading **this
-//! replica's own memory**, not the store. If replica B writes a row after
-//! replica A last hydrated, and an operator then deregisters that
+//! replica's own memory**, not the store. If replica B writes a row that
+//! replica A has not yet read, and an operator then deregisters that
 //! `(scope, name)` through replica A, A finds nothing in its memory, no-ops,
 //! and reports [`DeregisterOutcome::NotRegistered`] — while the store still
-//! holds B's `Visible` row, which A's (or a third replica's) next `hydrate`
-//! resurrects. The outcome enum narrows the symptom (A no longer claims to
-//! have tombstoned anything) without fixing the cause: A still answers
-//! "nothing registered here" about a row that is registered and live.
-//! Closing this
+//! holds B's `Visible` row, which A's (or a third replica's) next read of
+//! the store resurrects. The outcome enum narrows the symptom (A no longer
+//! claims to have tombstoned anything) without fixing the cause: A still
+//! answers "nothing registered here" about a row that is registered and
+//! live. [`McpRegistry::resync`] bounds *how long* A can be wrong about
+//! that — one re-sync interval, rather than until A restarts — but does
+//! not make the deregistration itself store-exact, and bounds nothing at
+//! all where the periodic re-sync is disabled. Closing it
 //! needs either a design decision to make `deregister_scoped` store-exact
 //! (an extra read per call) or some other cross-replica invalidation
 //! mechanism; it is out of this task's scope.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -369,6 +388,54 @@ pub enum RegisterOutcome {
 struct ScopedEntry {
     upstream: RegisteredUpstream,
     visibility: Visibility,
+    /// When this entry was written, in local-write order:
+    ///
+    /// - the value [`McpRegistry::next_local_write`] returned, for a write
+    ///   **this replica's own mutator** made;
+    /// - `0` for an entry read back out of the store
+    ///   ([`McpRegistry::hydrate`], [`McpRegistry::resync`]), which is
+    ///   therefore freely replaceable by a later re-sync;
+    /// - `u64::MAX` for one [`McpRegistry::reconcile_declarative`] placed —
+    ///   above every value the counter can reach, so no re-sync overwrites
+    ///   it, and the reconcile itself remains the only thing that prunes or
+    ///   replaces it.
+    ///
+    /// Exists for exactly one comparison, in [`McpRegistry::apply_resync`]:
+    /// a re-sync captures the counter before its read and skips any key
+    /// stamped above that value, which is how a write that landed *during*
+    /// the read is not rolled back by the snapshot that predates it.
+    /// A wall-clock instant would not do: `expires_at` is already the only
+    /// time this type compares, and two writes inside one clock tick would
+    /// be indistinguishable.
+    ///
+    /// Being in-memory state set by the writer, it is also the reason that
+    /// comparison cannot be fooled by the stored `source` column — see
+    /// [`McpRegistry::resync`] on marking provenance rather than inferring
+    /// it.
+    local_write_seq: u64,
+}
+
+/// Build the map entry for `reg`, stamped with `local_write_seq` (see
+/// [`ScopedEntry::local_write_seq`]).
+///
+/// A free function, not a method, so [`McpRegistry::apply_resync`] and
+/// [`McpRegistry::reconcile_declarative`] can build entries while already
+/// holding the write lock, instead of each repeating the field mapping.
+fn entry_from(reg: ScopedRegistration, local_write_seq: u64) -> (ScopeKey, ScopedEntry) {
+    let key = scope_key(&reg.scope, &reg.name);
+    let entry = ScopedEntry {
+        upstream: RegisteredUpstream {
+            name: reg.name,
+            url: reg.url,
+            policy: reg.policy,
+            headers: reg.headers,
+            source: reg.source,
+            expires_at: reg.expires_at,
+        },
+        visibility: reg.visibility,
+        local_write_seq,
+    };
+    (key, entry)
 }
 
 /// Registry of upstream MCP servers, keyed by `(scope, name)`. Registering a
@@ -379,6 +446,13 @@ struct ScopedEntry {
 pub struct McpRegistry {
     servers: RwLock<HashMap<ScopeKey, ScopedEntry>>,
     store: Option<Arc<dyn RegistrationStore>>,
+    /// Monotonic count of writes **this replica's own mutators** have
+    /// applied to `servers`, stamped onto each entry they write. Read
+    /// before a re-sync's store read and compared against those stamps
+    /// afterwards — see [`ScopedEntry::local_write_seq`] and
+    /// [`McpRegistry::apply_resync`]. Never reset, and meaningless across
+    /// processes.
+    local_writes: AtomicU64,
 }
 
 impl McpRegistry {
@@ -390,6 +464,7 @@ impl McpRegistry {
         Self {
             servers: RwLock::new(HashMap::new()),
             store: None,
+            local_writes: AtomicU64::new(0),
         }
     }
 
@@ -397,11 +472,13 @@ impl McpRegistry {
     /// write through to it before mutating memory, and `hydrate` loads
     /// every row it already holds. Starts with an empty in-memory map —
     /// call [`McpRegistry::hydrate`] once at boot to populate it from
-    /// `store`.
+    /// `store`, and [`McpRegistry::resync`] afterwards (periodically, if
+    /// anything) to pick up what other replicas have written since.
     pub fn with_store(store: Arc<dyn RegistrationStore>) -> Self {
         Self {
             servers: RwLock::new(HashMap::new()),
             store: Some(store),
+            local_writes: AtomicU64::new(0),
         }
     }
 
@@ -495,6 +572,16 @@ impl McpRegistry {
     /// `reg.headers`, returning `false` without inserting (or writing
     /// through) on failure.
     ///
+    /// **A `Visibility::Disabled` registration is validated exactly as a
+    /// `Visible` one, not as a tombstone.** The exemption above rests
+    /// entirely on a tombstone's `url`/`headers` never being read back out;
+    /// a disabled row's are, since its whole purpose is to be returned to
+    /// `Visible` by a later `upsert`, at which point those fields go on the
+    /// wire. Skipping validation for it would accept an invalid URL or a
+    /// malformed header that lies dormant and becomes live the moment
+    /// visibility flips back — a deferred defect reported nowhere near the
+    /// mistake that caused it.
+    ///
     /// **Write-through, not write-behind.** When a store is attached, it is
     /// written to *before* memory is mutated; a failing store write returns
     /// `false` and leaves memory exactly as it was, so memory can never run
@@ -535,7 +622,14 @@ impl McpRegistry {
                     };
                     self.write_through_outcome(reg).await
                 }
-                Visibility::Visible => match (
+                // `Disabled` is validated exactly as `Visible` is, and
+                // deliberately does *not* join the arm above. A tombstone's
+                // url/headers are never read back out by anything; a paused
+                // row's are, the moment it is upserted back to `Visible`.
+                // Short-circuiting here would let a malformed URL or a
+                // CRLF-bearing header sit dormant and go live later, with no
+                // error at the point the mistake was made.
+                Visibility::Visible | Visibility::Disabled => match (
                     validate_upstream_url(&reg.url),
                     validate_outbound_headers(&reg.headers),
                 ) {
@@ -599,27 +693,40 @@ impl McpRegistry {
         }
     }
 
-    /// Unconditionally insert `reg` into the in-memory map, replacing any
-    /// prior entry at the same `(scope, name)` (hot-swap). No validation,
-    /// no store I/O — callers (`register_scoped`, `hydrate`) are
-    /// responsible for both.
+    /// Unconditionally insert `reg` into the in-memory map as a write
+    /// **this replica made**, replacing any prior entry at the same
+    /// `(scope, name)` (hot-swap) and stamping it so a concurrent re-sync
+    /// cannot roll it back (see [`ScopedEntry::local_write_seq`]). No
+    /// validation, no store I/O — `register_scoped` is responsible for
+    /// both. Rows coming *from* the store go through
+    /// [`McpRegistry::insert_from_store`] instead, which is the whole
+    /// reason these are two methods.
     fn insert_scoped(&self, reg: ScopedRegistration) {
-        let key = scope_key(&reg.scope, &reg.name);
-        let entry = ScopedEntry {
-            upstream: RegisteredUpstream {
-                name: reg.name,
-                url: reg.url,
-                policy: reg.policy,
-                headers: reg.headers,
-                source: reg.source,
-                expires_at: reg.expires_at,
-            },
-            visibility: reg.visibility,
-        };
+        let (key, entry) = entry_from(reg, self.next_local_write());
         self.servers
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, entry);
+    }
+
+    /// Insert a row read back **out of the store** — not a local write, so
+    /// it is stamped `0` and a later re-sync may freely replace it with
+    /// whatever the store then holds. Used by [`McpRegistry::hydrate`];
+    /// [`McpRegistry::apply_resync`] stamps the same way but inserts under
+    /// its own already-held lock.
+    fn insert_from_store(&self, reg: ScopedRegistration) {
+        let (key, entry) = entry_from(reg, 0);
+        self.servers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, entry);
+    }
+
+    /// The next local-write stamp. `fetch_add` returns the prior value, so
+    /// the first local write is stamped `1` and never `0` — `0` is
+    /// reserved for store-sourced entries.
+    fn next_local_write(&self) -> u64 {
+        self.local_writes.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Load every row [`McpRegistry::with_store`]'s store already holds
@@ -627,18 +734,41 @@ impl McpRegistry {
     /// store-backed registry, so a freshly started process (or a second
     /// replica over the same store) sees every registration a prior
     /// process wrote, not just the ones made since this process started.
+    /// [`McpRegistry::resync`] is the same read applied to a map that is
+    /// already in use; the differences between them are listed there.
     ///
     /// A row already past its `expires_at` as of now is skipped rather than
     /// hydrated and immediately re-expired on the next read — **except** a
-    /// `Visibility::Shadowed` tombstone, which is always hydrated regardless
-    /// of its `expires_at`. A tombstone is never read back out by
-    /// resolution (see [`McpRegistry::deregister_scoped`]'s own doc), so its
-    /// `expires_at` has no consumer and must never be treated as a reason
-    /// to drop it — doing so would let a restart (or a later replica's
-    /// hydrate) see no row at all where a tombstone used to be and fall
-    /// through to the parent scope, exactly what the tombstone exists to
-    /// prevent. `now` is sampled once up front so this method's own pass
-    /// over the result cannot race against itself.
+    /// row that masks its parent scope (a `Visibility::Shadowed` tombstone
+    /// or a `Visibility::Disabled` pause, exactly the set
+    /// [`Visibility::is_expiry_exempt`] names), which is always hydrated
+    /// regardless of its `expires_at`. A masking row is never read back out
+    /// by resolution (see [`McpRegistry::deregister_scoped`]'s own doc), so
+    /// its `expires_at` has no consumer and must never be treated as a
+    /// reason to drop it — doing so would let a restart (or a later
+    /// replica's hydrate) see no row at all where the mask used to be and
+    /// fall through to the parent scope, exactly what the mask exists to
+    /// prevent.
+    ///
+    /// **Why the exemption still earns its keep for a `Disabled` row, now
+    /// that the route which pauses one clears its `expires_at`.** The
+    /// tenant-facing `PUT /mcp/servers/{name}` writes every pause with
+    /// `expires_at: None` — the same thing
+    /// [`McpRegistry::deregister_scoped`] does for a tombstone, and for the
+    /// same reasons — so a paused row with an elapsed TTL is no longer the
+    /// ordinary shape this doc once called it. It remains a *reachable*
+    /// one, which is the whole point of keeping the filter:
+    ///
+    /// - rows paused by a build that predates that rule are still in
+    ///   durable stores, and nothing migrates them;
+    /// - [`McpRegistry::register_scoped`] takes a caller's
+    ///   `ScopedRegistration` verbatim, so any direct caller — a test, a
+    ///   future route, a third-party embedder — can still persist a
+    ///   `Disabled` row carrying a live or elapsed lease.
+    ///
+    /// A filter that trusted the writer instead would drop exactly those
+    /// masks at the next boot. `now` is sampled once up front so this
+    /// method's own pass over the result cannot race against itself.
     ///
     /// Returns `Ok(0)` without touching the store when `self` was built via
     /// [`McpRegistry::new`] (no store attached) — hydrating a storeless
@@ -664,15 +794,143 @@ impl McpRegistry {
                 let rows = store.list_all().await?;
                 Ok(rows
                     .into_iter()
-                    .filter(|reg| {
-                        reg.visibility == Visibility::Shadowed || !is_registration_expired(reg, now)
-                    })
+                    .filter(|reg| is_current_as_of(reg, now))
                     .fold(0usize, |hydrated, reg| {
-                        self.insert_scoped(reg);
+                        self.insert_from_store(reg);
                         hydrated + 1
                     }))
             }
         }
+    }
+
+    /// Re-read the store into the in-memory map **while the process runs**,
+    /// returning how many rows were applied. This is what makes a
+    /// registration (or a pause, or a tombstone) written on one replica
+    /// reach the others without restarting them;
+    /// `synapse-gateway`'s `spawn_registration_resync`
+    /// (`SYNAPSE_REGISTRY_RESYNC_SECS`) is the periodic caller, and a
+    /// storeless registry answers `Ok(0)` without reading anything, exactly
+    /// as [`McpRegistry::hydrate`] does.
+    ///
+    /// The read is identical to hydration's — `list_all`, filtered by the
+    /// same expiry rule, which **exempts a masking row whatever its
+    /// `expires_at`** ([`Visibility::is_expiry_exempt`]; see
+    /// [`is_current_as_of`], the one predicate both share). Dropping an
+    /// elapsed mask here would be the same defect as dropping it at boot,
+    /// arriving on a timer instead of at a restart: the scope falls through
+    /// to its parent's differently-credentialed upstream while the tenant
+    /// believes the server is paused or gone.
+    ///
+    /// **One entry is deliberately left alone**, and it is the whole
+    /// difference between this and a second `hydrate` — which owns an empty
+    /// map and may therefore insert unconditionally: an entry whose
+    /// [`ScopedEntry::local_write_seq`] is above the counter value sampled
+    /// *before* the read. Two cases produce one, and the single comparison
+    /// covers both:
+    ///
+    /// 1. *A write this replica made during the read.* `list_all` is a
+    ///    snapshot, and a `register_scoped` (or a `deregister_scoped`
+    ///    tombstone) that lands after it was taken leaves memory
+    ///    legitimately ahead of those rows. Applying them would roll back a
+    ///    write the caller was already told had succeeded. The stamp is
+    ///    what distinguishes such a write from one that completed *before*
+    ///    the snapshot and is therefore already in it.
+    /// 2. *A declarative fleet row.* `ReloadCoordinator` hydrates, then
+    ///    calls [`McpRegistry::reconcile_declarative`], and never
+    ///    re-hydrates — which is precisely what makes a `config/mcp.toml`
+    ///    or CRD entry beat a persisted `Runtime` row of the same name.
+    ///    Re-reading that row would resurrect exactly what the reconcile
+    ///    overrode, silently, on every tick. So the reconcile stamps every
+    ///    entry it places `u64::MAX`, which no sampled counter can reach,
+    ///    and this method needs no rule of its own for it.
+    ///
+    /// **Provenance is marked, never inferred from the stored `source`
+    /// column**, and that distinction is load-bearing rather than stylistic.
+    /// `RegistrationSource::Declarative` describes where a row *came from*,
+    /// and the store can hold such a row at the fleet scope without any
+    /// reconcile having placed it — `deregister_scoped` carries
+    /// `source` forward into the tombstone it writes, so an admin `DELETE`
+    /// of a `config/mcp.toml` entry persists exactly that. A rule keyed on
+    /// the column would pin that persisted row in memory permanently: no
+    /// later re-sync could update it, so the key the re-sync exists to
+    /// converge would be the one key it froze, silently and with no metric.
+    /// The stamp is set by the one caller that knows, and nothing a store
+    /// round trip can forge.
+    ///
+    /// **It never removes anything**, which is the other deliberate
+    /// difference. A row absent from `list_all` is not evidence it is gone:
+    /// the read is capped (`MAX_LIST_ALL_ROWS` in the gateway's backends,
+    /// 50_000) and skips
+    /// individual rows it cannot decode. Pruning on that basis would delete
+    /// live registrations — and live *masks* — from memory because the
+    /// table grew or one column went unreadable. Nothing is lost by this:
+    /// a deregistration is stored as a `Shadowed` row rather than a
+    /// deletion, so revocation propagates as an upsert that this method
+    /// does apply, and the only true deletions are `delete_expired`'s,
+    /// whose rows the expiry filter would drop anyway.
+    ///
+    /// **Convergence is eventual, not immediate**, and the race above is
+    /// why: where two replicas write the same `(scope, name)` inside one
+    /// re-sync window, memory here can disagree with the store until the
+    /// next tick, whose snapshot postdates both writes. That is the same
+    /// last-writer-wins contract `register_scoped` already documents, not a
+    /// new concurrency model.
+    ///
+    /// **Two orderings this does not enforce**, stated because the stamp
+    /// looks like it covers more than it does and neither is reachable
+    /// from in-tree callers:
+    ///
+    /// - *Overlapping re-syncs.* Rows applied by a re-sync are stamped `0`,
+    ///   so nothing stops an older snapshot's rows from landing after a
+    ///   newer snapshot's. The one in-tree caller is a single-tick timer
+    ///   that awaits each call, so two never overlap; a caller that
+    ///   spawned them concurrently would need its own serialization.
+    /// - *A non-linearizable store read.* "Completed before the snapshot
+    ///   and therefore already in it" assumes `list_all` observes this
+    ///   replica's own committed `upsert`s — read-your-writes. Against a
+    ///   Postgres read replica, or any backend with read-after-write lag,
+    ///   a write whose `upsert` returned *before* `base` was sampled can
+    ///   still be missing from the rows that come back, and this method
+    ///   will then roll it back. Point the DSN at a primary.
+    pub async fn resync(&self) -> Result<usize, RegistrationStoreError> {
+        match &self.store {
+            None => Ok(0),
+            Some(store) => {
+                // Sampled *before* the read, so any local write racing it
+                // is stamped above this value. Reversing these two lines is
+                // the bug this ordering exists to prevent.
+                let base = self.local_writes.load(Ordering::SeqCst);
+                let now = Utc::now();
+                let rows = store.list_all().await?;
+                Ok(self.apply_resync(rows, base, now))
+            }
+        }
+    }
+
+    /// [`McpRegistry::resync`]'s merge, under one write lock so that no
+    /// read observes the map half-applied. `base` is the local-write
+    /// counter as of before the store read; `now` is sampled once by the
+    /// caller so this pass cannot race against itself.
+    fn apply_resync(&self, rows: Vec<ScopedRegistration>, base: u64, now: DateTime<Utc>) -> usize {
+        let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
+        rows.into_iter()
+            .filter(|reg| is_current_as_of(reg, now))
+            .fold(0usize, |applied, reg| {
+                let (key, entry) = entry_from(reg, 0);
+                // The whole merge rule: memory wins only where it was
+                // stamped after `base` — a local write racing this read, or
+                // a declarative row stamped `u64::MAX`. See `resync`.
+                match guard
+                    .get(&key)
+                    .is_some_and(|existing| existing.local_write_seq > base)
+                {
+                    true => applied,
+                    false => {
+                        guard.insert(key, entry);
+                        applied + 1
+                    }
+                }
+            })
     }
 
     /// Reconcile declarative MCP registrations atomically under a single write lock,
@@ -704,20 +962,29 @@ impl McpRegistry {
                 }
                 let normalized_url = validate_upstream_url(&reg.url).ok()?;
                 validate_outbound_headers(&reg.headers).ok()?;
-                let key = scope_key(&McpScope::fleet(), &reg.name);
-                Some((
-                    key,
-                    ScopedEntry {
-                        upstream: RegisteredUpstream {
-                            name: reg.name,
-                            url: normalized_url,
-                            policy: normalize_policy(reg.policy),
-                            headers: reg.headers,
-                            source: RegistrationSource::Declarative,
-                            expires_at: expiry_from_ttl(reg.ttl),
-                        },
+                // Stamped `u64::MAX`: this is the *marker* that a reconcile
+                // placed the entry, and `apply_resync`'s single
+                // `> base` comparison therefore preserves it without
+                // needing a rule of its own. The alternative — inferring it
+                // from `RegistrationSource::Declarative` at a fleet key —
+                // reads a column a store round trip can carry back
+                // (`deregister_scoped` copies `source` into its tombstone),
+                // which would pin a *persisted* row in memory forever. See
+                // `McpRegistry::resync`. The reconcile's own `retain`
+                // below still prunes these, and a later `register_scoped`
+                // at the same key re-stamps it normally.
+                Some(entry_from(
+                    ScopedRegistration {
+                        scope: McpScope::fleet(),
+                        name: reg.name,
+                        url: normalized_url,
+                        policy: normalize_policy(reg.policy),
+                        headers: reg.headers,
                         visibility: Visibility::Visible,
+                        source: RegistrationSource::Declarative,
+                        expires_at: expiry_from_ttl(reg.ttl),
                     },
+                    u64::MAX,
                 ))
             })
             .collect();
@@ -795,24 +1062,32 @@ impl McpRegistry {
     /// ahead of the store, and a database outage is distinguishable from
     /// "nothing to deregister" in the return value, not only in the logs.
     ///
+    /// **Memory is written by inserting the tombstone value this method just
+    /// persisted, not by patching the live entry**, so the two cannot
+    /// disagree about any field — see the comment at the insert for the two
+    /// failures that patching produced.
+    ///
     /// The persisted tombstone's `expires_at` is always `None`, regardless
     /// of whatever `expires_at` the entry being replaced carried — **not**
     /// copied forward the way the entry's `url`/`policy`/`headers`/`source`
     /// are. A tombstone is never read back out by resolution (its only
     /// effect is to make [`McpRegistry::lookup_scope_level`] stop and
     /// return `None` before it ever inspects expiry), so an `expires_at` on
-    /// one has no consumer in memory — but it is far from harmless once
-    /// persisted: this trait's `delete_expired` and `hydrate`'s own expiry
-    /// filter are blind to `Visibility` (by design — see their own docs),
-    /// so a tombstone persisted with a real `expires_at` would eventually
-    /// be deleted or skipped by one of them, and a restart or a later
-    /// replica's `hydrate` would then see no row at all where the
-    /// tombstone used to be and fall through to a differently-credentialed
-    /// parent scope — silently undoing the very isolation this method
-    /// exists to guarantee. Clearing it here, at the one place a tombstone
-    /// is ever created from a live entry, is what keeps that failure mode
-    /// from being reachable at all, rather than relying solely on every
-    /// expiry path downstream remembering to special-case `Shadowed`.
+    /// one has no consumer in memory.
+    ///
+    /// Clearing it here is nonetheless the *primary* guard, not a
+    /// redundant one, and it is worth being precise about why. Both expiry
+    /// paths downstream — `RegistrationStore::delete_expired` and
+    /// [`McpRegistry::hydrate`]'s own filter — do now exempt a row whose
+    /// visibility masks its parent scope, `Shadowed` and `Disabled` alike
+    /// (see [`Visibility::is_expiry_exempt`] and each method's doc). They
+    /// did not when this guard was written, and the ordering still matters:
+    /// clearing `expires_at` at the one place a tombstone is created from a
+    /// live entry keeps the failure unreachable even for a store this
+    /// process shares with a replica running an older build, whose sweep
+    /// would delete the row and leave a restart falling through to a
+    /// differently-credentialed parent scope — silently undoing the very
+    /// isolation this method exists to guarantee.
     pub async fn deregister_scoped(&self, scope: &McpScope, name: &str) -> DeregisterOutcome {
         let key = scope_key(scope, name);
         let existing = self
@@ -853,11 +1128,41 @@ impl McpRegistry {
                 };
                 match persisted {
                     true => {
+                        // Stamped like any other local write, so a re-sync
+                        // whose read predates this tombstone cannot
+                        // un-mask it — the one direction of rollback that
+                        // would re-expose a parent scope's upstream.
+                        let stamp = self.next_local_write();
+                        // **An insert of the value just persisted, not an
+                        // `and_modify` of the live entry**, so memory holds
+                        // byte for byte what the store holds. Two things go
+                        // wrong when only `visibility` and the stamp are
+                        // touched:
+                        //
+                        // - `expires_at` keeps whatever the replaced entry
+                        //   carried, while the store holds `None`. The two
+                        //   then disagree about the field this surface made
+                        //   load-bearing: `mcp_self_service`'s
+                        //   `serves_or_masks` reads it, so a
+                        //   `PUT {"enabled": true}` after the lease elapses
+                        //   answers `409` on this replica and `204` on every
+                        //   other, and inside the window it persists a TTL
+                        //   the tenant never asked for onto a resurrected
+                        //   row.
+                        // - The read lock above is released before the store
+                        //   `upsert` is awaited, so a concurrent lazy prune
+                        //   (`lookup_scope_level`, which takes the write
+                        //   lock and removes an expired entry) can leave an
+                        //   `and_modify` matching nothing at all: the caller
+                        //   is told `204 Tombstoned`, the store holds the
+                        //   mask, and memory holds no row until restart —
+                        //   which is the un-masking this method exists to
+                        //   prevent. An insert cannot miss.
+                        let (key, entry) = entry_from(tombstone, stamp);
                         self.servers
                             .write()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .entry(key)
-                            .and_modify(|entry| entry.visibility = Visibility::Shadowed);
+                            .insert(key, entry);
                         DeregisterOutcome::Tombstoned
                     }
                     false => DeregisterOutcome::StoreUnavailable,
@@ -901,10 +1206,11 @@ impl McpRegistry {
 
     /// Resolve `name` for `scope` as of `now`, walking the ancestor chain
     /// most-specific first (workspace → tenant → fleet). The first entry
-    /// found at any level terminates the walk: a `Visibility::Shadowed`
-    /// entry (a tombstone) terminates it with `None` rather than continuing
-    /// on to the parent scope. Returns `None` immediately, without walking
-    /// anything, when `scope` itself is invalid.
+    /// found at any level terminates the walk: an entry that masks its
+    /// parent scope (a `Visibility::Shadowed` tombstone or a
+    /// `Visibility::Disabled` pause) terminates it with `None` rather than
+    /// continuing on to the parent scope. Returns `None` immediately,
+    /// without walking anything, when `scope` itself is invalid.
     ///
     /// Discards which level of the chain actually matched; use
     /// [`McpRegistry::resolve_scoped_detailed_at`] when the caller has to
@@ -984,22 +1290,84 @@ impl McpRegistry {
         resolved
     }
 
+    /// The row registered at **exactly** `scope` as of `now`, masking rows
+    /// included — the read a caller needs before *rewriting* a row it owns,
+    /// as opposed to resolving one it may merely inherit.
+    ///
+    /// Two differences from [`McpRegistry::resolve_scoped_detailed_at`], and
+    /// both are the reason this exists rather than that being reused:
+    ///
+    /// - **No ancestor-chain walk.** Resolution answers "what would this
+    ///   scope dial", which may be an ancestor's row. A caller asking what
+    ///   it owns must never be handed its parent's registration, or an
+    ///   update of an inherited fleet seed would silently create a tenant
+    ///   row (or, worse, be allowed to rewrite the operator's).
+    /// - **Masking rows are returned, not hidden.** `Shadowed` and
+    ///   `Disabled` both terminate resolution with `None`
+    ///   ([`Visibility::masks_parent_scope`]), so a *paused* row is
+    ///   invisible to every resolving read by design. It is exactly the row
+    ///   a credential rotation on a paused integration has to find, and its
+    ///   `visibility` is exactly what such an update must carry forward.
+    ///
+    /// Expiry is applied as [`McpRegistry::lookup_scope_level`] applies it,
+    /// masking check first: a masking row is returned whatever its
+    /// `expires_at` (nothing reads a mask's expiry — see
+    /// [`Visibility::is_expiry_exempt`]), while an expired `Visible` row is
+    /// reported absent, so this agrees with what a resolving read of the
+    /// same name would conclude. Unlike `lookup_scope_level` it takes only a
+    /// read lock and prunes nothing: a read that answers a question must not
+    /// also mutate the map.
+    ///
+    /// **This reads memory, not the store** — the same source of truth
+    /// resolution uses, so a read-then-write through this method cannot
+    /// disagree with what a later resolve does in this process. It can be
+    /// stale with respect to another replica, which makes any such sequence
+    /// last-writer-wins; that is the documented behaviour of this whole
+    /// surface (`register_scoped` is an upsert) and not something a caller
+    /// should try to repair with optimistic concurrency.
+    pub fn registration_at_scope(
+        &self,
+        scope: &McpScope,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ScopedRegistration> {
+        self.servers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&scope_key(scope, name))
+            .filter(|entry| {
+                entry.visibility.masks_parent_scope() || !is_expired(&entry.upstream, now)
+            })
+            .map(|entry| ScopedRegistration {
+                scope: scope.clone(),
+                name: name.to_string(),
+                url: entry.upstream.url.clone(),
+                policy: entry.upstream.policy.clone(),
+                headers: entry.upstream.headers.clone(),
+                visibility: entry.visibility.clone(),
+                source: entry.upstream.source,
+                expires_at: entry.upstream.expires_at,
+            })
+    }
+
     /// Look up `name` at exactly one scope level (no chain-walking). Returns
     /// `None` when absent at this level (the walk should continue to the
-    /// parent), `Some(None)` when the entry here is a `Visibility::Shadowed`
-    /// tombstone (the walk must stop, resolving to nothing), and
-    /// `Some(Some(upstream))` when a live, visible, unexpired entry is
-    /// found. An unexpired visible entry that has expired is lazily dropped
-    /// and treated as absent.
+    /// parent), `Some(None)` when the entry here masks its parent scope — a
+    /// `Visibility::Shadowed` tombstone or a `Visibility::Disabled` pause,
+    /// exactly the set [`Visibility::masks_parent_scope`] names — so the
+    /// walk must stop, resolving to nothing, and `Some(Some(upstream))`
+    /// when a live, visible, unexpired entry is found. A visible entry that
+    /// has expired is lazily dropped and treated as absent.
     ///
-    /// The `Shadowed` check runs **before** the expiry check: a tombstone's
-    /// own `expires_at` (inherited from the registration it replaced, or
-    /// set directly via `register_scoped`) must never cause it to be
-    /// lazily pruned and the walk to fall through to the parent scope. A
-    /// tombstone that could expire would let a tenant's deregistered,
+    /// The masking check runs **before** the expiry check: a masking row's
+    /// own `expires_at` (inherited from the registration it replaced or
+    /// paused, or set directly via `register_scoped`) must never cause it to
+    /// be lazily pruned and the walk to fall through to the parent scope. A
+    /// mask that could expire would let a tenant's deregistered or paused,
     /// TTL'd entry silently unmask a differently-credentialed fleet
     /// registration once its clock ran out — exactly the failure this
-    /// resolver exists to prevent.
+    /// resolver exists to prevent, and the sharper of the two for a paused
+    /// row, since the tenant has been told that server is off.
     fn lookup_scope_level(
         &self,
         level: &McpScope,
@@ -1009,7 +1377,7 @@ impl McpRegistry {
         let key = scope_key(level, name);
         let mut guard = self.servers.write().unwrap_or_else(PoisonError::into_inner);
         match guard.get(&key) {
-            Some(entry) if entry.visibility == Visibility::Shadowed => Some(None),
+            Some(entry) if entry.visibility.masks_parent_scope() => Some(None),
             Some(entry) if is_expired(&entry.upstream, now) => {
                 guard.remove(&key);
                 None
@@ -1081,13 +1449,43 @@ fn is_expired(entry: &RegisteredUpstream, now: DateTime<Utc>) -> bool {
     is_expiry_past(entry.expires_at, now)
 }
 
-/// Same boundary as [`is_expired`], for a [`ScopedRegistration`] fresh out
-/// of the store rather than an already-constructed [`RegisteredUpstream`]
-/// — used by [`McpRegistry::hydrate`] to skip a persisted row that is
-/// already past its expiry instead of loading it only to immediately
-/// re-expire it.
-fn is_registration_expired(reg: &ScopedRegistration, now: DateTime<Utc>) -> bool {
+/// Whether `reg`'s lease has elapsed as of `now`, on the **one** boundary
+/// (`now >= expires_at`) every expiry decision in this crate shares — used
+/// by [`McpRegistry::hydrate`] to skip a persisted row that is already past
+/// its expiry rather than loading it only to re-expire it immediately.
+///
+/// `pub` because a caller that writes a row has to be able to ask the same
+/// question the resolver will ask of it. The tenant-facing update route
+/// needs exactly this: an `enabled: true` on a row whose lease elapsed
+/// while it was paused would write a `Visible` row that neither serves (the
+/// resolver prunes it) nor masks (it is not a masking visibility), and
+/// resolution would walk straight past it to a differently-credentialed
+/// parent scope. Answering that with a second, locally-written `now >=
+/// expires_at` in the gateway would be a copy of this boundary that could
+/// drift from it, which is the thing [`is_expiry_past`]'s own doc exists to
+/// prevent.
+pub fn is_registration_expired(reg: &ScopedRegistration, now: DateTime<Utc>) -> bool {
     is_expiry_past(reg.expires_at, now)
+}
+
+/// Whether a row read back out of the store is still current as of `now`
+/// and so belongs in the in-memory map — the single predicate
+/// [`McpRegistry::hydrate`] and [`McpRegistry::resync`] share.
+///
+/// A masking row is current **whatever its `expires_at`**. That exemption
+/// is [`Visibility::is_expiry_exempt`]'s, deliberately called rather than
+/// re-spelled as a `matches!` on the masking variants: five readers across
+/// three crates share that one definition precisely so a sixth cannot
+/// narrow it by accident, and a mask dropped for being expired is not a
+/// stale row tidied up — it is a mask removed, after which the scope
+/// resolves at its parent's differently-credentialed upstream while the
+/// tenant believes the server is paused or gone.
+///
+/// Extracted when `resync` became the second caller: two copies of this
+/// disjunction, one per read path, is exactly how that exemption would
+/// come back half-present.
+fn is_current_as_of(reg: &ScopedRegistration, now: DateTime<Utc>) -> bool {
+    reg.visibility.is_expiry_exempt() || !is_registration_expired(reg, now)
 }
 
 #[cfg(test)]
@@ -2061,5 +2459,292 @@ mod tests {
         assert!(r
             .resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
             .is_none());
+    }
+
+    /// A `Visibility::Disabled` row terminates the ancestor walk exactly as a
+    /// `Shadowed` tombstone does.
+    ///
+    /// This is the whole isolation claim of the disabled state. If a disabled
+    /// row fell through to the parent scope instead, a tenant that believes
+    /// it has paused its own `github` server would silently be routed to the
+    /// *operator's* fleet-scoped `github`, with the operator's credentials —
+    /// strictly worse than the bug tombstones exist to prevent, because here
+    /// the tenant has been told the server is off.
+    ///
+    /// The negative assertion maps to `url` rather than using `is_none()` so
+    /// that a regression reports *which* upstream leaked, not merely that
+    /// something resolved.
+    #[tokio::test]
+    async fn a_disabled_row_blocks_inheritance_rather_than_exposing_the_parent() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        )
+        .await;
+        assert!(
+            r.register_scoped(scoped(
+                McpScope::tenant("acme"),
+                "github",
+                "https://tenant.internal/mcp",
+                Visibility::Disabled,
+            ))
+            .await
+        );
+
+        assert_eq!(
+            r.resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+                .map(|upstream| upstream.url),
+            None,
+            "a Disabled row must terminate the walk at its own scope, not fall through to the \
+             fleet's differently-credentialed registration of the same name"
+        );
+
+        // Positive control: the mask is scope-local. A second tenant with no
+        // row of its own still inherits the fleet seed, so the assertion above
+        // is pinning the disabled row's masking and not a registry in which
+        // nothing resolves at all.
+        assert_eq!(
+            r.resolve_scoped_at(&McpScope::tenant("other"), "github", now)
+                .expect("a tenant with no row of its own must still inherit the fleet seed")
+                .url,
+            "https://fleet.internal/mcp"
+        );
+    }
+
+    /// The `Disabled` check, like the `Shadowed` one, runs **before**
+    /// `lookup_scope_level`'s expiry check.
+    ///
+    /// A disabled row carrying an elapsed `expires_at` is not what the
+    /// tenant-facing pause route produces any more — it clears the lease, as
+    /// `deregister_scoped` does for a tombstone — but it is still a row this
+    /// resolver can be handed: an older build wrote pauses with their
+    /// leases intact, and `register_scoped` takes any caller's
+    /// `ScopedRegistration` verbatim, as this test does. If the expiry check
+    /// ran first, such a row would be lazily pruned and the walk would fall
+    /// straight through to the parent: a paused server would quietly
+    /// un-pause itself, pointed at someone else's upstream, the moment its
+    /// old clock ran out. The ordering is what makes that unreachable
+    /// regardless of which writer produced the row.
+    #[tokio::test]
+    async fn a_disabled_row_with_a_past_expiry_still_blocks_inheritance() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        )
+        .await;
+
+        assert!(
+            r.register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("acme"),
+                name: "github".to_string(),
+                url: "https://tenant.internal/mcp".to_string(),
+                policy: None,
+                headers: HashMap::new(),
+                visibility: Visibility::Disabled,
+                source: RegistrationSource::Runtime,
+                expires_at: Some(now - chrono::Duration::seconds(10)),
+            })
+            .await
+        );
+
+        assert_eq!(
+            r.resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+                .map(|upstream| upstream.url),
+            None,
+            "a Disabled row must keep blocking inheritance once its inherited expires_at is in \
+             the past, rather than being lazily pruned and un-masking the parent"
+        );
+    }
+
+    /// `registration_at_scope` answers "what do I own *here*", which is a
+    /// different question from "what would this scope dial" — and the
+    /// difference is exactly what an update route needs.
+    ///
+    /// Three properties, none of which `resolve_scoped_detailed_at` has: a
+    /// masking row is returned rather than hidden, an ancestor's row is not,
+    /// and the full row (visibility, source, expiry, credential) comes back
+    /// so a caller rewriting it can carry forward what it is not changing.
+    #[tokio::test]
+    async fn registration_at_scope_sees_a_masking_row_and_never_an_ancestors() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        let tenant = McpScope::tenant("acme");
+
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        )
+        .await;
+
+        // A tenant with no row of its own owns nothing here, however much it
+        // *resolves* through the fleet seed above.
+        assert!(
+            r.registration_at_scope(&tenant, "github", now).is_none(),
+            "an inherited fleet row must not be reported as the tenant's own — updating it \
+             would create a tenant row, not update one"
+        );
+        assert!(r
+            .resolve_scoped_at(&tenant, "github", now)
+            .is_some_and(|upstream| upstream.url == "https://fleet.internal/mcp"));
+
+        // Paused, with a credential and an already-elapsed inherited TTL: the
+        // shape a rotation on a disabled integration actually meets.
+        assert!(
+            r.register_scoped(ScopedRegistration {
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer tenant-key".to_string()
+                )]),
+                expires_at: Some(now - chrono::Duration::seconds(10)),
+                ..scoped(
+                    tenant.clone(),
+                    "github",
+                    "https://tenant.internal/mcp",
+                    Visibility::Disabled,
+                )
+            })
+            .await
+        );
+
+        let own = r
+            .registration_at_scope(&tenant, "github", now)
+            .expect("a paused row is still a row the tenant owns, and resolution cannot see it");
+        assert_eq!(own.scope, tenant);
+        assert_eq!(own.url, "https://tenant.internal/mcp");
+        assert_eq!(own.visibility, Visibility::Disabled);
+        assert_eq!(
+            own.headers.get("authorization").map(String::as_str),
+            Some("Bearer tenant-key"),
+            "the retained credential is what makes the pause reversible"
+        );
+        assert_eq!(
+            own.expires_at,
+            Some(now - chrono::Duration::seconds(10)),
+            "a masking row is returned whatever its expiry — nothing reads a mask's expiry, and \
+             dropping it here would make a rotation on a paused row impossible"
+        );
+
+        // The fleet row is still reachable as the fleet's own, so the None
+        // above is about ownership and not about an empty registry.
+        assert!(r
+            .registration_at_scope(&McpScope::fleet(), "github", now)
+            .is_some());
+    }
+
+    /// An expired `Visible` row is reported absent, so this accessor agrees
+    /// with what a resolving read of the same name concludes. It does not
+    /// prune the row, though: a read that answers a question must not also
+    /// mutate the map.
+    #[tokio::test]
+    async fn registration_at_scope_reports_an_expired_visible_row_absent_without_pruning_it() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        let tenant = McpScope::tenant("acme");
+
+        assert!(
+            r.register_scoped(ScopedRegistration {
+                expires_at: Some(now - chrono::Duration::seconds(10)),
+                ..scoped(
+                    tenant.clone(),
+                    "crm",
+                    "https://crm.example.com/mcp",
+                    Visibility::Visible,
+                )
+            })
+            .await
+        );
+
+        assert!(
+            r.registration_at_scope(&tenant, "crm", now).is_none(),
+            "an expired live row is gone as far as every read is concerned"
+        );
+        // Unexpired as of a moment before it lapsed: still there, so the row
+        // was filtered rather than removed by the call above.
+        assert!(r
+            .registration_at_scope(&tenant, "crm", now - chrono::Duration::seconds(20))
+            .is_some());
+    }
+
+    /// A `Disabled` registration is validated exactly as a `Visible` one is
+    /// — it does **not** take the tombstone's validation short-circuit.
+    ///
+    /// A tombstone is exempt because its `url`/`headers` are never read back
+    /// out by anything. A disabled row's are: its entire purpose is to be
+    /// returned to `Visible` later, at which point those very fields become
+    /// live. Accepting a malformed URL or a CRLF-bearing header here would
+    /// bank a defect that surfaces only when the row is switched back on,
+    /// with no error at the point the mistake was actually made.
+    #[tokio::test]
+    async fn a_disabled_registration_still_validates_its_url_and_headers() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+
+        // A fleet seed, so the "nothing was stored" assertion below has
+        // something to fall through to: a rejected registration must leave no
+        // mask behind.
+        r.register(
+            "github".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        )
+        .await;
+
+        let disabled_with = |url: &str, headers: HashMap<String, String>| ScopedRegistration {
+            scope: McpScope::tenant("acme"),
+            name: "github".to_string(),
+            url: url.to_string(),
+            policy: None,
+            headers,
+            visibility: Visibility::Disabled,
+            source: RegistrationSource::Runtime,
+            expires_at: None,
+        };
+
+        assert_eq!(
+            r.register_scoped_detailed(disabled_with("not-a-url", HashMap::new()))
+                .await,
+            RegisterOutcome::Invalid,
+            "a Disabled registration must not be exempted from url validation the way a \
+             Shadowed tombstone is"
+        );
+        assert_eq!(
+            r.register_scoped_detailed(disabled_with(
+                "https://tenant.internal/mcp",
+                HashMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer injected\r\nx-evil: 1".to_string(),
+                )]),
+            ))
+            .await,
+            RegisterOutcome::Invalid,
+            "a Disabled registration must not be exempted from outbound header validation \
+             either — those headers go on the wire the moment it is re-enabled"
+        );
+
+        // Neither rejection may have been written: a rejected row that landed
+        // anyway would mask the fleet seed while reporting Invalid.
+        assert_eq!(
+            r.resolve_scoped_at(&McpScope::tenant("acme"), "github", now)
+                .expect("a rejected Disabled registration must not have been stored as a mask")
+                .url,
+            "https://fleet.internal/mcp"
+        );
+
+        // Positive control: a well-formed Disabled registration is accepted.
+        assert_eq!(
+            r.register_scoped_detailed(disabled_with(
+                "https://tenant.internal/mcp",
+                HashMap::from([("Authorization".to_string(), "Bearer kept".to_string())]),
+            ))
+            .await,
+            RegisterOutcome::Registered,
+        );
     }
 }

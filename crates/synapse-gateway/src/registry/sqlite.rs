@@ -15,8 +15,10 @@
 //!   why, and for why this is about primary-key totality, not about SQLite
 //!   being unable to express `IS NOT DISTINCT FROM` (it can, via `IS ?`).
 //!   [`scope_part_to_col`]/[`col_to_scope_part`] are the one pair of
-//!   functions that encode/decode this; every other field is stored as
-//!   given. `upsert` calls `McpScope::validate` *before* either function
+//!   functions that encode/decode this; every other field but `headers` is
+//!   stored as given, and `headers` has its own encoding for its own
+//!   reason — see the note below this list.
+//!   `upsert` calls `McpScope::validate` *before* either function
 //!   runs, so an empty-string `tenant`/`workspace` — which this encoding
 //!   cannot distinguish from `None` — is rejected rather than silently
 //!   aliasing a different, real scope.
@@ -29,17 +31,28 @@
 //!   serves both `get` and `list_for_scope`.
 //!
 //! `get`/`list_for_scope`/`list_all` all read with a bare `SELECT *` and no
-//! `visibility` filter: a `Visibility::Shadowed` tombstone is a present row
-//! like any other, and filtering it out of any of them would resurrect
-//! exactly what the tombstone exists to suppress. `list_all` orders by the
+//! `visibility` filter: a `Visibility::Shadowed` tombstone and a
+//! `Visibility::Disabled` pause are both present rows like any other, and
+//! filtering either out of any of them would resurrect exactly what the row
+//! exists to suppress — and, for a disabled row, would also lose the
+//! credential a caller re-enables it with. `list_all` orders by the
 //! primary key's own columns (`tenant, workspace, name`), so it is served by
 //! that same index without a separate sort pass, same as `list_for_scope`.
 //!
 //! The conversion helpers this backend shares byte-for-byte with
 //! `postgres.rs` (`scope_part_to_col`, `col_to_scope_part`, `to_text`,
-//! `parse_ts`, `visibility_to_str`/`_from_str`, `source_to_str`/`_from_str`,
+//! `parse_ts`, `headers_to_column`/`headers_from_column`,
+//! `visibility_to_str`/`_from_str`, `source_to_str`/`_from_str`,
 //! `db_err`) live in `super` (`registry/mod.rs`), not duplicated here — see
 //! that module's own doc for why.
+//!
+//! **The `headers` note the scope bullet above defers to.** That column
+//! carries a tenant's own outbound `Authorization`, so with
+//! `SYNAPSE_REGISTRY_ENCRYPTION_KEY` configured it is written as a
+//! `v1:`-prefixed AES-256-GCM value rather than as given; with the key
+//! unset it is the bare JSON object it has always been. A read accepts
+//! both, which is what lets a deployment adopt encryption without a
+//! migration — see `headers_to_column`/`headers_from_column`.
 
 use std::str::FromStr;
 
@@ -49,20 +62,21 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 
 use synapse_registration_store::{
-    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration, Visibility,
+    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration,
 };
 
 use super::{
-    col_to_scope_part, db_err, list_all_fetch_limit, parse_ts, scope_part_to_col,
-    skip_undecodable_row, source_from_str, source_to_str, to_text, visibility_from_str,
-    visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
+    col_to_scope_part, db_err, decode_fallible_columns, headers_to_column, list_all_fetch_limit,
+    scope_part_to_col, skip_undecodable_row, source_to_str, sweepable_visibilities, to_text,
+    visibility_from_str, visibility_to_str, warn_if_list_all_truncated, DecodedColumns,
+    StoredColumns, MAX_LIST_ALL_ROWS,
 };
 
 /// A row's `(tenant, workspace, name)` identity, rendered for a log line
 /// about a row that failed to decode — see [`skip_undecodable_row`].
 ///
 /// Reads only the three primary-key columns, which are plain `TEXT` and so
-/// still decode when `expires_at`, `headers`, `visibility` or `source` does
+/// still decode when `expires_at`, `headers` or `source` does
 /// not; `unwrap_or_default` covers the case where even those are
 /// unreadable, since a log line about an unidentifiable row still beats no
 /// log line.
@@ -83,6 +97,31 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
     let source_col: String = row.try_get("source").map_err(db_err)?;
     let headers_col: String = row.try_get("headers").map_err(db_err)?;
     let expires_at_col: Option<String> = row.try_get("expires_at").map_err(db_err)?;
+    // Decoded first, and that order is load-bearing: it is the input the
+    // retain-or-refuse rule reads, and `visibility_from_str` is total, so it
+    // is always in hand before any fallible column is decided about.
+    let visibility = visibility_from_str(&visibility_col);
+    // **Every fallible column is decoded here, before the struct literal,
+    // and none of them is `?`-ed inside it.** Struct-literal fields evaluate
+    // in source order, so a retain-or-refuse rule applied to one field was
+    // simply undone by the next field's `?` — see
+    // `decode_fallible_columns`, which is where that whole class now lives.
+    // `row_identity` is passed as a closure, so it is only paid for on a row
+    // that actually failed, and a decode failure names its row without the
+    // error itself ever having seen the column.
+    let DecodedColumns {
+        headers,
+        source,
+        expires_at,
+    } = decode_fallible_columns(
+        || row_identity(row),
+        &visibility,
+        StoredColumns {
+            headers: &headers_col,
+            source: &source_col,
+            expires_at: expires_at_col.as_deref(),
+        },
+    )?;
 
     Ok(ScopedRegistration {
         scope: McpScope {
@@ -92,11 +131,10 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
         name: row.try_get("name").map_err(db_err)?,
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
-        headers: serde_json::from_str(&headers_col)
-            .map_err(|e| RegistrationStoreError::Backend(format!("parse headers: {e}")))?,
-        visibility: visibility_from_str(&visibility_col)?,
-        source: source_from_str(&source_col)?,
-        expires_at: expires_at_col.map(|s| parse_ts(&s)).transpose()?,
+        headers,
+        visibility,
+        source,
+        expires_at,
     })
 }
 
@@ -172,8 +210,10 @@ impl RegistrationStore for SqliteRegistrationStore {
         // cross-tenant-write guard review found missing here).
         reg.scope.validate()?;
 
-        let headers = serde_json::to_string(&reg.headers)
-            .map_err(|e| RegistrationStoreError::Backend(format!("serialize headers: {e}")))?;
+        // Both backends encode this column through the one shared seam —
+        // see `headers_to_column` for the `v1:` form marker and why
+        // encryption is opt-in.
+        let headers = headers_to_column(&reg.headers)?;
 
         sqlx::query(
             "INSERT INTO mcp_registrations \
@@ -301,16 +341,24 @@ impl RegistrationStore for SqliteRegistrationStore {
         // present-day `now` and this very statement deleted a live
         // registration as though it had expired.
         //
-        // `visibility <> ?` excludes a `Shadowed` tombstone regardless of
-        // its own `expires_at` — see the trait doc on `delete_expired` for
+        // `visibility IN (?)` names the states this sweep may delete, which
+        // leaves every row that masks its parent scope — a `Shadowed`
+        // tombstone and a `Disabled` pause alike — untouched regardless of
+        // its own `expires_at`; see the trait doc on `delete_expired` for
         // why deleting one here would let a restart or a later replica's
         // hydrate fall through to a differently-credentialed parent scope.
+        // An allow-list and not the deny-list of exempt values it used to
+        // be: see [`sweepable_visibilities`] for the version-skew case the
+        // two predicates answer differently, and why only this one fails
+        // safe. The values come from there so this backend and
+        // `postgres.rs` cannot disagree about the set.
+        let [visible] = sweepable_visibilities();
         let result = sqlx::query(
             "DELETE FROM mcp_registrations \
-             WHERE expires_at IS NOT NULL AND expires_at <= ? AND visibility <> ?",
+             WHERE expires_at IS NOT NULL AND expires_at <= ? AND visibility IN (?)",
         )
         .bind(to_text(now))
-        .bind(visibility_to_str(&Visibility::Shadowed))
+        .bind(visible)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -329,10 +377,12 @@ impl RegistrationStore for SqliteRegistrationStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{is_list_all_truncated, list_all_fetch_limit};
+    use super::super::{
+        is_list_all_truncated, list_all_fetch_limit, list_all_truncations, parse_ts,
+    };
     use super::*;
     use std::collections::HashMap;
-    use synapse_registration_store::RegistrationSource;
+    use synapse_registration_store::{RegistrationSource, Visibility};
 
     async fn store() -> SqliteRegistrationStore {
         SqliteRegistrationStore::connect("sqlite::memory:")
@@ -354,11 +404,25 @@ mod tests {
     }
 
     /// The `LIMIT` on the unscoped read is real: with three rows present and
-    /// a cap of two, `list_all` returns two.
+    /// a cap of two, `list_all` returns two — **and that truncation reaches
+    /// the counter both metric reporters read.**
     ///
     /// Exercised through [`list_all_capped`] with a small cap rather than
     /// through `list_all` with its production 50_000, which would need
     /// 50_001 inserts to say the same thing.
+    ///
+    /// The counter assertion is a strict *increase*, not an exact delta, and
+    /// the difference is the whole point. `LIST_ALL_TRUNCATIONS` is
+    /// process-global and only ever incremented, so `after > before` cannot
+    /// fail spuriously however many other threads in this binary bump it
+    /// meanwhile — whereas an exact delta is precisely the coupling that
+    /// made `super::tests::a_truncating_unscoped_read_is_counted_and_a_full_one_is_not`
+    /// flaky, and which that test shed by asserting on a return value
+    /// instead. This is the only coverage of the `fetch_add` itself: the
+    /// return value a caller sees is the *predicate's* answer, which a build
+    /// that never touched the counter would still get right, while
+    /// `main.rs`'s post-boot report and every re-sync tick's delta have
+    /// nothing to read but the counter.
     #[tokio::test]
     async fn an_unscoped_read_stops_at_its_row_cap() {
         let store = store().await;
@@ -366,12 +430,19 @@ mod tests {
             store.upsert(&registration(name)).await.expect("upsert");
         }
 
+        let truncations_before = list_all_truncations();
         let rows = list_all_capped(&store.pool, 2).await.expect("list_all");
 
         assert_eq!(
             rows.len(),
             2,
             "the unscoped read must stop at its cap, not return every row: {rows:?}"
+        );
+        assert!(
+            list_all_truncations() > truncations_before,
+            "a truncating read must increment LIST_ALL_TRUNCATIONS: that counter is the whole \
+             transport between a backend that truncated and the two places that report it — \
+             `main.rs`'s post-boot read and each re-sync tick's delta"
         );
 
         // The probe row is counted, not returned: at a cap of three the same
@@ -450,6 +521,109 @@ mod tests {
             vec!["good-row"],
             "the decodable row must still hydrate and the undecodable one must be skipped: \
              {rows:?}"
+        );
+    }
+
+    /// base64("ABCDEFGHIJKLMNOPQRSTUVWXYZ") — valid base64 that is not a
+    /// ciphertext any key produces, so a `v1:` column carrying it is
+    /// undecodable in *both* configurations: with no key the read is refused
+    /// for the absent key, and with any key the AEAD tag refuses it.
+    const UNDECODABLE_PAYLOAD: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+
+    /// Writes a row whose `headers` column this process cannot decode.
+    ///
+    /// Raw SQL because `upsert` can only ever write a form this same process
+    /// can read back: the shape under test is a row written under a
+    /// `SYNAPSE_REGISTRY_ENCRYPTION_KEY` this process does not have, which
+    /// is what key rotation or an unset key produces.
+    async fn insert_undecodable_row(store: &SqliteRegistrationStore, name: &str, visibility: &str) {
+        sqlx::query(
+            "INSERT INTO mcp_registrations \
+             (tenant, workspace, name, url, policy, headers, visibility, source, expires_at) \
+             VALUES ('cap-tenant', '', ?, 'https://x.internal/mcp', NULL, ?, ?, 'runtime', NULL)",
+        )
+        .bind(name)
+        .bind(format!("v1:{UNDECODABLE_PAYLOAD}"))
+        .bind(visibility)
+        .execute(&store.pool)
+        .await
+        .expect("insert a row whose headers column this process cannot decode");
+    }
+
+    /// A **masking** row whose headers cannot be decoded is kept as masking,
+    /// with an empty header map, rather than refused.
+    ///
+    /// Nothing in resolution reads a masking row's headers
+    /// (`lookup_scope_level` answers `Some(None)` on
+    /// `masks_parent_scope()` and never touches the upstream), so the
+    /// unreadable credential costs this row nothing — whereas refusing the
+    /// row would, on the boot path, drop it and un-mask the scope onto its
+    /// parent's differently-credentialed registration. Both masking
+    /// visibilities are asserted, because both retain headers and so both
+    /// can reach this state.
+    #[tokio::test]
+    async fn an_undecodable_headers_column_on_a_masking_row_is_kept_as_masking() {
+        let store = store().await;
+        insert_undecodable_row(&store, "tombstoned-row", "shadowed").await;
+        insert_undecodable_row(&store, "paused-row", "disabled").await;
+
+        for (name, expected) in [
+            ("tombstoned-row", Visibility::Shadowed),
+            ("paused-row", Visibility::Disabled),
+        ] {
+            let row = store
+                .get(&McpScope::tenant("cap-tenant"), name)
+                .await
+                .expect("a masking row must not be refused for an unreadable credential")
+                .expect("the row must still be present");
+            assert_eq!(
+                row.visibility, expected,
+                "the row must come back with the visibility that saved it"
+            );
+            assert!(
+                row.headers.is_empty(),
+                "an unreadable credential must become an empty map, never a partial one: {:?}",
+                row.headers
+            );
+        }
+
+        assert_eq!(
+            store
+                .list_all()
+                .await
+                .expect("the unscoped read must not fail either")
+                .len(),
+            2,
+            "both masking rows must hydrate, since dropping either is what loses a mask"
+        );
+    }
+
+    /// A **non-masking** row whose headers cannot be decoded is still
+    /// refused, and the refusal names the row — `tenant`, `workspace`,
+    /// `name` — and nothing of the column itself.
+    ///
+    /// The counterpart to the case above, and the reason the rule is not
+    /// simply "retain everything": a `Visible` row served with an empty
+    /// header map would dial its upstream unauthenticated.
+    #[tokio::test]
+    async fn an_undecodable_headers_column_fails_naming_the_row_and_nothing_of_the_column() {
+        const PAYLOAD: &str = UNDECODABLE_PAYLOAD;
+        let store = store().await;
+        insert_undecodable_row(&store, "unreadable-row", "visible").await;
+
+        let rendered = store
+            .get(&McpScope::tenant("cap-tenant"), "unreadable-row")
+            .await
+            .expect_err("an undecodable headers column must fail a scope-exact read")
+            .to_string();
+
+        assert!(
+            rendered.contains("cap-tenant") && rendered.contains("unreadable-row"),
+            "the failure must name the row an operator has to go and fix: {rendered}"
+        );
+        assert!(
+            !rendered.contains(PAYLOAD),
+            "the failure must not echo any part of the stored value: {rendered}"
         );
     }
 

@@ -129,18 +129,23 @@ atribución.
 
 Consulta [Registro MCP](../synapse-family/mcp/registration.md#durable-registration-store) para el
 modelo de alcances que estas variables hacen duradero, y la
-[hoja de ruta de MCP](../synapse-family/mcp/roadmap.md) para lo que *no* hacen entre réplicas.
+[hoja de ruta de MCP](../synapse-family/mcp/roadmap.md) para lo que sí y lo que no es entre réplicas.
 
 | Variable | Valor por defecto | Descripción |
 |---|---|---|
-| `SYNAPSE_REGISTRY_BACKEND` | — | Almacén duradero para los registros de servidores MCP con alcance por tenant: `sqlite` o `postgres`. Sin definir o vacío no conecta ningún almacén y el registro se queda solo en memoria, exactamente como antes: los registros creados en caliente se pierden al reiniciar. Un valor que nombre un backend con el que este binario no se compiló (`registrations-sqlite` / `registrations-postgres`, ninguna de ellas feature por defecto) detiene el gateway al arrancar. |
+| `SYNAPSE_REGISTRY_BACKEND` | — | Almacén duradero para los registros de servidores MCP con alcance por tenant: `sqlite` o `postgres`. Sin definir o vacío no conecta ningún almacén y el registro se queda solo en memoria, exactamente como antes: los registros creados en caliente se pierden al reiniciar. Un valor que nombre un backend con el que este binario no se compiló detiene el gateway al arrancar: `registrations-sqlite` **sí** es una feature de Cargo por defecto, así que una compilación estándar —incluida la imagen publicada— sirve `sqlite`, mientras que `registrations-postgres` es opcional y **la imagen publicada no la activa**. Por tanto `postgres` exige una compilación que añada la feature a la lista `--features` de [`crates/synapse-gateway/Dockerfile`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/Dockerfile), que hoy cubre solo los backends del ledger (`ledger-postgres ledger-pubsub ledger-sns`); ten en cuenta que el *ledger* de Postgres y el *almacén de registros* de Postgres son features distintas y tener el primero no te da el segundo. |
 | `SYNAPSE_REGISTRY_DSN` | — | Cadena de conexión del almacén de registros, con su propio pool, independiente de los de `SYNAPSE_LEDGER_*` y `SYNAPSE_TASKS_*`. Obligatoria en cuanto se define `SYNAPSE_REGISTRY_BACKEND`: nombrar un backend sin un DSN no vacío detiene el gateway al arrancar en lugar de ejecutarse en silencio sin almacén. Ambos backends crean su esquema al conectar, así que no hay un paso de migración aparte. |
 | `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS` | `60` | Cada cuántos segundos un worker en segundo plano borra del almacén las filas de registro caducadas. Solo se arranca cuando hay un almacén conectado. `0` desactiva el barrido por completo; un valor que no sea un entero no negativo cae en silencio al valor por defecto en lugar de impedir el arranque. Registra `synapse_registry_expiry_sweep_total{outcome}`. |
+| `SYNAPSE_REGISTRY_RESYNC_SECS` | — (desactivado) | Cada cuántos segundos una réplica en ejecución relee el almacén, de modo que un registro, una pausa o una baja hechos en otra réplica lleguen a esta **sin reiniciarla**. Sin definir, vacío, `0` o cualquier valor que no sea un entero no negativo lo deja desactivado, que es el comportamiento previo; solo se arranca cuando hay un almacén conectado. Registra `synapse_registry_resync_total{outcome}`, uno por ciclo; un ciclo cuya lectura alcanzó el tope de 50 000 filas se cuenta en `synapse_registry_list_all_truncated_total`, que también se incrementa una vez por cada lectura truncada en el arranque y por tanto informa del tope aunque esta variable no esté definida. |
+| `SYNAPSE_REGISTRY_ENCRYPTION_KEY` | — (desactivado) | Clave AES-256-GCM para la columna `headers` de salida del almacén de registros: 32 bytes crudos en base64 estándar con relleno canónico (`openssl rand -base64 32`). **Sin definir o vacía, esas credenciales se escriben en texto claro, y ese es el valor por defecto**; definirla cifra las filas escritas *a partir de ese momento* como `v1:<base64(nonce ‖ texto cifrado ‖ tag)>`, con un nonce nuevo por escritura. Las lecturas aceptan ambas formas, así que no hay migración, pero tampoco hay **relleno retroactivo**, y rotar la clave destruye el texto plano de toda fila escrita con la anterior. Solo se lee cuando `SYNAPSE_REGISTRY_BACKEND` nombra un backend; un valor que no sea base64 estándar, o que no decodifique a exactamente 32 bytes, detiene el gateway al arrancar. Véase [Credenciales en reposo](../synapse-family/mcp/registration.md#credentials-at-rest). |
 
-Los registros se cargan del almacén a memoria **una sola vez, al arrancar**, antes de reconciliar
+Los registros se cargan del almacén a memoria al arrancar, antes de reconciliar
 `config/mcp.toml` y los CRDs `SynapseMcpServer`, de modo que una entrada declarativa anula de forma
 determinista una fila persistida obsoleta con el mismo nombre. Una recarga en caliente vuelve a
-reconciliar las fuentes declarativas pero nunca relee el almacén.
+reconciliar las fuentes declarativas pero nunca relee el almacén. `SYNAPSE_REGISTRY_RESYNC_SECS`
+añade una relectura periódica que sí lo hace: mantiene a las entradas declarativas ganando sobre las
+filas persistidas con el mismo nombre y nunca revierte una escritura que esta réplica acaba de
+hacer.
 
 ## Tareas A2A duraderas {#a2a-durable-tasks}
 

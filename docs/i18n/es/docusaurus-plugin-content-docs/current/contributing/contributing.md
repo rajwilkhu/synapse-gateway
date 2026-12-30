@@ -26,7 +26,7 @@ Código de conducta.
 git clone https://github.com/sustentabilitas/synapse-gateway.git
 cd synapse-gateway
 
-# Compila todos los crates del workspace (features por defecto del gateway: server + ledger-sqlite)
+# Compila todos los crates del workspace (features por defecto del gateway: server + ledger-sqlite + registrations-sqlite)
 cargo build
 
 # Ejecuta la batería de tests

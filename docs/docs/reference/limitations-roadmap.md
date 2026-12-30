@@ -68,9 +68,11 @@ explains each gap.
 
 ## Operations {#operations}
 
-- **Dynamic A2A and MCP registries are in memory, per instance.** Agents and MCP servers
-  registered at runtime through `/internal/a2a/agents` or `/internal/mcp/servers` exist only on
-  the instance that received the call, and are lost on restart. Declare shared fleet-wide entries
+- **The dynamic A2A registry is in memory, per instance.** Agents registered at runtime through
+  `/internal/a2a/agents` exist only on the instance that received the call, and are lost on
+  restart. The MCP registry is the same **unless `SYNAPSE_REGISTRY_BACKEND` attaches a durable
+  store**, which makes runtime MCP registrations survive a restart and be shared between replicas —
+  though not instantly; see [synapse-mcp](#synapse-mcp) below. Declare shared fleet-wide entries
   in `a2a.toml` and `mcp.toml` or via `SynapseA2aAgent` and `SynapseMcpServer` Kubernetes CRDs
   (`SYNAPSE_K8S_WATCH=true`); see
   [Running more than one instance](../deployment/production-checklist.md#running-more-than-one-instance)
@@ -90,17 +92,30 @@ supported:
   at its own `/mcp/<server>` path.
 - **SSE back-compat** for upstream servers that speak only the legacy HTTP+SSE transport.
 - **Resources, prompts, and other MCP capabilities** beyond `tools/list` and `tools/call`.
-- **Cross-replica propagation of runtime registrations.** With `SYNAPSE_REGISTRY_BACKEND` set,
+- **Immediate cross-replica propagation of runtime registrations.** With
+  `SYNAPSE_REGISTRY_BACKEND` set,
   registrations made through `POST /mcp/servers` or `POST /internal/mcp/servers` are durable and
-  shared through the registration store and survive a restart, but a running replica loads that
-  store only at boot — not on a reload — so a registration made on one replica becomes visible to
-  the others when they restart. Without the variable set, runtime registrations are in memory only.
+  shared through the registration store and survive a restart. A running replica re-reads that
+  store at boot and, where `SYNAPSE_REGISTRY_RESYNC_SECS` is set, on that interval — never on a
+  reload — so a registration made on one replica reaches the others within one interval, or only
+  when they restart if the re-sync is left off (the default). Without the backend variable set,
+  runtime registrations are in memory only.
 - **Delegated user OAuth to upstream MCP servers.** No user-consent flow, authorization-code
   exchange, per-user token store, or refresh handling; an OAuth-protected upstream needs a static
   credential in a registration's `headers`.
 - **Metering and ledgering on the self-service registration routes** (`POST /mcp/servers`,
-  `GET`/`DELETE /mcp/servers/{name}`): no quota lease, request metrics, `mcp_call` ledger rows, or
-  Service Extension callout. The catalog and `/mcp/{server}` data plane have all of those.
+  `GET`/`PUT`/`DELETE /mcp/servers/{name}`): no quota lease, request metrics, `mcp_call` ledger
+  rows, or Service Extension callout. The catalog and `/mcp/{server}` data plane have all of those.
+- **No way to list a tenant's paused servers.** A server paused with
+  `PUT /mcp/servers/{name}` (`"enabled": false`) is readable by name through
+  `GET /mcp/servers/{name}` but is deliberately absent from the catalog, which omits every
+  non-serving row. Nothing enumerates them; see
+  [Registration](../synapse-family/mcp/registration.md#pausing-and-resuming).
+- **No backfill for at-rest credential encryption.** `SYNAPSE_REGISTRY_ENCRYPTION_KEY` is off by
+  default, and when set it encrypts only rows written from then on — rows already stored, tombstones
+  included, stay in cleartext until something rewrites them. Rotating the key destroys the plaintext
+  of rows written under the old one. See
+  [Credentials at rest](../synapse-family/mcp/registration.md#credentials-at-rest).
 - **Concurrent bindings in standalone `mcp_gateway_router`.** While `synapse-gateway` pools up to
   256 concurrent multi-tenant upstream sessions, standalone `synapse-mcp::mcp_gateway_router`
   uses `synapse-context`'s `ContextStore` (one active identity overlay per sandbox process).

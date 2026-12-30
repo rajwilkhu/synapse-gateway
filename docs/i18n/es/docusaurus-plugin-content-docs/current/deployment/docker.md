@@ -187,6 +187,14 @@ Para construir una imagen más pequeña con menos backends de registro de costes
 `--features` de
 [`crates/synapse-gateway/Dockerfile`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/Dockerfile).
 
+Hay una feature que hay que **añadir** a esa misma lista en lugar de recortarla:
+`registrations-postgres`. Las tres features anteriores son backends del *registro de costes*, y
+las del almacén de registros de servidores son distintas, así que la imagen publicada sirve
+`SYNAPSE_REGISTRY_BACKEND=sqlite` (gracias a la `registrations-sqlite` predeterminada) y **falla al
+arrancar con `SYNAPSE_REGISTRY_BACKEND=postgres`**. Un almacén de registros en Postgres requiere una
+compilación que añada `registrations-postgres`; véase
+[Registro](../synapse-family/mcp/registration.md#durable-registration-store).
+
 ## Ejecutar el proxy {#run-the-proxy}
 
 `synapse-proxy` es un sidecar de proxy inverso independiente, no forma parte del gateway. Su

@@ -397,7 +397,14 @@ impl ReloadCoordinator {
         // flip-flopping depending on call order. Hydrating only ever happens
         // here, once, at boot — `reload()` below calls `reconcile_declarative`
         // again on every reload, but never re-hydrates, so a declarative row
-        // that wins here keeps winning on every subsequent reload too. See
+        // that wins here keeps winning on every subsequent reload too.
+        //
+        // Task 5: the periodic `McpRegistry::resync`
+        // (`SYNAPSE_REGISTRY_RESYNC_SECS`) *does* re-read the store after
+        // this point, so call ordering is no longer the only thing holding
+        // that invariant up — `resync` keeps the declarative row winning by
+        // an explicit rule of its own, which is where to look if this ever
+        // regresses. See
         // `McpRegistry::reconcile_declarative`'s own doc for the full
         // reasoning. A reachable store that errors mid-hydrate fails boot
         // outright, the same treatment `tasks::connect_store`'s own connect
@@ -1826,9 +1833,17 @@ policy = "ma_pol"
     /// Task 7, Important 4: declarative MCP config must deterministically
     /// win over whatever a prior process (or another replica) persisted
     /// for the same fleet-scoped name — not merely at this one boot, but
-    /// by construction, because `bootstrap_with_tracer` hydrates *before*
-    /// its first `reconcile_declarative` and never re-hydrates on a later
-    /// `reload()`. A store seeded with a `Runtime`-sourced "erp" row (as
+    /// at every later `reload()` too, because `bootstrap_with_tracer`
+    /// hydrates *before* its first `reconcile_declarative` and `reload()`
+    /// re-reconciles without re-hydrating.
+    ///
+    /// Ordering is no longer the whole story, and this test does not cover
+    /// the rest of it: `McpRegistry::resync` re-reads the store on a timer
+    /// where `SYNAPSE_REGISTRY_RESYNC_SECS` is set, and holds the same
+    /// invariant by its own rule instead — asserted by
+    /// `a_resync_leaves_a_declarative_row_winning_over_a_persisted_runtime_row`
+    /// in `tests/mcp_registration_persistence.rs`, since nothing here
+    /// spawns that task. A store seeded with a `Runtime`-sourced "erp" row (as
     /// if an operator had registered it through the admin API before this
     /// `mcp.toml` existed, or before it was last changed) must not survive
     /// the declarative reconcile that immediately follows hydration.

@@ -42,6 +42,10 @@ quotas are controlled by [`quotas.toml`](../configuration/quotas-and-rate-limiti
 | `POST` | `/internal/mcp/servers` | Register an upstream MCP server (admin listener, `SYNAPSE_ADMIN_ADDR`). |
 | `DELETE` | `/internal/mcp/servers/{name}` | Remove an upstream MCP server (admin listener, `SYNAPSE_ADMIN_ADDR`). |
 | `GET` | `/mcp/servers` | List authorized MCP servers (with gateway-rewritten `endpoint_url`s). |
+| `POST` | `/mcp/servers` | Register an MCP server owned by the caller's own tenant or workspace scope. |
+| `GET` | `/mcp/servers/{name}` | Read one registration the caller resolves: its own tenant's row in full, an inherited operator row as its name only. |
+| `PUT` | `/mcp/servers/{name}` | Update, pause (`"enabled": false`) or resume a registration at **exactly** the caller's own scope. |
+| `DELETE` | `/mcp/servers/{name}` | Tombstone a registration at **exactly** the caller's own scope. |
 | `POST` / `GET` / `DELETE` | `/mcp/{server}` | Governed MCP Streamable HTTP proxy (`tools/list`, `tools/call`, SSE notifications, session close). |
 | `POST` | `/internal/reload` | Atomically hot-reload configuration files and Kubernetes CRDs (admin listener, `SYNAPSE_ADMIN_ADDR`). |
 | `GET` | `/internal/reload/status` | Inspect active configuration revision, counts, and last reload error (admin listener, `SYNAPSE_ADMIN_ADDR`). |

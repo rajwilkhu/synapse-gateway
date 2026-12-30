@@ -22,7 +22,11 @@
 //! version table to catch. The one-time cost is that every value this
 //! backend binds or reads is a `&str`/`String`, including `expires_at`:
 //! `to_text`/`parse_ts` below are the same RFC3339-round-trip pair
-//! `sqlite.rs` uses, not `sqlx`'s native `TIMESTAMPTZ` binding. That gives
+//! `sqlite.rs` uses, not `sqlx`'s native `TIMESTAMPTZ` binding
+//! (`headers_to_column`/`headers_from_column` are shared with it for the
+//! same reason, and for a sharper one: a backend that encrypted that column
+//! while the other did not would write a table neither could fully read).
+//! That gives
 //! up a native timestamp type's binary compactness and type-checked
 //! comparisons; it does not give up correctness, since both sides of every
 //! comparison (`expires_at <= $1` in `delete_expired`) go through the same
@@ -71,13 +75,14 @@ use sqlx::postgres::{PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 
 use synapse_registration_store::{
-    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration, Visibility,
+    McpScope, RegistrationStore, RegistrationStoreError, ScopedRegistration,
 };
 
 use super::{
-    col_to_scope_part, db_err, list_all_fetch_limit, parse_ts, scope_part_to_col,
-    skip_undecodable_row, source_from_str, source_to_str, to_text, visibility_from_str,
-    visibility_to_str, warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
+    col_to_scope_part, db_err, decode_fallible_columns, headers_to_column, list_all_fetch_limit,
+    scope_part_to_col, skip_undecodable_row, source_to_str, sweepable_visibilities, to_text,
+    visibility_from_str, visibility_to_str, warn_if_list_all_truncated, DecodedColumns,
+    StoredColumns, MAX_LIST_ALL_ROWS,
 };
 
 /// `sqlite.rs`'s `row_identity`, for `PgRow` — see its doc.
@@ -98,6 +103,27 @@ fn row_to_registration(row: &PgRow) -> Result<ScopedRegistration, RegistrationSt
     let source_col: String = row.try_get("source").map_err(db_err)?;
     let headers_col: String = row.try_get("headers").map_err(db_err)?;
     let expires_at_col: Option<String> = row.try_get("expires_at").map_err(db_err)?;
+    // Decoded first — see `sqlite.rs`'s identical binding for why that order
+    // is load-bearing.
+    let visibility = visibility_from_str(&visibility_col);
+    // See `sqlite.rs`'s identical call: one shared seam decodes every
+    // fallible column and decides, from the visibility alone, whether an
+    // undecodable one keeps the row as masking or refuses it, before any
+    // struct literal can `?` a retained row away. A failure names the row
+    // and nothing of the column.
+    let DecodedColumns {
+        headers,
+        source,
+        expires_at,
+    } = decode_fallible_columns(
+        || row_identity(row),
+        &visibility,
+        StoredColumns {
+            headers: &headers_col,
+            source: &source_col,
+            expires_at: expires_at_col.as_deref(),
+        },
+    )?;
 
     Ok(ScopedRegistration {
         scope: McpScope {
@@ -107,11 +133,10 @@ fn row_to_registration(row: &PgRow) -> Result<ScopedRegistration, RegistrationSt
         name: row.try_get("name").map_err(db_err)?,
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
-        headers: serde_json::from_str(&headers_col)
-            .map_err(|e| RegistrationStoreError::Backend(format!("parse headers: {e}")))?,
-        visibility: visibility_from_str(&visibility_col)?,
-        source: source_from_str(&source_col)?,
-        expires_at: expires_at_col.map(|s| parse_ts(&s)).transpose()?,
+        headers,
+        visibility,
+        source,
+        expires_at,
     })
 }
 
@@ -158,8 +183,10 @@ impl RegistrationStore for PostgresRegistrationStore {
         // insufficient.
         reg.scope.validate()?;
 
-        let headers = serde_json::to_string(&reg.headers)
-            .map_err(|e| RegistrationStoreError::Backend(format!("serialize headers: {e}")))?;
+        // The same shared write-side seam `sqlite.rs` uses — see
+        // `headers_to_column`; two backends encoding this column
+        // differently would write a table neither could fully read.
+        let headers = headers_to_column(&reg.headers)?;
 
         sqlx::query(
             "INSERT INTO mcp_registrations \
@@ -274,15 +301,22 @@ impl RegistrationStore for PostgresRegistrationStore {
         // sides agree lexicographically and chronologically, and
         // `sqlite.rs`'s identical comment for the inclusivity rationale.
         //
-        // `visibility <> $2` excludes a `Shadowed` tombstone regardless of
-        // its own `expires_at` — see the trait doc on `delete_expired` and
-        // `sqlite.rs`'s identical predicate for why.
+        // `visibility IN ($2)` names the states this sweep may delete,
+        // leaving every row that masks its parent scope — a `Shadowed`
+        // tombstone and a `Disabled` pause alike — untouched regardless of
+        // its own `expires_at`; see the trait doc on `delete_expired` and
+        // `sqlite.rs`'s identical predicate for why. An allow-list rather
+        // than the deny-list of exempt values it used to be: see
+        // [`sweepable_visibilities`], shared with that backend so the two
+        // cannot disagree about the set, for the version-skew case the two
+        // shapes answer differently.
+        let [visible] = sweepable_visibilities();
         let result = sqlx::query(
             "DELETE FROM mcp_registrations \
-             WHERE expires_at IS NOT NULL AND expires_at <= $1 AND visibility <> $2",
+             WHERE expires_at IS NOT NULL AND expires_at <= $1 AND visibility IN ($2)",
         )
         .bind(to_text(now))
-        .bind(visibility_to_str(&Visibility::Shadowed))
+        .bind(visible)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
