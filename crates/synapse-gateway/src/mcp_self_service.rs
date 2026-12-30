@@ -134,6 +134,15 @@ struct RegisterRequest {
     ttl_seconds: Option<u64>,
     #[serde(default)]
     policy: Option<String>,
+    /// The caller's read-only declaration for this server. A plain `bool`
+    /// with a `false` default rather than an `Option`, because `POST` writes
+    /// a whole row and so has no stored value to keep — contrast
+    /// [`UpdateRequest::read_only`], where absent must mean keep.
+    ///
+    /// Synapse does not act on this; see
+    /// [`synapse_registration_store::ScopedRegistration::read_only`].
+    #[serde(default)]
+    read_only: bool,
     #[serde(default)]
     headers: HashMap<String, String>,
 }
@@ -211,6 +220,22 @@ struct UpdateRequest {
     url: String,
     #[serde(default, deserialize_with = "present_even_if_null")]
     policy: Option<Option<String>>,
+    /// The caller's read-only declaration — **absent keeps** whatever the
+    /// row already holds.
+    ///
+    /// Unlike `headers`, this field *is* readable through `GET`, so a
+    /// replace semantic would at least be constructible here; the
+    /// write-only argument above does not apply. It is still absent-keeps,
+    /// for the two reasons that already govern `policy`: a caller must not
+    /// be asked to reason about absent-keeps for one field and
+    /// absent-clears for its neighbour in one body, and a credential
+    /// rotation that silently un-declared a server read-only is the same
+    /// class of quiet weakening as one that silently dropped its governance
+    /// policy. The test
+    /// `an_update_without_read_only_keeps_the_stored_flag` fails first if
+    /// this is ever "simplified" to `#[serde(default)] bool`.
+    #[serde(default)]
+    read_only: Option<bool>,
     #[serde(default)]
     headers: Option<HashMap<String, String>>,
     #[serde(default)]
@@ -238,6 +263,7 @@ impl std::fmt::Debug for UpdateRequest {
         f.debug_struct("UpdateRequest")
             .field("url", &self.url)
             .field("policy", &self.policy)
+            .field("read_only", &self.read_only)
             .field("headers", &self.headers.as_ref().map(RedactedHeaders))
             .field("enabled", &self.enabled)
             .finish()
@@ -251,6 +277,7 @@ impl std::fmt::Debug for RegisterRequest {
             .field("url", &self.url)
             .field("ttl_seconds", &self.ttl_seconds)
             .field("policy", &self.policy)
+            .field("read_only", &self.read_only)
             .field("headers", &RedactedHeaders(&self.headers))
             .finish()
     }
@@ -875,7 +902,12 @@ fn scoped_registration(scope: &McpScope, url: String, req: RegisterRequest) -> S
         // `normalize_policy` itself, and duplicating it here is one more
         // place for the two to drift.
         policy: req.policy,
-        read_only: false,
+        // Taken from the body, never inherited. A `POST` over a name whose
+        // previous row was deregistered finds a `Shadowed` tombstone that
+        // *did* retain the old flag, and this row replaces it outright — a
+        // re-registration is a fresh declaration, not an amendment to the
+        // one the tenant deleted.
+        read_only: req.read_only,
         headers: req.headers,
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
@@ -1296,6 +1328,7 @@ fn updated_registration(existing: ScopedRegistration, req: UpdateRequest) -> Sco
     ScopedRegistration {
         url: req.url,
         policy: req.policy.unwrap_or(existing.policy),
+        read_only: req.read_only.unwrap_or(existing.read_only),
         headers: req.headers.unwrap_or(existing.headers),
         visibility,
         expires_at,
@@ -1460,6 +1493,16 @@ fn discloses_full_detail(origin: &McpScope, caller_scope: &McpScope) -> bool {
 /// Outbound `headers` are omitted in **both** cases — they are upstream
 /// credentials, and no caller of this route has any business reading them
 /// back, not even the registration's owner.
+///
+/// `read_only` follows `url`/`policy`/`source`, not `headers`: it is in the
+/// own-row body and absent from the inherited one. A fleet row's flag is
+/// always `false` and an operator has no way to set it otherwise (see
+/// `fleet_registration`), so reporting it on an inherited row would state a
+/// property of the operator's registration that the operator never chose —
+/// a field that looks like a declaration while carrying no decision. The
+/// agent-facing catalog does report it for every entry, inherited rows
+/// included, because that surface exists to be filtered on; this one exists
+/// to show a tenant what it itself registered.
 fn found(name: &str, resolved: &ResolvedRegistration, caller_scope: &McpScope) -> Response {
     let upstream = &resolved.upstream;
     match discloses_full_detail(&resolved.origin, caller_scope) {
@@ -1467,6 +1510,7 @@ fn found(name: &str, resolved: &ResolvedRegistration, caller_scope: &McpScope) -
             "name": name,
             "url": upstream.url,
             "policy": upstream.policy,
+            "read_only": upstream.read_only,
             "source": source_json(&upstream.source),
             "inherited": false,
             // Always `true` on this path: resolution returns live rows only,
@@ -1520,6 +1564,7 @@ fn paused(name: &str, row: &ScopedRegistration) -> Response {
         "name": name,
         "url": row.url,
         "policy": row.policy,
+        "read_only": row.read_only,
         "source": source_json(&row.source),
         "inherited": false,
         "enabled": false,
@@ -1783,6 +1828,7 @@ mod tests {
             url: "https://crm.example.com/mcp".to_string(),
             ttl_seconds: None,
             policy: None,
+            read_only: true,
             headers: HashMap::from([("authorization".to_string(), "Bearer hunter2".to_string())]),
         };
         let dbg = format!("{req:?}");
@@ -1914,6 +1960,7 @@ mod tests {
             UpdateRequest {
                 url: "https://new.example.com/mcp".to_string(),
                 policy: Some(Some("strict-tools".to_string())),
+                read_only: Some(false),
                 headers: Some(HashMap::from([(
                     "authorization".to_string(),
                     "Bearer new".to_string(),
@@ -1954,6 +2001,7 @@ mod tests {
             UpdateRequest {
                 url: "https://new.example.com/mcp".to_string(),
                 policy: None,
+                read_only: None,
                 headers: None,
                 enabled: None,
             },
@@ -1968,12 +2016,17 @@ mod tests {
             Some("lenient"),
             "and an absent `policy` must not silently drop a governance policy"
         );
+        assert!(
+            kept.read_only,
+            "nor an absent `read_only` silently un-declare a server read-only"
+        );
 
         let cleared = updated_registration(
             existing_row(),
             UpdateRequest {
                 url: "https://new.example.com/mcp".to_string(),
                 policy: Some(None),
+                read_only: Some(false),
                 headers: Some(HashMap::new()),
                 enabled: None,
             },
@@ -1983,6 +2036,11 @@ mod tests {
             "an explicit empty map is how a caller clears the credential deliberately"
         );
         assert_eq!(cleared.policy, None, "and an explicit null clears a policy");
+        assert!(
+            !cleared.read_only,
+            "and an explicit `false` un-declares a read-only server, so absent-keeps does not \
+             make the flag unsettable"
+        );
     }
 
     /// The deserializer's half of the same rule: a missing field and an
@@ -2123,6 +2181,7 @@ mod tests {
             UpdateRequest {
                 url: "https://new.example.com/mcp".to_string(),
                 policy: None,
+                read_only: None,
                 headers: None,
                 enabled: Some(false),
             },
@@ -2139,6 +2198,7 @@ mod tests {
             UpdateRequest {
                 url: "https://new.example.com/mcp".to_string(),
                 policy: None,
+                read_only: None,
                 headers: None,
                 enabled: Some(true),
             },
@@ -2155,6 +2215,7 @@ mod tests {
         let req = UpdateRequest {
             url: "https://crm.example.com/mcp".to_string(),
             policy: None,
+            read_only: Some(true),
             headers: Some(HashMap::from([(
                 "authorization".to_string(),
                 "Bearer hunter2".to_string(),

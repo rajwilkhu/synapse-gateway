@@ -3763,3 +3763,371 @@ async fn a_workspace_tombstone_still_masks_a_paused_tenant_row() {
     let (status, _) = get_server(&app, &[("x-synapse-tenant", "tenant-a")], "crm").await;
     assert_eq!(status, StatusCode::OK);
 }
+
+// --- `read_only`: a declaration Synapse stores and reports but never acts
+// on. These tests pin custody — that the flag arrives, persists, survives an
+// update that does not mention it, and comes back out — and deliberately
+// assert nothing about enforcement, because there is none to assert. ---
+
+/// `POST` defaults `read_only` to `false` and honours an explicit `true`.
+///
+/// Both halves matter: the default is what keeps every existing client's
+/// bodies meaning exactly what they meant before the field existed, and the
+/// explicit case is what the feature is for.
+#[tokio::test]
+async fn a_post_defaults_read_only_to_false_and_honours_an_explicit_true() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    let (status, bytes) = post_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        &json!({ "name": "crm", "url": "https://crm.example.com/mcp" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        !store
+            .last_upsert()
+            .expect("an accepted registration must be written through")
+            .read_only,
+        "a body that says nothing about read_only must persist false"
+    );
+
+    let (status, bytes) = post_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        &json!({
+            "name": "reporting",
+            "url": "https://reporting.example.com/mcp",
+            "read_only": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        store
+            .last_upsert()
+            .expect("an accepted registration must be written through")
+            .read_only,
+        "an explicit read_only: true must reach the store"
+    );
+}
+
+/// An update that does not mention `read_only` keeps the stored value.
+///
+/// This is the same shape as the defect that made `{"url": …, "enabled":
+/// false}` destroy the credential a pause exists to preserve: an absent
+/// field read as "replace with the type's default". A caller rotating a URL
+/// on a read-only integration must not silently un-declare it.
+#[tokio::test]
+async fn an_update_without_read_only_keeps_the_stored_flag() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("tenant-a"),
+                name: "crm".to_string(),
+                url: "https://old.example.com/mcp".to_string(),
+                policy: None,
+                read_only: true,
+                headers: HashMap::new(),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+    );
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "crm",
+        &json!({ "url": "https://new.example.com/mcp" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    let persisted = store
+        .last_upsert()
+        .expect("an accepted update must write the row through to the store");
+    assert_eq!(persisted.url, "https://new.example.com/mcp");
+    assert!(
+        persisted.read_only,
+        "an absent read_only must keep the stored declaration, not reset it to the default"
+    );
+}
+
+/// An explicit `false` clears the flag — absent-keeps must not become
+/// unsettable.
+#[tokio::test]
+async fn an_update_can_clear_read_only_with_an_explicit_false() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("tenant-a"),
+                name: "crm".to_string(),
+                url: "https://crm.example.com/mcp".to_string(),
+                policy: None,
+                read_only: true,
+                headers: HashMap::new(),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+    );
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "crm",
+        &json!({ "url": "https://crm.example.com/mcp", "read_only": false }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        !store
+            .last_upsert()
+            .expect("an accepted update must write the row through")
+            .read_only,
+        "an explicit false must clear the declaration"
+    );
+}
+
+/// A `GET` of the caller's own live row reports `read_only`.
+#[tokio::test]
+async fn a_get_of_an_own_row_returns_read_only() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("tenant-a"),
+                name: "crm".to_string(),
+                url: "https://crm.example.com/mcp".to_string(),
+                policy: None,
+                read_only: true,
+                headers: HashMap::new(),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+    );
+
+    let (status, bytes) = get_server(&app, &[("x-synapse-tenant", "tenant-a")], "crm").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body.get("read_only"),
+        Some(&json!(true)),
+        "an own-row GET must report the declaration the tenant set: {body}"
+    );
+}
+
+/// A `GET` of a **paused** own row reports `read_only` too — the paused body
+/// is the one a management UI reads to decide whether to offer a resume.
+#[tokio::test]
+async fn a_get_of_a_paused_own_row_returns_read_only() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("tenant-a"),
+                name: "crm".to_string(),
+                url: "https://crm.example.com/mcp".to_string(),
+                policy: None,
+                read_only: true,
+                headers: HashMap::new(),
+                visibility: Visibility::Disabled,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+    );
+
+    let (status, bytes) = get_server(&app, &[("x-synapse-tenant", "tenant-a")], "crm").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body.get("enabled"), Some(&json!(false)), "{body}");
+    assert_eq!(
+        body.get("read_only"),
+        Some(&json!(true)),
+        "a paused own row must still report the declaration: {body}"
+    );
+}
+
+/// A `GET` of an **inherited** row omits `read_only`, exactly as it omits
+/// `url`, `policy` and `source`.
+///
+/// Not an oversight: a fleet row's flag is always `false` and an operator
+/// cannot set it otherwise, so reporting it here would state a property of
+/// the operator's registration that the operator never chose.
+#[tokio::test]
+async fn a_get_of_an_inherited_row_omits_read_only() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+
+    registry
+        .register(
+            "fleet-wide".to_string(),
+            "https://fleet.internal/mcp".to_string(),
+            None,
+        )
+        .await;
+
+    let (status, bytes) = get_server(&app, &[("x-synapse-tenant", "tenant-a")], "fleet-wide").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body.get("inherited"), Some(&json!(true)), "{body}");
+    assert_eq!(
+        body.get("read_only"),
+        None,
+        "the inherited body carries a name and nothing else: {body}"
+    );
+}
+
+/// A non-boolean `read_only` is refused with `422 invalid_request_body`,
+/// never coerced and never a `500`.
+///
+/// `422`, not `400`, and that distinction is this surface's existing
+/// contract rather than anything this field introduces: `400
+/// invalid_json_body` is for bytes that are not JSON at all, while a
+/// syntactically valid body whose field has the wrong type is axum's
+/// `JsonDataError` and answers `422 invalid_request_body`. `read_only`
+/// inherits both, which is the point of adding no new refusal code for it —
+/// a client already mapping these two codes needs no change.
+#[tokio::test]
+async fn a_non_boolean_read_only_is_refused_as_an_invalid_request_body() {
+    let registry = Arc::new(McpRegistry::new());
+    let app = build_app(registry.clone());
+
+    let (status, bytes) = request_raw(
+        &app,
+        "POST",
+        "/mcp/servers",
+        &[("x-synapse-tenant", "tenant-a")],
+        Some("application/json"),
+        r#"{"name":"crm","url":"https://crm.example.com/mcp","read_only":"yes"}"#,
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a string where a boolean belongs must be refused, not coerced: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body.pointer("/error/code"),
+        Some(&json!("invalid_request_body")),
+        "the refusal must carry the existing wrong-type code rather than a new one: {body}"
+    );
+
+    assert!(
+        registry
+            .resolve_scoped_at(&McpScope::tenant("tenant-a"), "crm", chrono::Utc::now())
+            .is_none(),
+        "a refused registration must not have been stored"
+    );
+}
+
+/// Re-registering a deleted name does **not** inherit the tombstone's
+/// `read_only`.
+///
+/// `deregister_scoped`'s tombstone retains the flag deliberately (so the
+/// deleted row still describes what was deleted), which makes this the
+/// reachable hazard: a tenant that deletes a read-only server and registers
+/// a new one under the same name must get the new body's declaration, not
+/// the dead row's. A re-registration is a fresh declaration, not an
+/// amendment.
+#[tokio::test]
+async fn re_registering_a_deleted_name_does_not_inherit_the_tombstones_read_only() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("tenant-a"),
+                name: "crm".to_string(),
+                url: "https://crm.example.com/mcp".to_string(),
+                policy: None,
+                read_only: true,
+                headers: HashMap::new(),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+    );
+
+    let (status, bytes) = delete_server(&app, &[("x-synapse-tenant", "tenant-a")], "crm").await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        store
+            .last_upsert()
+            .expect("a deregistration writes a tombstone")
+            .read_only,
+        "positive control: the tombstone itself must retain the flag"
+    );
+    store.forget_last_upsert();
+
+    let (status, bytes) = post_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        &json!({ "name": "crm", "url": "https://crm-v2.example.com/mcp" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        !store
+            .last_upsert()
+            .expect("the re-registration must be written through")
+            .read_only,
+        "the new row must take its declaration from its own body, not from the tombstone it \
+         replaced"
+    );
+}
