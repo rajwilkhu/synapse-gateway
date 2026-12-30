@@ -133,6 +133,10 @@ fn row_to_registration(row: &PgRow) -> Result<ScopedRegistration, RegistrationSt
         name: row.try_get("name").map_err(db_err)?,
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
+        // `?` inside this literal where the three columns above may not be —
+        // see `sqlite.rs`'s identical binding for why a `BOOLEAN NOT NULL`
+        // has nothing for the retain-or-refuse rule to decide.
+        read_only: row.try_get("read_only").map_err(db_err)?,
         headers,
         visibility,
         source,
@@ -170,8 +174,63 @@ impl PostgresRegistrationStore {
             .await
             .map_err(|e| RegistrationStoreError::Backend(e.to_string()))?;
 
+        ensure_read_only_column(&pool).await?;
+
         Ok(Self { pool })
     }
+}
+
+/// Apply `0004_mcp_registrations_read_only.sql` unless its column is already
+/// there — `sqlite.rs`'s `ensure_read_only_column` carries the full
+/// reasoning, including why the guard lives in each backend rather than in
+/// the one shared SQL file.
+///
+/// Postgres *does* have `ADD COLUMN IF NOT EXISTS`, so this backend alone
+/// could have been idempotent in SQL. It is not written that way because the
+/// statement lives in a file `sqlite.rs` loads too, and the alternative —
+/// one file per backend — is exactly the hand-synced duplication this
+/// module's own doc exists to argue against. The concurrent-boot race this
+/// guard forgives is also far more real here than on SQLite: several
+/// replicas against one database is the reason this backend exists.
+async fn ensure_read_only_column(pool: &PgPool) -> Result<(), RegistrationStoreError> {
+    match has_read_only_column(pool).await? {
+        true => Ok(()),
+        false => {
+            match sqlx::raw_sql(include_str!(
+                "../../migrations/0004_mcp_registrations_read_only.sql"
+            ))
+            .execute(pool)
+            .await
+            {
+                Ok(_) => Ok(()),
+                Err(add_failed) => has_read_only_column(pool)
+                    .await?
+                    .then_some(())
+                    .ok_or_else(|| RegistrationStoreError::Backend(add_failed.to_string())),
+            }
+        }
+    }
+}
+
+/// Whether `mcp_registrations` currently has a `read_only` column.
+///
+/// `to_regclass` rather than `information_schema.columns` filtered by
+/// `table_name`: `connect()` creates the table unqualified, so it lands in
+/// whichever schema `search_path` names first, and a bare `table_name`
+/// filter would also match a same-named table in a *different* schema —
+/// answering about a table this backend never reads. `to_regclass` resolves
+/// through the same `search_path` the unqualified `CREATE TABLE` did, and
+/// yields `NULL` (so `attrelid` matches nothing, and the answer is `false`)
+/// when no such table is visible at all.
+async fn has_read_only_column(pool: &PgPool) -> Result<bool, RegistrationStoreError> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+         WHERE attrelid = to_regclass('mcp_registrations') \
+           AND attname = 'read_only' AND NOT attisdropped)",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)
 }
 
 #[async_trait]
@@ -190,11 +249,12 @@ impl RegistrationStore for PostgresRegistrationStore {
 
         sqlx::query(
             "INSERT INTO mcp_registrations \
-             (tenant, workspace, name, url, policy, headers, visibility, source, expires_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
+             (tenant, workspace, name, url, policy, read_only, headers, visibility, source, expires_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) \
              ON CONFLICT (tenant, workspace, name) DO UPDATE SET \
                 url = excluded.url, \
                 policy = excluded.policy, \
+                read_only = excluded.read_only, \
                 headers = excluded.headers, \
                 visibility = excluded.visibility, \
                 source = excluded.source, \
@@ -205,6 +265,7 @@ impl RegistrationStore for PostgresRegistrationStore {
         .bind(&reg.name)
         .bind(&reg.url)
         .bind(&reg.policy)
+        .bind(reg.read_only)
         .bind(&headers)
         .bind(visibility_to_str(&reg.visibility))
         .bind(source_to_str(&reg.source))

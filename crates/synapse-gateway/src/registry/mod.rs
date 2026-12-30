@@ -1918,6 +1918,7 @@ mod tests {
                 name: "expired".to_string(),
                 url: "https://expired.internal/mcp".to_string(),
                 policy: None,
+                read_only: false,
                 headers: std::collections::HashMap::new(),
                 visibility: Visibility::Visible,
                 source: RegistrationSource::Runtime,

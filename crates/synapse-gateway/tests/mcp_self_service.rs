@@ -269,6 +269,7 @@ async fn seed(registry: &McpRegistry, scope: McpScope, name: &str, url: &str) {
                 name: name.to_string(),
                 url: url.to_string(),
                 policy: None,
+                read_only: false,
                 headers: HashMap::new(),
                 visibility: Visibility::Visible,
                 source: RegistrationSource::Runtime,
@@ -1614,6 +1615,7 @@ async fn a_hydrated_row_whose_name_was_never_validated_is_refused_with_the_name_
         name: "x bad".to_string(),
         url: "https://crm.example.com/mcp".to_string(),
         policy: None,
+        read_only: false,
         headers: HashMap::new(),
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
@@ -2456,6 +2458,7 @@ async fn seed_with(
                 name: name.to_string(),
                 url: url.to_string(),
                 policy: None,
+                read_only: false,
                 headers: headers
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -3003,6 +3006,7 @@ async fn an_update_without_headers_keeps_the_stored_credential() {
                 name: "crm".to_string(),
                 url: "https://old.example.com/mcp".to_string(),
                 policy: Some("strict-tools".to_string()),
+                read_only: false,
                 headers: HashMap::from([(
                     "authorization".to_string(),
                     "Bearer stored-key".to_string()
@@ -3067,6 +3071,7 @@ async fn an_update_with_explicit_empty_headers_clears_the_credential() {
                 name: "crm".to_string(),
                 url: "https://crm.example.com/mcp".to_string(),
                 policy: Some("strict-tools".to_string()),
+                read_only: false,
                 headers: HashMap::from([(
                     "authorization".to_string(),
                     "Bearer stored-key".to_string()
@@ -3413,6 +3418,7 @@ async fn pausing_a_server_clears_the_lease_it_was_registered_with() {
                 name: "crm".to_string(),
                 url: "https://crm.example.com/mcp".to_string(),
                 policy: None,
+                read_only: false,
                 headers: HashMap::from([("authorization".to_string(), "Bearer key".to_string())]),
                 visibility: Visibility::Visible,
                 source: RegistrationSource::Runtime,
@@ -3501,6 +3507,7 @@ async fn resuming_a_server_whose_lease_already_elapsed_is_refused() {
                 name: "github".to_string(),
                 url: "https://tenant.example.com/mcp".to_string(),
                 policy: None,
+                read_only: false,
                 headers: HashMap::from([(
                     "authorization".to_string(),
                     "Bearer tenant-key".to_string()
@@ -3613,6 +3620,7 @@ async fn a_resume_after_a_deletion_is_not_refused_by_a_lease_the_tombstone_clear
                 name: "github".to_string(),
                 url: "https://tenant.example.com/mcp".to_string(),
                 policy: None,
+                read_only: false,
                 headers: HashMap::from([(
                     "authorization".to_string(),
                     "Bearer tenant-key".to_string()

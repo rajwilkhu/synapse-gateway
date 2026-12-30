@@ -77,6 +77,77 @@ async fn postgres_store_passes_conformance() {
     run_conformance_suite(Arc::new(store)).await;
 }
 
+/// `PostgresRegistrationStore::connect` is idempotent across repeated calls —
+/// the `0004` `ALTER TABLE` is skipped on a database that already has the
+/// column rather than re-issued.
+///
+/// The SQLite half of this is
+/// `mcp_registration_persistence::connect_is_idempotent_across_repeated_calls`,
+/// and it cannot stand in for this one: the two backends' catalog queries
+/// share no code, and this one is the harder of the pair to get right.
+/// `information_schema.columns` filtered by `table_name` alone would answer
+/// about a same-named table in *any* schema, so a cluster with a
+/// `mcp_registrations` in some other schema would make the guard report
+/// "present" and skip an `ALTER` the table this backend actually reads still
+/// needs. `to_regclass` resolves through the same `search_path` that the
+/// unqualified `CREATE TABLE` in `0003` used, which is why the guard uses it.
+///
+/// Multiple replicas against one database is the whole reason this backend
+/// exists, so "the second process to start must not fail boot" is a
+/// first-class requirement here rather than an edge case.
+#[cfg(feature = "registrations-postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SYNAPSE_TEST_POSTGRES_DSN"]
+async fn postgres_connect_is_idempotent_across_repeated_calls() {
+    use synapse::registry::postgres::PostgresRegistrationStore;
+    use synapse_registration_store::{
+        McpScope, RegistrationSource, RegistrationStore, ScopedRegistration, Visibility,
+    };
+
+    let dsn = std::env::var("SYNAPSE_TEST_POSTGRES_DSN").unwrap_or_else(|_| {
+        panic!(
+            "postgres_connect_is_idempotent_across_repeated_calls requires \
+             SYNAPSE_TEST_POSTGRES_DSN to be set (you asked for it explicitly via --ignored)"
+        )
+    });
+
+    reset_postgres_schema(&dsn).await;
+
+    let first = PostgresRegistrationStore::connect(&dsn)
+        .await
+        .expect("first connect creates the table and adds the column");
+    first
+        .upsert(&ScopedRegistration {
+            scope: McpScope::tenant("idempotent-connect-tenant"),
+            name: "crm".to_string(),
+            url: "https://crm.internal/mcp".to_string(),
+            policy: None,
+            read_only: true,
+            headers: std::collections::HashMap::new(),
+            visibility: Visibility::Visible,
+            source: RegistrationSource::Runtime,
+            expires_at: None,
+        })
+        .await
+        .expect("upsert through the first connection");
+
+    // A second, independent connect against the same database — a second
+    // replica starting, or this one restarting.
+    let second = PostgresRegistrationStore::connect(&dsn)
+        .await
+        .expect("a second connect must skip the ALTER, not fail on a duplicate column");
+
+    assert!(
+        second
+            .get(&McpScope::tenant("idempotent-connect-tenant"), "crm")
+            .await
+            .expect("get through the second connection")
+            .expect("the row written by the first connection must be visible")
+            .read_only,
+        "the second connection must read the same flag the first one wrote"
+    );
+}
+
 /// `list_for_scope`'s query (`WHERE tenant = ? AND workspace = ? AND name >
 /// ? ORDER BY name ASC LIMIT ?`) must be served by an index range scan on
 /// `(tenant, workspace, name)` with no separate sort pass for `ORDER BY

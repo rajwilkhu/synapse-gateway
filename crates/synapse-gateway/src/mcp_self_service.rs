@@ -875,6 +875,7 @@ fn scoped_registration(scope: &McpScope, url: String, req: RegisterRequest) -> S
         // `normalize_policy` itself, and duplicating it here is one more
         // place for the two to drift.
         policy: req.policy,
+        read_only: false,
         headers: req.headers,
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
@@ -1881,6 +1882,11 @@ mod tests {
             name: "crm".to_string(),
             url: "https://old.example.com/mcp".to_string(),
             policy: Some("lenient".to_string()),
+            // `true`, not `false`: this fixture's whole purpose is that no
+            // carry-forward assertion can pass by coincidence, and a `false`
+            // here would be indistinguishable from a handler that dropped
+            // the field and rebuilt it from the type's default.
+            read_only: true,
             headers: HashMap::from([("authorization".to_string(), "Bearer old".to_string())]),
             visibility: Visibility::Disabled,
             source: RegistrationSource::Declarative,

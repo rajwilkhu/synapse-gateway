@@ -131,6 +131,17 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
         name: row.try_get("name").map_err(db_err)?,
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
+        // `?` inside this literal, which the block above forbids for
+        // `headers`, `source` and `expires_at` — and that is not the defect
+        // returning. Those three are *fallible per row*: a corrupt header
+        // ciphertext or an out-of-range timestamp is one row's bad content,
+        // and `?`-ing it here would drop a masking row and so remove
+        // protection, which is why `decode_fallible_columns` decides about
+        // them together. `read_only` is `BOOLEAN NOT NULL`: there is no
+        // per-row content that can fail to decode, only a whole-table type
+        // mismatch, which is a backend fault affecting every row alike and
+        // has nothing for a retain-or-refuse rule to decide.
+        read_only: row.try_get("read_only").map_err(db_err)?,
         headers,
         visibility,
         source,
@@ -197,8 +208,66 @@ impl SqliteRegistrationStore {
             .await
             .map_err(|e| RegistrationStoreError::Backend(e.to_string()))?;
 
+        ensure_read_only_column(&pool).await?;
+
         Ok(Self { pool })
     }
+}
+
+/// Apply `0004_mcp_registrations_read_only.sql` unless its column is already
+/// there.
+///
+/// **Why this guard is in Rust and not in the SQL.** `connect()` runs every
+/// migration file on *every* start — there is no runner and no version table
+/// — and `0001`-`0003` are all `CREATE TABLE IF NOT EXISTS`, so re-running
+/// them has always been free. `0004` is the repository's first `ALTER
+/// TABLE`, and SQLite has no `ADD COLUMN IF NOT EXISTS` to make it free the
+/// same way. Splitting the file per backend so that Postgres could use its
+/// own `IF NOT EXISTS` would give up the one-copy-of-the-schema property
+/// `postgres.rs`'s module doc exists to defend, so the dialect-specific part
+/// lives here instead, where each backend already knows its own catalog.
+///
+/// **The re-check after a failed `ALTER` is not belt-and-braces.** Two
+/// processes can both read the catalog, both see the column absent, and both
+/// issue the statement; the loser gets a duplicate-column error. Treating
+/// that as fatal would mean the second replica to start fails boot on a
+/// table that is, in fact, correct. So a failure is forgiven exactly when a
+/// second catalog read shows the column present — and only then, so that a
+/// genuine DDL failure (no permission to `ALTER`, say) still fails boot
+/// rather than leaving every later read to fail on a missing column.
+async fn ensure_read_only_column(pool: &SqlitePool) -> Result<(), RegistrationStoreError> {
+    match has_read_only_column(pool).await? {
+        true => Ok(()),
+        false => {
+            match sqlx::raw_sql(include_str!(
+                "../../migrations/0004_mcp_registrations_read_only.sql"
+            ))
+            .execute(pool)
+            .await
+            {
+                Ok(_) => Ok(()),
+                Err(add_failed) => has_read_only_column(pool)
+                    .await?
+                    .then_some(())
+                    .ok_or_else(|| RegistrationStoreError::Backend(add_failed.to_string())),
+            }
+        }
+    }
+}
+
+/// Whether `mcp_registrations` currently has a `read_only` column.
+///
+/// `pragma_table_info` as a table-valued function rather than the
+/// `PRAGMA table_info(...)` statement form, so the answer arrives as an
+/// ordinary scalar query this can `COUNT` and compare.
+async fn has_read_only_column(pool: &SqlitePool) -> Result<bool, RegistrationStoreError> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM pragma_table_info('mcp_registrations') WHERE name = 'read_only'",
+    )
+    .fetch_one(pool)
+    .await
+    .map(|count| count > 0)
+    .map_err(db_err)
 }
 
 #[async_trait]
@@ -217,11 +286,12 @@ impl RegistrationStore for SqliteRegistrationStore {
 
         sqlx::query(
             "INSERT INTO mcp_registrations \
-             (tenant, workspace, name, url, policy, headers, visibility, source, expires_at) \
-             VALUES (?,?,?,?,?,?,?,?,?) \
+             (tenant, workspace, name, url, policy, read_only, headers, visibility, source, expires_at) \
+             VALUES (?,?,?,?,?,?,?,?,?,?) \
              ON CONFLICT(tenant, workspace, name) DO UPDATE SET \
                 url = excluded.url, \
                 policy = excluded.policy, \
+                read_only = excluded.read_only, \
                 headers = excluded.headers, \
                 visibility = excluded.visibility, \
                 source = excluded.source, \
@@ -232,6 +302,7 @@ impl RegistrationStore for SqliteRegistrationStore {
         .bind(&reg.name)
         .bind(&reg.url)
         .bind(&reg.policy)
+        .bind(reg.read_only)
         .bind(&headers)
         .bind(visibility_to_str(&reg.visibility))
         .bind(source_to_str(&reg.source))
@@ -396,6 +467,7 @@ mod tests {
             name: name.to_string(),
             url: "https://cap.internal/mcp".to_string(),
             policy: None,
+            read_only: false,
             headers: HashMap::new(),
             visibility: Visibility::Visible,
             source: RegistrationSource::Runtime,

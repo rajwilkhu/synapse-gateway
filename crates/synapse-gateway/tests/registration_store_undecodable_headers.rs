@@ -135,6 +135,7 @@ fn fleet_seed(name: &str) -> ScopedRegistration {
         name: name.to_string(),
         url: FLEET_URL.to_string(),
         policy: None,
+        read_only: false,
         headers: HashMap::from([(
             "authorization".to_string(),
             "Bearer operator-credential".to_string(),

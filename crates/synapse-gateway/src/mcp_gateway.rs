@@ -2352,6 +2352,7 @@ mod tests {
                     name: "scoped-tool".into(),
                     url: format!("http://{addr}/mcp"),
                     policy: None,
+                    read_only: false,
                     headers: HashMap::new(),
                     visibility: Visibility::Visible,
                     source: RegistrationSource::Runtime,

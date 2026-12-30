@@ -381,6 +381,7 @@ fn visible(scope: McpScope, name: &str, url: &str) -> ScopedRegistration {
         name: name.to_string(),
         url: url.to_string(),
         policy: None,
+        read_only: false,
         headers: HashMap::new(),
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
