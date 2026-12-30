@@ -805,11 +805,21 @@ async fn strict_spiffe_dpop_mcp_discovery_credential_isolation_multi_tenant_and_
             "servers": [
                 {
                     "name": "erp",
-                    "endpoint_url": "https://gateway.acme.internal/mcp/erp"
+                    "endpoint_url": "https://gateway.acme.internal/mcp/erp",
+                    // Declaratively seeded, so `false`: no operator-facing
+                    // surface can declare a seed read-only. The field is
+                    // asserted here rather than relaxed to a partial match
+                    // because this assertion's job is to pin the catalog's
+                    // *whole* shape — that is what makes it the test which
+                    // notices a field being added, and a field being added
+                    // to this response is exactly what must not happen
+                    // unnoticed.
+                    "read_only": false
                 },
                 {
                     "name": "erp-secondary",
-                    "endpoint_url": "https://gateway.acme.internal/mcp/erp-secondary"
+                    "endpoint_url": "https://gateway.acme.internal/mcp/erp-secondary",
+                    "read_only": false
                 }
             ]
         })
