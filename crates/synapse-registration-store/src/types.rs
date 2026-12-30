@@ -234,9 +234,12 @@ impl Visibility {
     }
 
     /// Whether a row with this visibility must survive
-    /// [`crate::RegistrationStore::delete_expired`] and
-    /// `synapse_mcp::registry::McpRegistry::hydrate`'s expiry filter
-    /// regardless of its own `expires_at`.
+    /// [`crate::RegistrationStore::delete_expired`],
+    /// `synapse_mcp::registry::McpRegistry::hydrate`'s expiry filter, and
+    /// `synapse_mcp::registry::McpRegistry::resync`'s — the periodic
+    /// re-read applies the same predicate to the rows it brings back, so a
+    /// mask dropped there would be un-masked on a timer rather than only at
+    /// a restart — regardless of its own `expires_at`.
     ///
     /// Deliberately *defined as* [`Visibility::masks_parent_scope`] rather
     /// than listing the variants a second time: the two questions have one

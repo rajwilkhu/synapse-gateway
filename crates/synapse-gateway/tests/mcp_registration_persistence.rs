@@ -1057,6 +1057,70 @@ async fn a_resync_leaves_a_declarative_row_winning_over_a_persisted_runtime_row(
     );
 }
 
+/// The other half of that invariant, and the one a rule keyed on the stored
+/// `source` column gets wrong: a fleet row whose **stored** `source` is
+/// `declarative` but which no reconcile placed must still update on a later
+/// re-sync.
+///
+/// Such a row is not hypothetical. `deregister_scoped` carries
+/// `entry.upstream.source` forward into the tombstone it upserts, so an
+/// admin `DELETE` of a `config/mcp.toml` entry persists
+/// `{fleet, erp, source = declarative, Shadowed}` — indistinguishable, in
+/// the store, from a row a reconcile would place. Pinning it in memory
+/// would mean the fleet key the re-sync exists to converge is the one key
+/// it freezes: a later `POST /internal/mcp/servers` on another replica
+/// would never reach this one, with no metric and no log, until a restart.
+///
+/// This replica never calls `reconcile_declarative`, deliberately: the
+/// in-memory declarative pin is a stamp the reconcile sets, and the whole
+/// point here is that nothing set it.
+#[tokio::test]
+async fn a_store_sourced_declarative_fleet_row_still_updates_on_a_later_resync() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "resync-store-sourced-declarative.db");
+
+    let store: Arc<dyn RegistrationStore> =
+        Arc::new(SqliteRegistrationStore::connect(&dsn).await.unwrap());
+    // What an admin `DELETE` of a declarative entry leaves behind.
+    store
+        .upsert(&ScopedRegistration {
+            visibility: Visibility::Shadowed,
+            source: RegistrationSource::Declarative,
+            ..sample(McpScope::fleet(), "erp", "https://deleted-erp.internal/mcp")
+        })
+        .await
+        .unwrap();
+
+    let registry = McpRegistry::with_store(Arc::clone(&store));
+    assert_eq!(registry.hydrate().await.unwrap(), 1);
+    assert!(
+        registry.get("erp").is_none(),
+        "the tombstone must read as absent at the fleet scope, which has no parent to mask"
+    );
+
+    // Another replica re-registers the name at runtime.
+    store
+        .upsert(&sample(
+            McpScope::fleet(),
+            "erp",
+            "https://re-registered-erp.internal/mcp",
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        registry.resync().await.unwrap(),
+        1,
+        "a row no reconcile placed must be applied, whatever its stored source"
+    );
+    assert_eq!(
+        registry.get("erp").map(|upstream| upstream.url),
+        Some("https://re-registered-erp.internal/mcp".to_string()),
+        "a persisted `declarative`-sourced fleet row must not be pinned in memory: the key the \
+         re-sync exists to converge would be the one key it froze"
+    );
+}
+
 /// Addendum A: a masking row whose `expires_at` has **already elapsed**
 /// must survive a re-sync, for the same reason it survives `hydrate` and
 /// the SQL sweep — a mask's whole effect is its presence, and dropping it
