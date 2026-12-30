@@ -179,6 +179,13 @@ on top of the defaults, and installs `cmake` and `protobuf-compiler` for them. T
 smaller image with fewer ledger backends, change the `--features` list in
 [`crates/synapse-gateway/Dockerfile`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/Dockerfile).
 
+One feature has to be **added** to that same list rather than trimmed from it:
+`registrations-postgres`. All three features above are *ledger* backends, and the registration
+store's are separate, so the published image serves `SYNAPSE_REGISTRY_BACKEND=sqlite` (from the
+default `registrations-sqlite`) and **fails at boot on `SYNAPSE_REGISTRY_BACKEND=postgres`**.
+A Postgres registration store needs a build that adds `registrations-postgres` — see
+[Registration](../synapse-family/mcp/registration.md#durable-registration-store).
+
 ## Run the proxy
 
 `synapse-proxy` is a separate reverse-proxy sidecar, not part of the gateway. Its image reads

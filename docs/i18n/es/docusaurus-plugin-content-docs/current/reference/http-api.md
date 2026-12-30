@@ -43,6 +43,10 @@ de gasto en USD se controlan con
 | `POST` | `/internal/mcp/servers` | Registra un servidor MCP upstream (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
 | `DELETE` | `/internal/mcp/servers/{name}` | Elimina un servidor MCP upstream (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
 | `GET` | `/mcp/servers` | Lista los servidores MCP autorizados (con `endpoint_url` reescritos al gateway). |
+| `POST` | `/mcp/servers` | Registra un servidor MCP propiedad del scope de tenant o workspace del propio llamante. |
+| `GET` | `/mcp/servers/{name}` | Lee un registro que el llamante resuelve: la fila de su propio tenant al completo; una fila heredada del operador, solo su nombre. |
+| `PUT` | `/mcp/servers/{name}` | Actualiza, pausa (`"enabled": false`) o reanuda un registro en **exactamente** el scope propio del llamante. |
+| `DELETE` | `/mcp/servers/{name}` | Marca con tombstone un registro en **exactamente** el scope propio del llamante. |
 | `POST` / `GET` / `DELETE` | `/mcp/{server}` | Proxy MCP gobernado sobre Streamable HTTP (`tools/list`, `tools/call`, notificaciones SSE, cierre de sesión). |
 | `POST` | `/internal/reload` | Recarga atómicamente en caliente los archivos de configuración y los CRDs de Kubernetes (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
 | `GET` | `/internal/reload/status` | Consulta la revisión de configuración activa, los recuentos y el último error de recarga (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
