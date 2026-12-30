@@ -3454,6 +3454,13 @@ async fn pausing_a_server_clears_the_lease_it_was_registered_with() {
 
     // The pause therefore survives arbitrarily far into the future — the
     // property the cleared lease buys, asserted rather than argued.
+    //
+    // **Not the guard, and worth saying so.** This assertion holds whatever
+    // `expires_at` the row carries, because `lookup_scope_level` checks
+    // `masks_parent_scope()` *before* expiry — so it passes just as well
+    // against a build that kept the lease. The assertion that actually
+    // fires when the clearing is removed is `persisted.expires_at == None`
+    // above; this one states the consequence a reader came for.
     assert_eq!(
         registry
             .resolve_scoped_at(

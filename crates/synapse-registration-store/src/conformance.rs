@@ -1351,14 +1351,24 @@ pub async fn an_absent_policy_and_an_empty_headers_map_round_trip(
 /// unremarkable ASCII name and value, so none of them could tell a faithful
 /// encoding from one that happened to survive easy input.
 ///
-/// The load-bearing entry is the value that reads `v1:…` itself: a form
-/// marker belongs to how the *column* was written and must never be
-/// inferred from anything inside a header value. A backend that sniffed for
-/// its marker anywhere in the column rather than at its start would pass
-/// every case above and fail here. The rest cover what any column encoding
-/// can get wrong: an empty value (distinct from an absent entry), non-ASCII
-/// bytes, JSON's own metacharacters, and a value long enough that a
-/// fixed-width column or a truncating encode would show.
+/// The entry that reads `v1:…` is here for that property — a form marker
+/// belongs to how the *column* was written and must never be inferred from
+/// anything inside a header value — but **be precise about what this case
+/// can and cannot prove**. A backend that sniffed for its marker anywhere
+/// in the column rather than at its start is caught here only while the
+/// backend under test is *unkeyed*: with a key configured the column is
+/// `v1:<ciphertext>` whatever the values are, so this value sits inside the
+/// ciphertext and never reaches the discriminator, and the keyed run
+/// survives that mutation. The guarantee is held directly, with a key set,
+/// by `synapse-gateway`'s own
+/// `a_header_value_that_reads_like_the_form_marker_is_still_plaintext_data`
+/// unit assertion; this case is the unkeyed half, not the whole of it.
+///
+/// The remaining entries are unconditionally load-bearing, and cover what
+/// any column encoding can get wrong: an empty value (distinct from an
+/// absent entry), non-ASCII bytes, JSON's own metacharacters, and a value
+/// long enough that a fixed-width column or a truncating encode would
+/// show.
 pub async fn a_header_map_with_awkward_names_and_values_round_trips(
     store: Arc<dyn RegistrationStore>,
 ) {

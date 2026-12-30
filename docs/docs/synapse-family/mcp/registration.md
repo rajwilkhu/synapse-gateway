@@ -295,7 +295,8 @@ curl -s -X PUT https://gateway.internal/mcp/servers/crm \
 | `enabled` | boolean | No | **Absent keeps** the row's current state; `false` pauses it; `true` resumes it. |
 
 There is no `name` field — the target comes from the path — and no `ttl_seconds`: an update carries
-the row's existing expiry forward untouched, because an update is not a renewal.
+the row's existing expiry forward untouched, **except on a pause, which clears it** (see
+[Pausing and resuming](#pausing-and-resuming)), because an update is not a renewal.
 
 :::info[Absent `headers` keeps the stored credential — and that asymmetry is deliberate]
 
@@ -465,7 +466,7 @@ statuses:
 | `invalid_request_body` | `422` | `unprocessable_entity` | The body is valid JSON but a required field is missing or has the wrong type. |
 | `unsupported_media_type` | `415` | `unsupported_media_type` | The request did not declare `Content-Type: application/json`. |
 | `request_body_too_large` | `413` | `payload_too_large` | The body exceeded the 2 MB limit. Send less — the payload is often valid JSON, which is why this is not reported as malformed. |
-| `registration_lease_elapsed` | `409` | `conflict` | A resume whose lease elapsed while the row was paused. The one refusal made on the row's account rather than the body's. See [Pausing and resuming](#pausing-and-resuming). |
+| `registration_lease_elapsed` | `409` | `conflict` | A resume whose lease elapsed while the row was not serving — a pause, or any other masking state a lease outlived. The one refusal made on the row's account rather than the body's. See [Pausing and resuming](#pausing-and-resuming). |
 
 No code and no message beside it ever carries a credential or any part of one: the header validator
 reports names only, and a `url` carrying userinfo is refused before any message on this surface

@@ -306,7 +306,8 @@ curl -s -X PUT https://gateway.internal/mcp/servers/crm \
 | `enabled` | boolean | No | **Ausente conserva** el estado actual de la fila; `false` la pausa; `true` la reanuda. |
 
 No hay campo `name` —el destino viene de la ruta— ni `ttl_seconds`: una actualización arrastra la
-caducidad existente de la fila sin tocarla, porque actualizar no es renovar.
+caducidad existente de la fila sin tocarla, **salvo al pausar, que la borra** (véase
+[Pausar y reanudar](#pausing-and-resuming)), porque actualizar no es renovar.
 
 :::info[Unos `headers` ausentes conservan la credencial almacenada, y esa asimetría es deliberada]
 
@@ -486,7 +487,7 @@ códigos repartidos en cinco estados:
 | `invalid_request_body` | `422` | `unprocessable_entity` | El cuerpo es JSON válido pero falta un campo obligatorio o tiene el tipo equivocado. |
 | `unsupported_media_type` | `415` | `unsupported_media_type` | La petición no declaró `Content-Type: application/json`. |
 | `request_body_too_large` | `413` | `payload_too_large` | El cuerpo superó el límite de 2 MB. Envía menos: el payload suele ser JSON válido, y por eso esto no se informa como mal formado. |
-| `registration_lease_elapsed` | `409` | `conflict` | Una reanudación cuyo arrendamiento venció mientras la fila estaba pausada. El único rechazo que se hace por cuenta de la fila y no del cuerpo. Véase [Pausar y reanudar](#pausing-and-resuming). |
+| `registration_lease_elapsed` | `409` | `conflict` | Una reanudación cuyo arrendamiento venció mientras la fila no estaba sirviendo: una pausa, o cualquier otro estado de enmascaramiento al que el arrendamiento sobrevivió. El único rechazo que se hace por cuenta de la fila y no del cuerpo. Véase [Pausar y reanudar](#pausing-and-resuming). |
 
 Ningún código ni ningún mensaje a su lado lleva jamás una credencial ni parte de una: el validador de
 encabezados informa solo de nombres, y una `url` que lleve userinfo se rechaza antes de que cualquier

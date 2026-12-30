@@ -199,9 +199,10 @@ impl std::fmt::Debug for RedactedHeaders<'_> {
 /// above does not apply to it.
 ///
 /// There is no `ttl_seconds`: an update carries the row's `expires_at`
-/// forward untouched. An update is not a renewal, and letting one silently
-/// extend (or clear) a lease would make a credential rotation change the
-/// row's lifetime as a side effect.
+/// forward untouched, **except on a pause, which clears it** (see
+/// [`updated_registration`]). An update is not a renewal, and letting one
+/// silently extend (or clear) a lease would make a credential rotation
+/// change the row's lifetime as a side effect.
 ///
 /// No `#[derive(Debug)]`, for the same reason [`RegisterRequest`] has none:
 /// `headers` carries outbound upstream credentials.
@@ -497,8 +498,9 @@ enum RefusalCode {
     /// set rather than the whole set minus one literal somewhere else.
     InvalidRegistration,
     /// [`lease_elapsed`]: a resume whose lease elapsed while the row was
-    /// paused. The one refusal made on the row's account rather than the
-    /// body's, and so the one that is a `409` rather than a `400`.
+    /// not serving — a pause, or any other masking state a lease outlived.
+    /// The one refusal made on the row's account rather than the body's,
+    /// and so the one that is a `409` rather than a `400`.
     RegistrationLeaseElapsed,
 }
 
@@ -1087,8 +1089,10 @@ fn own_tenant_chain(scope: &McpScope) -> Vec<McpScope> {
 ///   this route would be an SSRF the `POST` guard does not cover.
 /// - **What the body does not supply is carried forward**: the row's
 ///   `visibility` unless `enabled` says otherwise, its `headers`/`policy`
-///   unless the body contains them, and its `expires_at` and `source`
-///   always. See [`UpdateRequest`] for why `enabled` is optional rather
+///   unless the body contains them, its `source` always, and its
+///   `expires_at` **except on a pause, which clears it** — see
+///   [`updated_registration`] for why a non-serving row may not keep a
+///   lease. See [`UpdateRequest`] for why `enabled` is optional rather
 ///   than defaulting to `true`, and why a write-only `headers` cannot have
 ///   a replace semantic.
 ///
@@ -1154,6 +1158,33 @@ async fn update_in_scope(
         // this surface already validated on the way in costs nothing and
         // refuses to carry forward one that some other writer left
         // malformed.
+        //
+        // **Known gap, both halves of it, and why neither is closed here.**
+        // With `SYNAPSE_REGISTRY_ENCRYPTION_KEY` lost, a masking row is
+        // retained with an *empty* header map (`registry`'s
+        // `retain_if_masking`). A `PUT {"enabled": true}` then validates
+        // that empty map — an empty map is valid — and writes a `Visible`
+        // row that dials the tenant's own upstream unauthenticated while
+        // answering `204`; a `PUT`/`DELETE` of any shape also re-encodes the
+        // column from that empty map and destroys the recoverable
+        // ciphertext. Refusing a write whose effective headers are empty
+        // when the body supplied none would close the first half — except
+        // that an empty header map is also an ordinary, supported
+        // registration (`RegisterRequest::headers` is `#[serde(default)]`,
+        // so `POST` with no credential at all is legitimate), and nothing
+        // in a hydrated row distinguishes "never had headers" from "had
+        // headers this process could not read". Such a rule therefore
+        // refuses legitimate traffic: pausing a header-less server, rotating
+        // its URL, and resuming it all stop working, which
+        // `a_tenant_can_read_back_a_server_it_has_paused`,
+        // `a_tombstoned_row_stays_invisible_to_get_while_a_paused_one_does_not`
+        // and `an_update_of_a_tombstoned_row_leaves_it_tombstoned` all
+        // demonstrate when it is applied. Closing either half needs the
+        // "headers exist but could not be decoded" marker carried on the
+        // row; until that exists, the retained log line's "restore the key
+        // BEFORE any further write" is the whole mitigation. Do not weaken
+        // the retention rule instead — retention is correct, and resolution
+        // never reads a masking row's headers.
         Some(existing) => {
             let candidate = updated_registration(existing, req);
             match validated_upstream_url(name, &candidate.url, &candidate.headers) {
@@ -1257,8 +1288,9 @@ fn updated_registration(existing: ScopedRegistration, req: UpdateRequest) -> Sco
 /// paused by some other writer that does not), and only on a resume — a
 /// `Visible` row that was already expired is reported absent by
 /// `registration_at_scope` and so answers `404` long before this. Refusing
-/// is the honest answer: the lease elapsed while the server was paused, no
-/// value in the body can change that, and writing it anyway is the
+/// is the honest answer: the lease elapsed while the server was not
+/// serving, no value in the body can change that, and writing it anyway is
+/// the
 /// re-pointing failure [`updated_registration`]'s doc describes.
 /// `is_registration_expired` is `synapse_mcp`'s own boundary rather than a
 /// second `now >= expires_at` written here, so this cannot drift from what
@@ -1304,9 +1336,28 @@ async fn deregister_mcp_server(
 }
 
 /// The body of [`deregister_mcp_server`] once the caller's writable scope is
-/// known. A malformed name is rejected before the registry is touched: it
-/// could never have been registered (`register_scoped` applies the same
-/// check), so the lookup's answer is a foregone conclusion.
+/// known.
+///
+/// **A malformed name is rejected before the registry is touched, and the
+/// lookup's answer is *not* a foregone conclusion.** The tempting claim —
+/// that such a name could never have been registered because
+/// `register_scoped` applies the same check — is false, and the `PUT` side
+/// of this surface proves it: `McpRegistry::hydrate` goes through
+/// `insert_from_store`, and `apply_resync` through `entry_from`, and
+/// neither runs `is_valid_server_name`, so a row named `x bad` loads
+/// straight into memory from a store some other build wrote. That is what
+/// `a_hydrated_row_whose_name_was_never_validated_is_refused_with_the_name_code`
+/// pins for `PUT`, and the periodic re-sync makes it slightly worse: such a
+/// row is re-inserted on every tick, so it cannot be cleared by waiting for
+/// a restart.
+///
+/// The consequence here, stated plainly rather than implied: a hydrated
+/// malformed-name row **cannot be deleted through this surface** — the
+/// `404` below is what a tenant gets, whatever the registry holds. Whether
+/// `DELETE` should instead be allowed to tombstone it is a separate
+/// decision and is deliberately not taken here; `PUT`'s answer (refuse with
+/// `invalid_server_name`) is not obviously the right one for a route whose
+/// job is to make a row stop resolving.
 async fn tombstone_in_scope(registry: &McpRegistry, scope: &McpScope, name: &str) -> Response {
     match is_valid_server_name(name) {
         false => not_found(),
@@ -1626,8 +1677,16 @@ fn invalid_registration() -> Response {
 }
 
 /// `409` for the one update this route refuses on the row's account rather
-/// than the body's: resuming a paused registration whose lease elapsed
-/// while it was paused.
+/// than the body's: resuming a registration whose lease elapsed while the
+/// row was not serving.
+///
+/// **"Not serving", not "disabled"**, and the wording is load-bearing in
+/// both directions. A `Disabled` pause is the common case, but it is not
+/// the only masking state a lease can elapse under: a `Shadowed` tombstone
+/// written by a build that does not clear `expires_at`, or any masking row
+/// an older build wrote with a live lease, reaches exactly this refusal
+/// while never having been "disabled". Naming the pause would send such a
+/// caller looking for a pause that never happened.
 ///
 /// Not a `400`, which would blame a payload that is fine, and not a `503`,
 /// which would blame the store. The remedy is a `POST` to register the
@@ -1638,7 +1697,7 @@ fn invalid_registration() -> Response {
 fn lease_elapsed() -> Response {
     refused(&Refusal::new(
         RefusalCode::RegistrationLeaseElapsed,
-        "this registration's ttl elapsed while it was disabled; register it again to resume it",
+        "this registration's ttl elapsed while it was not serving; register it again to resume it",
     ))
 }
 
