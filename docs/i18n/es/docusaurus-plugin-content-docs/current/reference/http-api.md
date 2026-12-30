@@ -42,7 +42,7 @@ de gasto en USD se controlan con
 | `POST` | `/a2a/agents/{id}` | Hace de proxy de una petición A2A JSON-RPC 2.0 o SSE hacia un agente registrado. |
 | `POST` | `/internal/mcp/servers` | Registra un servidor MCP upstream (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
 | `DELETE` | `/internal/mcp/servers/{name}` | Elimina un servidor MCP upstream (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
-| `GET` | `/mcp/servers` | Lista los servidores MCP autorizados (con `endpoint_url` reescritos al gateway). |
+| `GET` | `/mcp/servers` | Lista los servidores MCP autorizados (con `endpoint_url` reescritos al gateway y un `read_only` por entrada que el gateway informa pero no aplica). |
 | `POST` | `/mcp/servers` | Registra un servidor MCP propiedad del scope de tenant o workspace del propio llamante. |
 | `GET` | `/mcp/servers/{name}` | Lee un registro que el llamante resuelve: la fila de su propio tenant al completo; una fila heredada del operador, solo su nombre. |
 | `PUT` | `/mcp/servers/{name}` | Actualiza, pausa (`"enabled": false`) o reanuda un registro en **exactamente** el scope propio del llamante. |

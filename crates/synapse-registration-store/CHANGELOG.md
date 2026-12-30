@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Added — `ScopedRegistration.read_only`, a declaration the store carries but nothing acts on
+  (`types`)**: the owning tenant's statement that a registered server is safe to call on a read-only
+  turn. **Nothing in this workspace reads the field to permit or refuse anything** — whether a turn
+  is read-only is knowable only to the caller running it, so a gateway acting on the flag would
+  either block work the caller intended or wave through work it did not. Defaults to `false`
+  everywhere it is not explicitly set, which reproduces the behaviour in force before the field
+  existed. The conformance suite gained
+  `a_read_only_flag_round_trips_at_every_visibility`, which checks `Visible`, `Disabled` and
+  `Shadowed` through `get`, `list_for_scope` and `list_all` — the last of those being the path
+  `hydrate` boots from, so a flag lost across a restart would fail there.
+
 - **Added — `Visibility::Disabled`, a reversible pause that keeps its credential (`types`)**:
   a third visibility beside `Visible` and `Shadowed`. Like a tombstone it masks the parent scope, so
   a paused row does not fall through to a differently credentialed registration of the same name at

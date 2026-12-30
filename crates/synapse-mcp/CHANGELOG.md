@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Added — `RegisteredUpstream.read_only`, carried through every mapping between the store and
+  in-memory resolution (`registry`)**: forward through `entry_from`, back through
+  `registration_at_scope`, into `deregister_scoped`'s tombstone, and stamped `false` by
+  `fleet_registration`. **Nothing in this crate consults the field to make a dialling decision.**
+  - The **tombstone copies it forward**, beside the `url`, `policy` and `headers` it already copies:
+    that tombstone is the row a later reader sees and the one `hydrate` loads as the truth after a
+    restart, so resetting the flag there would describe a server the tenant never registered.
+  - `fleet_registration` stamps **`false`, and that is scoped out rather than overlooked**.
+    `McpRegistration` is the operator-facing shape — the declarative `config/mcp.toml` seed, the k8s
+    CRD overlay and the admin register route all build one — so giving it a `read_only` would mean
+    changing the seed TOML schema, the CRD and two documentation surfaces too. The consequence: a
+    caller that dials only `read_only` servers on a read-only turn reaches no fleet-seeded server at
+    all. Conservative, and identical to the behaviour before the field existed.
+
 - **Fixed — `POST /internal/mcp/servers` no longer reports a store outage as a malformed request (`admin`, `registry`)**:
   - On `main`, `McpRegistry::register_with_options` was a synchronous `pub fn` with no store and no
     I/O, returning `false` only for the three validation failures — so the admin route's
