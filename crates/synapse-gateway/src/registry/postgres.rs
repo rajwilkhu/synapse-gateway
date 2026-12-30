@@ -133,10 +133,12 @@ fn row_to_registration(row: &PgRow) -> Result<ScopedRegistration, RegistrationSt
         name: row.try_get("name").map_err(db_err)?,
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
-        // `?` inside this literal where the three columns above may not be —
-        // see `sqlite.rs`'s identical binding for why a `BOOLEAN NOT NULL`
-        // has nothing for the retain-or-refuse rule to decide.
-        read_only: row.try_get("read_only").map_err(db_err)?,
+        // `unwrap_or`, never `?` — see `sqlite.rs`'s identical binding for
+        // why, and for the retracted argument that had it `?`-ed. In short:
+        // an `Err` here is dropped-and-logged by `list_all`, which for a
+        // masking row means a lost mask, and `false` is a substitute that is
+        // safe at every visibility.
+        read_only: row.try_get("read_only").unwrap_or(false),
         headers,
         visibility,
         source,
@@ -151,17 +153,28 @@ pub struct PostgresRegistrationStore {
 
 impl PostgresRegistrationStore {
     /// Connect (a standard `postgres://...` DSN), creating the schema if
-    /// absent from the shared migration file — see the module docs above
+    /// absent from the shared migration files — see the module docs above
     /// for why this backend loads `migrations/0003_mcp_registrations.sql`
-    /// rather than re-implementing it.
+    /// rather than re-implementing it. `0004_mcp_registrations_read_only.sql`
+    /// is applied after it, through [`ensure_read_only_column`], which is
+    /// where this path's one departure from the paragraph below lives.
     ///
     /// `max_connections(5)`, matching `tasks::postgres::PostgresTaskStore`:
     /// unlike the SQLite backend, a real connection pool is both safe and
-    /// desired here, since every statement this backend issues is either a
-    /// single, atomic, row-locking SQL statement or (nowhere in this
-    /// backend, unlike `PostgresTaskStore`) a transaction — there is no
-    /// read-then-write sequence that a second connection could interleave
-    /// with.
+    /// desired here, since every statement this backend issues **on the
+    /// request path** is either a single, atomic, row-locking SQL statement
+    /// or (nowhere in this backend, unlike `PostgresTaskStore`) a
+    /// transaction — no request-path read-then-write sequence exists that a
+    /// second connection could interleave with.
+    ///
+    /// That used to be true of *every* statement, without the qualifier.
+    /// [`ensure_read_only_column`] is a genuine read-then-write — catalog
+    /// read, then `ALTER` — and two replicas connecting at once do
+    /// interleave it. It is deliberately not serialised with a lock or a
+    /// transaction: the interleaving is *expected*, the loser's `ALTER`
+    /// fails with a duplicate column, and the re-check that follows turns
+    /// that into success. One boot-time, self-healing race is cheaper than
+    /// an advisory lock every replica must take to start.
     pub async fn connect(dsn: &str) -> Result<Self, RegistrationStoreError> {
         let pool = PgPoolOptions::new()
             .max_connections(5)
@@ -169,21 +182,52 @@ impl PostgresRegistrationStore {
             .await
             .map_err(|e| RegistrationStoreError::Backend(e.to_string()))?;
 
-        sqlx::raw_sql(include_str!("../../migrations/0003_mcp_registrations.sql"))
-            .execute(&pool)
-            .await
-            .map_err(|e| RegistrationStoreError::Backend(e.to_string()))?;
-
+        ensure_table(&pool).await?;
         ensure_read_only_column(&pool).await?;
 
         Ok(Self { pool })
     }
 }
 
+/// Create `mcp_registrations` from `0003` unless it is already there.
+///
+/// **`CREATE TABLE IF NOT EXISTS` is not enough on its own here, and the
+/// reason is specific to PostgreSQL.** Sequentially it is a no-op, as it
+/// looks. Concurrently it is not atomic: a table declares an implicit
+/// composite type of the same name, and two simultaneous creates race on
+/// `pg_type`'s unique index, so the loser fails with `duplicate key value
+/// violates unique constraint "pg_type_typname_nsp_index"` rather than
+/// doing nothing. Two replicas starting at once against a fresh database
+/// would therefore have had one of them fail boot.
+///
+/// That hazard predates `read_only` — it has been reachable since this
+/// backend existed — and was found by the concurrent-connect test written
+/// for `0004`'s guard, which failed here rather than where it was aimed.
+/// Routing this through the same check-apply-recheck as `0004` closes it,
+/// and costs one catalog query per start.
+async fn ensure_table(pool: &PgPool) -> Result<(), RegistrationStoreError> {
+    super::ensure_migration_step(
+        || async {
+            sqlx::query_scalar::<_, bool>("SELECT to_regclass('mcp_registrations') IS NOT NULL")
+                .fetch_one(pool)
+                .await
+                .map_err(db_err)
+        },
+        || async {
+            sqlx::raw_sql(include_str!("../../migrations/0003_mcp_registrations.sql"))
+                .execute(pool)
+                .await
+                .map(|_| ())
+                .map_err(db_err)
+        },
+    )
+    .await
+}
+
 /// Apply `0004_mcp_registrations_read_only.sql` unless its column is already
-/// there — `sqlite.rs`'s `ensure_read_only_column` carries the full
-/// reasoning, including why the guard lives in each backend rather than in
-/// the one shared SQL file.
+/// there. The control flow lives in [`super::ensure_migration_step`], which
+/// carries the full reasoning; this supplies the Postgres-specific catalog
+/// query and statement.
 ///
 /// Postgres *does* have `ADD COLUMN IF NOT EXISTS`, so this backend alone
 /// could have been idempotent in SQL. It is not written that way because the
@@ -191,28 +235,55 @@ impl PostgresRegistrationStore {
 /// one file per backend — is exactly the hand-synced duplication this
 /// module's own doc exists to argue against. The concurrent-boot race this
 /// guard forgives is also far more real here than on SQLite: several
-/// replicas against one database is the reason this backend exists.
+/// replicas against one database is the reason this backend exists, and
+/// `two_concurrent_connects_both_succeed` exercises it against a live
+/// database rather than reasoning about it.
 async fn ensure_read_only_column(pool: &PgPool) -> Result<(), RegistrationStoreError> {
-    match has_read_only_column(pool).await? {
-        true => Ok(()),
-        false => {
-            match sqlx::raw_sql(include_str!(
-                "../../migrations/0004_mcp_registrations_read_only.sql"
-            ))
-            .execute(pool)
-            .await
-            {
-                Ok(_) => Ok(()),
-                Err(add_failed) => has_read_only_column(pool)
-                    .await?
-                    .then_some(())
-                    .ok_or_else(|| RegistrationStoreError::Backend(add_failed.to_string())),
-            }
-        }
-    }
+    super::ensure_migration_step(
+        || has_read_only_column(pool),
+        || apply_read_only_migration(pool),
+    )
+    .await
 }
 
-/// Whether `mcp_registrations` currently has a `read_only` column.
+/// Run `0004` in a transaction that will not wait indefinitely for its lock.
+///
+/// **Why the `lock_timeout` matters more than the `ALTER` does.** On
+/// PostgreSQL 11+ `ADD COLUMN ... DEFAULT FALSE` is a fast default — no
+/// table rewrite — so once the lock is held the statement is brief. Getting
+/// it is the hazard: `ALTER TABLE` needs `ACCESS EXCLUSIVE`, and while it
+/// *queues* behind any conflicting lock, every later query on
+/// `mcp_registrations` queues behind **it** — from every running replica,
+/// not just this one. So one idle-in-transaction `psql` session, or a
+/// backup holding a lock, would turn a single replica starting into a
+/// fleet-wide stall of registration reads, the expiry sweep and the
+/// periodic resync. Three seconds bounds that; a timeout then arrives at
+/// the re-check above, which fails boot — the right outcome, and a far
+/// better one than a healthy fleet grinding to a halt behind a starting
+/// replica.
+///
+/// `SET LOCAL` rather than `SET`, hence the transaction: a plain `SET`
+/// would return the connection to the pool with the timeout still on it and
+/// leak a three-second lock budget onto the request path. PostgreSQL has
+/// transactional DDL, so wrapping the `ALTER` costs nothing and the
+/// rollback on failure leaves no partial state.
+async fn apply_read_only_migration(pool: &PgPool) -> Result<(), RegistrationStoreError> {
+    let mut tx = pool.begin().await.map_err(db_err)?;
+    sqlx::raw_sql("SET LOCAL lock_timeout = '3s'")
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    sqlx::raw_sql(include_str!(
+        "../../migrations/0004_mcp_registrations_read_only.sql"
+    ))
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)
+}
+
+/// Whether `mcp_registrations` currently has a `read_only` column **of the
+/// type this backend reads**.
 ///
 /// `to_regclass` rather than `information_schema.columns` filtered by
 /// `table_name`: `connect()` creates the table unqualified, so it lands in
@@ -222,11 +293,16 @@ async fn ensure_read_only_column(pool: &PgPool) -> Result<(), RegistrationStoreE
 /// through the same `search_path` the unqualified `CREATE TABLE` did, and
 /// yields `NULL` (so `attrelid` matches nothing, and the answer is `false`)
 /// when no such table is visible at all.
+///
+/// `atttypid` pins the *type* as well as the name — see `sqlite.rs`'s
+/// sibling for why a name-only match lets the gateway start on a column it
+/// cannot read.
 async fn has_read_only_column(pool: &PgPool) -> Result<bool, RegistrationStoreError> {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM pg_attribute \
          WHERE attrelid = to_regclass('mcp_registrations') \
-           AND attname = 'read_only' AND NOT attisdropped)",
+           AND attname = 'read_only' AND NOT attisdropped \
+           AND atttypid = 'boolean'::regtype)",
     )
     .fetch_one(pool)
     .await

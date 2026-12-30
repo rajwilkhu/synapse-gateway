@@ -2893,14 +2893,24 @@ mod tests {
         );
     }
 
-    /// Pausing a read-only server and resuming it leaves the flag untouched.
+    /// `register_scoped` keeps `read_only` at `Disabled` visibility, and a
+    /// row written back to `Visible` still reports it.
     ///
-    /// A pause exists to be reversed, and it already retains `url`, `policy`
-    /// and the credential. A flag that reset on the way in or out would mean
-    /// a resumed server differed from the one the tenant paused, in a field
-    /// the tenant set deliberately.
+    /// Scoped deliberately to what this crate can observe. The pause/resume
+    /// *transition* — the one place the flag could be silently reset — is
+    /// `mcp_self_service::updated_registration`'s, in `synapse-gateway`, and
+    /// is pinned there by
+    /// `a_pause_is_written_without_a_lease_and_every_other_transition_keeps_it`.
+    /// What this case covers is narrower and still worth having: a
+    /// `Disabled` row is the one visibility that stores a full registration
+    /// while not serving, so a mapping that dropped the flag for non-serving
+    /// rows would show here.
+    ///
+    /// An earlier name — `pausing_and_resuming_preserves_read_only` —
+    /// claimed the transition this body never enters: it writes three whole
+    /// rows through `register_scoped` rather than updating one.
     #[tokio::test]
-    async fn pausing_and_resuming_preserves_read_only() {
+    async fn register_scoped_keeps_read_only_at_every_visibility() {
         let r = McpRegistry::new();
         let now = Utc::now();
         let scope = McpScope::tenant("acme");

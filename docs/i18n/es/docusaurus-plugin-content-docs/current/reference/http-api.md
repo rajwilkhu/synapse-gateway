@@ -463,11 +463,19 @@ upstream, `policy` ni los `headers` de salida:
   "servers": [
     {
       "name": "github",
-      "endpoint_url": "https://gateway.example.com/mcp/github"
+      "endpoint_url": "https://gateway.example.com/mcp/github",
+      "read_only": false
     }
   ]
 }
 ```
+
+`read_only` es la declaración del tenant propietario de que el servidor se puede llamar sin riesgo
+en un turno de solo lectura. **El gateway lo informa y no lo aplica**: este catálogo no se filtra por
+él, y `/mcp/{server}` hace de proxy de forma idéntica a servidores de solo lectura y de
+lectura-escritura. Véase
+[Servidores de solo lectura](../synapse-family/mcp/registration.md#read-only-servers). Está presente
+en todas las entradas, incluidas las sembradas por el operador, que siempre son `false`.
 
 ### `POST` / `GET` / `DELETE /mcp/{server}` {#mcp-server}
 

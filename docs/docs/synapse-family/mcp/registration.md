@@ -454,13 +454,17 @@ body contains depends on who owns the row that resolved:**
 }
 ```
 
-An operator-authored fleet row's upstream URL, policy, source, and `read_only` are never disclosed
-to a tenant — the catalog takes the same position on the first three — so only the name and the
-`inherited` flag come back. `read_only` is absent from the inherited shape for a reason of its own:
-a fleet row's flag is always `false` and no operator surface can set it otherwise, so reporting it
-would state a property of the operator's registration that the operator never chose. The catalog
-*does* report it on every entry, inherited rows included, because that surface exists to be filtered
-on; this one exists to show a tenant what it itself registered. The
+An operator-authored fleet row's upstream URL, policy, and source are never disclosed to a tenant —
+the catalog takes the same position — so only the name and the `inherited` flag come back.
+
+`read_only` is **also withheld from this route's inherited body, for a different reason**, and the
+distinction is worth keeping straight because the catalog does *not* withhold it. Nothing about a
+fleet row's flag is confidential: it is always `false` and no operator surface can set it otherwise,
+so there is nothing to disclose. It is omitted here because a field that looks like a declaration
+while carrying no decision invites a client to read meaning into it. The catalog reports it on every
+entry, inherited rows included, because that surface exists to be filtered on and a client must be
+able to read the field off every entry without special-casing; this route exists to show a tenant
+what it itself registered. The
 disclosure boundary is the **tenant**, not the exact scope: a workspace caller sees its own tenant's
 rows in full, deliberately, because `x-synapse-workspace` is not an authenticated boundary in any
 auth mode, so a workspace-exact boundary would be bypassed by simply dropping the header.

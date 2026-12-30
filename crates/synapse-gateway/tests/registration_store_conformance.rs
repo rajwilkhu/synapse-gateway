@@ -132,7 +132,8 @@ async fn postgres_connect_is_idempotent_across_repeated_calls() {
         .expect("upsert through the first connection");
 
     // A second, independent connect against the same database — a second
-    // replica starting, or this one restarting.
+    // replica starting, or this one restarting. Sequential, so this half
+    // exercises only the catalog pre-check.
     let second = PostgresRegistrationStore::connect(&dsn)
         .await
         .expect("a second connect must skip the ALTER, not fail on a duplicate column");
@@ -145,6 +146,53 @@ async fn postgres_connect_is_idempotent_across_repeated_calls() {
             .expect("the row written by the first connection must be visible")
             .read_only,
         "the second connection must read the same flag the first one wrote"
+    );
+}
+
+/// Two replicas booting **at the same time** against one database both
+/// succeed.
+///
+/// This is the case the bare `ALTER` actually depends on, and the one the
+/// sequential test above cannot reach: there, the first `connect` always
+/// finds the column absent and the second always finds it present, so only
+/// the catalog pre-check ever runs. Here both futures can observe the column
+/// absent and both issue the `ALTER`; the loser gets a duplicate-column
+/// error, and **the post-failure re-check is the only thing that turns that
+/// into a successful boot**. Without it, whichever replica loses the race
+/// dies on a table that is, in fact, correct.
+///
+/// `reset_postgres_schema` drops the table, so neither future starts from a
+/// migrated state. The assertion is simply that both are `Ok`: a race this
+/// test does not win still passes through the pre-check path and proves
+/// nothing, but it can never *fail* unless the recovery is broken — so a
+/// green run is weak evidence and a red run is conclusive, which is the
+/// right asymmetry for a concurrency guard.
+#[cfg(feature = "registrations-postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires SYNAPSE_TEST_POSTGRES_DSN"]
+async fn two_concurrent_connects_both_succeed() {
+    use synapse::registry::postgres::PostgresRegistrationStore;
+
+    let dsn = std::env::var("SYNAPSE_TEST_POSTGRES_DSN").unwrap_or_else(|_| {
+        panic!(
+            "two_concurrent_connects_both_succeed requires SYNAPSE_TEST_POSTGRES_DSN to be set \
+             (you asked for it explicitly via --ignored)"
+        )
+    });
+
+    reset_postgres_schema(&dsn).await;
+
+    let (a, b) = tokio::join!(
+        PostgresRegistrationStore::connect(&dsn),
+        PostgresRegistrationStore::connect(&dsn),
+    );
+
+    assert!(
+        a.is_ok() && b.is_ok(),
+        "both concurrent connects must succeed; the loser of the ALTER race must recover via the \
+         post-failure catalog re-check rather than failing boot (a: {:?}, b: {:?})",
+        a.err(),
+        b.err(),
     );
 }
 

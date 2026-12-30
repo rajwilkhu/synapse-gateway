@@ -476,14 +476,18 @@ resolvió:**
 }
 ```
 
-La URL upstream, la política, el origen y el `read_only` de una fila escrita por el operador nunca se
-revelan a un tenant —el catálogo adopta la misma postura en los tres primeros—, así que solo vuelven
-el nombre y el indicador `inherited`. `read_only` falta en la forma heredada por un motivo propio:
-el indicador de una fila de flota siempre es `false` y ninguna superficie de operador puede ponerlo
-de otro modo, así que informarlo afirmaría una propiedad de la registración del operador que el
-operador nunca eligió. El catálogo *sí* lo informa en todas las entradas, incluidas las heredadas,
-porque esa superficie existe para filtrarse; esta existe para mostrarle a un tenant lo que él mismo
-registró. La frontera de divulgación es el **tenant**, no el alcance exacto: un cliente de
+La URL upstream, la política y el origen de una fila escrita por el operador nunca se revelan a un
+tenant —el catálogo adopta la misma postura—, así que solo vuelven el nombre y el indicador
+`inherited`.
+
+`read_only` **también se omite del cuerpo heredado de esta ruta, pero por otro motivo**, y vale la
+pena tener clara la distinción porque el catálogo *no* lo omite. El indicador de una fila de flota no
+tiene nada de confidencial: siempre es `false` y ninguna superficie de operador puede ponerlo de otro
+modo, así que no hay nada que revelar. Se omite aquí porque un campo que parece una declaración sin
+llevar ninguna decisión invita a que un cliente le lea un significado. El catálogo lo informa en
+todas las entradas, incluidas las heredadas, porque esa superficie existe para filtrarse y un cliente
+debe poder leer el campo en cada entrada sin casos especiales; esta ruta existe para mostrarle a un
+tenant lo que él mismo registró. La frontera de divulgación es el **tenant**, no el alcance exacto: un cliente de
 workspace ve las filas de su propio tenant completas, de forma deliberada, porque
 `x-synapse-workspace` no es una frontera autenticada en ningún modo de autenticación, de modo que
 una frontera exacta por workspace se eludiría con solo omitir el encabezado.

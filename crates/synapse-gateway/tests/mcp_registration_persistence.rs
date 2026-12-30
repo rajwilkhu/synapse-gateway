@@ -1265,11 +1265,20 @@ async fn a_resync_interval_of_zero_never_runs() {
 /// row directly — `connect()` cannot produce this state, because it applies
 /// `0004` on the way in, which is precisely the thing under test.
 ///
-/// What would break without the `DEFAULT`: `row_to_registration` reads
-/// `read_only` with a plain `try_get`, so a `NULL` in that column would make
-/// *every* read of the row fail — the row would not come back as
-/// not-read-only, it would come back as a backend error, and `hydrate`
-/// propagates those into a failed boot.
+/// What the `DEFAULT` buys, stated accurately: without it the `ALTER` is
+/// refused outright by SQLite on a non-empty table (a `NOT NULL` column
+/// needs a default to backfill with), so this is the clause that makes the
+/// migration applicable to a populated database at all.
+///
+/// An earlier revision of this comment claimed instead that a `NULL` here
+/// would make every read of the row fail and that `hydrate` would propagate
+/// that into a failed boot. Both halves were wrong. `read_only` is read with
+/// `unwrap_or(false)`, so no value in that column can fail a read; and
+/// `hydrate` reads through `list_all`, which routes a decode failure through
+/// `skip_undecodable_row` — logging and **dropping** the row rather than
+/// propagating, precisely so one bad row cannot stop every replica
+/// starting. The old claim had the failure mode backwards, which is why the
+/// `?` it was defending is gone.
 #[tokio::test]
 async fn a_row_written_before_the_column_existed_reads_back_not_read_only() {
     let dir = tempfile::tempdir().unwrap();
@@ -1354,5 +1363,57 @@ async fn connect_is_idempotent_across_repeated_calls() {
             .expect("the row must survive the reconnect")
             .read_only,
         "the reconnected store must read the same flag the first one wrote"
+    );
+}
+
+/// A pre-existing `read_only` column of the **wrong type** fails boot,
+/// rather than starting on a column the gateway cannot use.
+///
+/// This is the deterministic half of the recovery branch in
+/// `ensure_read_only_column`, and the reason its catalog check matches on
+/// type and not only on name. A name-only check would report "present" here,
+/// skip `0004`, and let the gateway start while every read of the column
+/// failed — accepting `read_only: true` writes it could not store and
+/// reporting every row as not-read-only. Instead: the check reports absent,
+/// `0004` runs and fails with a duplicate column, the re-check *still*
+/// reports absent, and the error is returned.
+///
+/// This is also the one path that proves the re-check is a genuine
+/// re-examination and not an unconditional "forgive the error": a lost
+/// `ALTER` race recovers (the column is there, of the right type), and this
+/// does not.
+#[tokio::test]
+async fn a_read_only_column_of_the_wrong_type_fails_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "wrong-type.db");
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&dsn)
+        .await
+        .expect("open the file directly to plant a conflicting column");
+    sqlx::raw_sql(include_str!("../migrations/0003_mcp_registrations.sql"))
+        .execute(&pool)
+        .await
+        .expect("create the table from 0003 alone");
+    sqlx::query("ALTER TABLE mcp_registrations ADD COLUMN read_only TEXT")
+        .execute(&pool)
+        .await
+        .expect("plant a read_only column of a type this backend cannot read");
+    pool.close().await;
+
+    // `SqliteRegistrationStore` has no `Debug`, so `expect_err` is not
+    // available; match the result instead.
+    let error = match SqliteRegistrationStore::connect(&dsn).await {
+        Err(error) => error,
+        Ok(_) => panic!(
+            "a conflicting read_only column must fail boot, not be silently tolerated — a \
+             name-only catalog check is what lets this through"
+        ),
+    };
+
+    assert!(
+        format!("{error}").contains("read_only"),
+        "the failure must name the conflicting column so an operator can act on it, got: {error}"
     );
 }

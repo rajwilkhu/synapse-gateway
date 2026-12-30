@@ -119,6 +119,13 @@
 -- path for a query the PK index already serves, which is exactly
 -- `0002_a2a_tasks.sql:36-39`'s rule for `a2a_task_events`'s
 -- `(task_id, seq)`.
+-- NOT THE WHOLE SCHEMA ANY MORE. A live `mcp_registrations` is this file
+-- plus `0004_mcp_registrations_read_only.sql`, which adds a `read_only`
+-- BOOLEAN. Two consequences for reading this file: the statement below is
+-- not what `\d mcp_registrations` will show you, and the
+-- "every column is TEXT" framing above is specifically what `0004`'s own
+-- header walks back — it was a rule about avoiding SQLite-only *encodings*,
+-- not about type names, and a portable `BOOLEAN` does not break it.
 CREATE TABLE IF NOT EXISTS mcp_registrations (
     tenant      TEXT NOT NULL DEFAULT '',
     workspace   TEXT NOT NULL DEFAULT '',

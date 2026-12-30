@@ -450,11 +450,18 @@ listener scheme) without exposing upstream URLs, `policy`, or outbound `headers`
   "servers": [
     {
       "name": "github",
-      "endpoint_url": "https://gateway.example.com/mcp/github"
+      "endpoint_url": "https://gateway.example.com/mcp/github",
+      "read_only": false
     }
   ]
 }
 ```
+
+`read_only` is the owning tenant's declaration that the server is safe to call on a read-only turn.
+**The gateway reports it and does not enforce it** — this catalog is not filtered by it, and
+`/mcp/{server}` proxies to read-only and read-write servers identically. See
+[Read-only servers](../synapse-family/mcp/registration.md#read-only-servers). It is present on every
+entry, including operator-seeded ones, which are always `false`.
 
 ### `POST` / `GET` / `DELETE /mcp/{server}` {#mcp-server}
 

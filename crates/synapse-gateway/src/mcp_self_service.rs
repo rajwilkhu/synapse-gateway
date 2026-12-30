@@ -1973,6 +1973,11 @@ mod tests {
         assert_eq!(updated.name, "crm");
         assert_eq!(updated.url, "https://new.example.com/mcp");
         assert_eq!(updated.policy.as_deref(), Some("strict-tools"));
+        // `existing_row()` holds `true`, the body supplies `false`: asserted
+        // here because this case's name claims it covers what the body
+        // supplied, and an unasserted input in a test making that claim is
+        // how a field quietly stops being covered.
+        assert!(!updated.read_only);
         assert_eq!(
             updated.headers.get("authorization").map(String::as_str),
             Some("Bearer new")
@@ -2192,6 +2197,15 @@ mod tests {
             "a row written as Disabled carries no lease — the same decision \
              `deregister_scoped` makes for a tombstone, for the same reason"
         );
+        // The lease is the *only* thing a pause drops. `existing_row()`
+        // holds `read_only: true`, and this is the actual pause transition —
+        // the one place a pause could silently reset the declaration.
+        assert!(
+            paused.read_only,
+            "pausing must keep the read-only declaration: a pause exists to be reversed, and a \
+             resumed server that differed from the one the tenant paused would differ in a field \
+             the tenant set deliberately"
+        );
 
         let resumed = updated_registration(
             existing,
@@ -2207,6 +2221,10 @@ mod tests {
             resumed.expires_at, expires_at,
             "a resume is not a renewal either: it carries the lease it finds, and \
              `serves_or_masks` is what refuses one that has already elapsed"
+        );
+        assert!(
+            resumed.read_only,
+            "and resuming must restore the declaration intact, not reset it"
         );
     }
 

@@ -1465,6 +1465,11 @@ pub async fn a_header_map_with_awkward_names_and_values_round_trips(
 ///   but nothing in the trait requires that, and `list_all` in particular
 ///   is the path `hydrate` boots from. Asserting through all three is what
 ///   makes "the flag survives a restart" evidence rather than inference.
+/// - **Both directions.** Every case carries a `false` twin alongside its
+///   `true` row. Without one, a backend that bound a literal `TRUE` — or
+///   ignored the field and happened to default it — would satisfy the whole
+///   suite, since no other case asserts anything about `false`. The twin is
+///   what makes this a round-trip rather than a one-way check.
 pub async fn a_read_only_flag_round_trips_at_every_visibility(store: Arc<dyn RegistrationStore>) {
     let scope = McpScope::tenant("conformance-read-only-tenant");
     let cases = [
@@ -1473,21 +1478,28 @@ pub async fn a_read_only_flag_round_trips_at_every_visibility(store: Arc<dyn Reg
         ("read-only-shadowed", Visibility::Shadowed),
     ];
 
+    let row = |name: &str, visibility: &Visibility, read_only: bool| ScopedRegistration {
+        scope: scope.clone(),
+        name: name.to_string(),
+        url: format!("https://{name}.internal/mcp"),
+        policy: None,
+        read_only,
+        headers: HashMap::new(),
+        visibility: visibility.clone(),
+        source: RegistrationSource::Runtime,
+        expires_at: None,
+    };
+    let twin = |name: &str| format!("{name}-read-write");
+
     for (name, visibility) in &cases {
         store
-            .upsert(&ScopedRegistration {
-                scope: scope.clone(),
-                name: (*name).to_string(),
-                url: format!("https://{name}.internal/mcp"),
-                policy: None,
-                read_only: true,
-                headers: HashMap::new(),
-                visibility: visibility.clone(),
-                source: RegistrationSource::Runtime,
-                expires_at: None,
-            })
+            .upsert(&row(name, visibility, true))
             .await
             .expect("upsert a read-only row");
+        store
+            .upsert(&row(&twin(name), visibility, false))
+            .await
+            .expect("upsert its read-write twin");
 
         let fetched = store
             .get(&scope, name)
@@ -1498,36 +1510,64 @@ pub async fn a_read_only_flag_round_trips_at_every_visibility(store: Arc<dyn Reg
             fetched.read_only,
             "read_only must survive `get` at visibility {visibility:?}"
         );
+        assert!(
+            !store
+                .get(&scope, &twin(name))
+                .await
+                .expect("get the twin")
+                .expect("the twin must exist after upsert")
+                .read_only,
+            "and a row written read-write must not come back read-only at visibility \
+             {visibility:?} — a backend binding a literal TRUE would pass every other assertion \
+             in this suite"
+        );
     }
 
-    // One `list_for_scope` page covers all three: the scope holds exactly
-    // these rows, so an omission shows as a missing name rather than being
-    // paged past.
+    // One `list_for_scope` page covers all six rows: the scope holds exactly
+    // these, so an omission shows as a missing name rather than being paged
+    // past.
     let listed = store
         .list_for_scope(&scope, 16, None)
         .await
         .expect("list_for_scope");
     for (name, visibility) in &cases {
-        let row = listed
-            .iter()
-            .find(|r| r.name == *name)
-            .unwrap_or_else(|| panic!("{name} must appear in list_for_scope at {visibility:?}"));
+        let found = |wanted: &str| {
+            listed
+                .iter()
+                .find(|r| r.name == wanted)
+                .unwrap_or_else(|| {
+                    panic!("{wanted} must appear in list_for_scope at {visibility:?}")
+                })
+                .read_only
+        };
         assert!(
-            row.read_only,
+            found(name),
             "read_only must survive `list_for_scope` at visibility {visibility:?}"
+        );
+        assert!(
+            !found(&twin(name)),
+            "and a read-write row must not become read-only across `list_for_scope` at \
+             visibility {visibility:?}"
         );
     }
 
     let all = store.list_all().await.expect("list_all");
     for (name, visibility) in &cases {
-        let row = all
-            .iter()
-            .find(|r| r.scope == scope && r.name == *name)
-            .unwrap_or_else(|| panic!("{name} must appear in list_all at {visibility:?}"));
+        let found = |wanted: &str| {
+            all.iter()
+                .find(|r| r.scope == scope && r.name == wanted)
+                .unwrap_or_else(|| panic!("{wanted} must appear in list_all at {visibility:?}"))
+                .read_only
+        };
         assert!(
-            row.read_only,
+            found(name),
             "read_only must survive `list_all` at visibility {visibility:?} — this is the path \
              `hydrate` boots from, so a false here is a flag lost across a restart"
+        );
+        assert!(
+            !found(&twin(name)),
+            "and a read-write row must not become read-only across `list_all` at visibility \
+             {visibility:?}"
         );
     }
 }

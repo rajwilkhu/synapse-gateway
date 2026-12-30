@@ -131,17 +131,33 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
         name: row.try_get("name").map_err(db_err)?,
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
-        // `?` inside this literal, which the block above forbids for
-        // `headers`, `source` and `expires_at` — and that is not the defect
-        // returning. Those three are *fallible per row*: a corrupt header
-        // ciphertext or an out-of-range timestamp is one row's bad content,
-        // and `?`-ing it here would drop a masking row and so remove
-        // protection, which is why `decode_fallible_columns` decides about
-        // them together. `read_only` is `BOOLEAN NOT NULL`: there is no
-        // per-row content that can fail to decode, only a whole-table type
-        // mismatch, which is a backend fault affecting every row alike and
-        // has nothing for a retain-or-refuse rule to decide.
-        read_only: row.try_get("read_only").map_err(db_err)?,
+        // **`unwrap_or`, never `?`.** An earlier revision of this line used
+        // `?`, with a comment arguing that a `BOOLEAN NOT NULL` has no
+        // per-row decode failure and so nothing for the retain-or-refuse
+        // rule to decide. The first half is nearly true; the second half was
+        // wrong about the *consequence*, and that is what mattered. An `Err`
+        // out of this function does not surface as a backend fault on the
+        // read that matters: `list_all_capped` routes it through
+        // `skip_undecodable_row`, which logs and **drops** the row. A
+        // dropped tombstone or paused row stops masking, so its scope
+        // resolves at the parent — exactly the protection-removal
+        // `decode_fallible_columns` exists to prevent, reached by the one
+        // route the old comment called harmless.
+        //
+        // It does not need that machinery, though, because unlike `headers`
+        // this column has a substitute that is safe at *every* visibility:
+        // `false` is already what a pre-migration row, an absent `POST`
+        // field, and every fleet row report, and the flag is advisory — a
+        // caller filtering read-only turns simply does not dial a server
+        // reporting `false`. So an undecodable value degrades to
+        // not-declared rather than deciding anything, and the column can
+        // never be the reason a row is lost.
+        //
+        // The reachable way to get here at all is a database that already
+        // had a `read_only` column of another type;
+        // `ensure_read_only_column` now checks the type for that reason and
+        // refuses to boot rather than running on a column it cannot use.
+        read_only: row.try_get("read_only").unwrap_or(false),
         headers,
         visibility,
         source,
@@ -203,6 +219,16 @@ impl SqliteRegistrationStore {
             .await
             .map_err(|e| RegistrationStoreError::Backend(e.to_string()))?;
 
+        // Plain `IF NOT EXISTS`, where `postgres.rs` routes this same file
+        // through `ensure_migration_step`. **The asymmetry is deliberate,
+        // not an oversight to tidy up.** On PostgreSQL `CREATE TABLE IF NOT
+        // EXISTS` is not atomic against a concurrent create — two replicas
+        // starting at once race on the implicit composite type and one
+        // fails — which is why that backend guards it. SQLite has no such
+        // type, and serialises writers with a file lock: a concurrent create
+        // waits and then finds the table present, or reports `SQLITE_BUSY`,
+        // neither of which the guard would improve. Adding it here would buy
+        // a catalog query per start and nothing else.
         sqlx::raw_sql(include_str!("../../migrations/0003_mcp_registrations.sql"))
             .execute(&pool)
             .await
@@ -217,52 +243,47 @@ impl SqliteRegistrationStore {
 /// Apply `0004_mcp_registrations_read_only.sql` unless its column is already
 /// there.
 ///
-/// **Why this guard is in Rust and not in the SQL.** `connect()` runs every
-/// migration file on *every* start — there is no runner and no version table
-/// — and `0001`-`0003` are all `CREATE TABLE IF NOT EXISTS`, so re-running
-/// them has always been free. `0004` is the repository's first `ALTER
-/// TABLE`, and SQLite has no `ADD COLUMN IF NOT EXISTS` to make it free the
-/// same way. Splitting the file per backend so that Postgres could use its
-/// own `IF NOT EXISTS` would give up the one-copy-of-the-schema property
-/// `postgres.rs`'s module doc exists to defend, so the dialect-specific part
-/// lives here instead, where each backend already knows its own catalog.
-///
-/// **The re-check after a failed `ALTER` is not belt-and-braces.** Two
-/// processes can both read the catalog, both see the column absent, and both
-/// issue the statement; the loser gets a duplicate-column error. Treating
-/// that as fatal would mean the second replica to start fails boot on a
-/// table that is, in fact, correct. So a failure is forgiven exactly when a
-/// second catalog read shows the column present — and only then, so that a
-/// genuine DDL failure (no permission to `ALTER`, say) still fails boot
-/// rather than leaving every later read to fail on a missing column.
+/// The control flow — check, apply, re-check on failure — lives in
+/// [`super::ensure_migration_step`], which carries the full reasoning for why the
+/// guard is in Rust rather than in the shared SQL file and why a failed
+/// `ALTER` is forgiven only conditionally. This function supplies the two
+/// halves that are genuinely SQLite's: the catalog query and the statement.
 async fn ensure_read_only_column(pool: &SqlitePool) -> Result<(), RegistrationStoreError> {
-    match has_read_only_column(pool).await? {
-        true => Ok(()),
-        false => {
-            match sqlx::raw_sql(include_str!(
+    super::ensure_migration_step(
+        || has_read_only_column(pool),
+        || async {
+            sqlx::raw_sql(include_str!(
                 "../../migrations/0004_mcp_registrations_read_only.sql"
             ))
             .execute(pool)
             .await
-            {
-                Ok(_) => Ok(()),
-                Err(add_failed) => has_read_only_column(pool)
-                    .await?
-                    .then_some(())
-                    .ok_or_else(|| RegistrationStoreError::Backend(add_failed.to_string())),
-            }
-        }
-    }
+            .map(|_| ())
+            .map_err(db_err)
+        },
+    )
+    .await
 }
 
-/// Whether `mcp_registrations` currently has a `read_only` column.
+/// Whether `mcp_registrations` currently has a `read_only` column **of the
+/// type this backend reads**.
 ///
 /// `pragma_table_info` as a table-valued function rather than the
 /// `PRAGMA table_info(...)` statement form, so the answer arrives as an
 /// ordinary scalar query this can `COUNT` and compare.
+///
+/// **The `type` predicate is not pedantry.** Matching on name alone would
+/// report "present" for a `read_only` column of some other type — an
+/// operator's own column, a divergent pre-release, a hand-applied
+/// migration — skip `0004`, and leave every `try_get::<bool>` on it
+/// failing. The gateway would then start, accept `read_only: true` writes
+/// it cannot store, and report every row as not-read-only. Reporting
+/// "absent" instead means `0004` runs, fails with a duplicate column, the
+/// re-check still reports absent, and **boot fails** naming the conflict —
+/// which is the right outcome for a schema the gateway cannot use.
 async fn has_read_only_column(pool: &SqlitePool) -> Result<bool, RegistrationStoreError> {
     sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM pragma_table_info('mcp_registrations') WHERE name = 'read_only'",
+        "SELECT COUNT(*) FROM pragma_table_info('mcp_registrations') \
+         WHERE name = 'read_only' AND UPPER(type) = 'BOOLEAN'",
     )
     .fetch_one(pool)
     .await
