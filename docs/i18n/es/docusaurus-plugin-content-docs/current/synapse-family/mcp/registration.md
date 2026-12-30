@@ -482,7 +482,7 @@ códigos repartidos en cinco estados:
 | `invalid_outbound_headers` | `400` | `invalid_request` | El nombre o el valor de un encabezado no es un encabezado HTTP legal. El mensaje nombra el **nombre** del encabezado infractor y nunca su valor. |
 | `malformed_request_body` | `400` | `invalid_request` | El cuerpo no es JSON válido. |
 | `request_body_unreadable` | `400` | `invalid_request` | El cuerpo no pudo leerse hasta el final: un cliente que se fue a mitad del cuerpo, o un fallo de transporte. |
-| `invalid_request` | `400` | `invalid_request` | El registro rechazó la fila por una regla que esta superficie no replica. Deliberadamente poco concreto: el registro informa *de que* rechazó, no de qué regla aplicó, así que no hay ninguna frase que mapear. Recurre a la prosa. |
+| `invalid_request` | `400` | `invalid_request` | El registro rechazó la fila por una regla que esta superficie no replica. **Hoy es inalcanzable** —esta superficie establece todas las reglas que el registro comprueba antes de invocarlo— y se mantiene como detector de desviaciones para la primera regla que el registro añada y que estas rutas no repliquen. Aun así es deliberadamente poco concreto: el registro informa *de que* rechazó, no de qué regla aplicó, así que no hay ninguna frase que mapear. Recurre a la prosa. |
 | `invalid_request_body` | `422` | `unprocessable_entity` | El cuerpo es JSON válido pero falta un campo obligatorio o tiene el tipo equivocado. |
 | `unsupported_media_type` | `415` | `unsupported_media_type` | La petición no declaró `Content-Type: application/json`. |
 | `request_body_too_large` | `413` | `payload_too_large` | El cuerpo superó el límite de 2 MB. Envía menos: el payload suele ser JSON válido, y por eso esto no se informa como mal formado. |
@@ -492,9 +492,19 @@ Ningún código ni ningún mensaje a su lado lleva jamás una credencial ni part
 encabezados informa solo de nombres, y una `url` que lleve userinfo se rechaza antes de que cualquier
 mensaje de esta superficie cite un host.
 
-El `404` y el `403` que devuelven estas rutas **no** están en esta tabla. Ambos son cuerpos fijos con
-`"code": "not_found"` y `"code": "forbidden"`, deliberadamente poco informativos: un rechazo que
-variara según el motivo permitiría a un sondeador cartografiar los registros de otro tenant.
+Tres respuestas **no** están en esta tabla, porque cada una tiene exactamente un cuerpo idéntico byte
+a byte y nada que concretar; pero un cliente igualmente tiene que tratar sus códigos, así que se
+nombran aquí en lugar de dejar que te las encuentres en producción:
+
+| `error.code` | Código HTTP | Cuándo |
+|---|---|---|
+| `not_found` | `404` | Todos los motivos por los que un nombre no puede servirse, como [más arriba](#get-mcpserversname). La identidad byte a byte es en sí misma la protección frente a la divulgación. |
+| `forbidden` | `403` | El cliente se resolvió en el alcance de flota en una ruta de escritura. |
+| `registration_store_unavailable` | `503` | Hay un almacén duradero conectado y falló la escritura. No se cambió nada. |
+
+Así que un cliente mapea **diecisiete** códigos en total: los catorce de arriba más estos tres. El
+`503` es el que más fácilmente se pasa por alto, porque solo aparece cuando hay un almacén conectado
+y únicamente cuando ese almacén está caído.
 
 ### Las filas de flota solo las siembra el operador {#fleet-rows-are-operator-seeded}
 
@@ -535,11 +545,31 @@ a ser duraderos y compartidos a través de él:
 | `SYNAPSE_REGISTRY_ENCRYPTION_KEY` | — (desactivado) | 32 bytes crudos en base64 estándar con relleno canónico (`openssl rand -base64 32`). Defínela para cifrar en reposo los `headers` de salida. **Sin definir o vacía, la columna se escribe en texto claro, y ese es el valor por defecto**: véase [Credenciales en reposo](#credentials-at-rest). Un valor que esta compilación no pueda usar detiene el gateway al arrancar. |
 
 `registrations-sqlite` **sí** es una feature de Cargo por defecto, así que una compilación estándar
-sirve `SYNAPSE_REGISTRY_BACKEND=sqlite` sin más; `registrations-postgres` es opcional y la imagen de
-producción la activa explícitamente. Nombrar un backend con el que este binario no se compiló impide
-el arranque con un mensaje que indica qué feature falta. Ambos backends crean su esquema al conectar a
+—incluida la imagen publicada— sirve `SYNAPSE_REGISTRY_BACKEND=sqlite` sin más. Nombrar un backend
+con el que este binario no se compiló impide el arranque con un mensaje que indica qué feature falta.
+Ambos backends crean su esquema al conectar a
 partir del mismo `migrations/0003_mcp_registrations.sql`, así que no hay ningún ejecutor de
 migraciones aparte que invocar.
+
+:::warning[La imagen publicada no puede servir `SYNAPSE_REGISTRY_BACKEND=postgres`]
+
+`registrations-postgres` es opcional y **la imagen publicada no la activa**.
+[`crates/synapse-gateway/Dockerfile`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/Dockerfile)
+compila con `--features "ledger-postgres ledger-pubsub ledger-sns"`, las tres backends del *ledger*.
+El ledger de Postgres y el almacén de registros de Postgres son **features distintas**, y tener la
+primera no te da la segunda, así que definir `SYNAPSE_REGISTRY_BACKEND=postgres` en esa imagen impide
+el arranque:
+
+```
+registry backend postgres requested but this binary was not compiled with the registrations-postgres feature
+```
+
+Para ejecutar un almacén de registros en Postgres, añade `registrations-postgres` a esa lista
+`--features` y compila tu propia imagen. En cualquier caso el gateway falla en cerrado al arrancar en
+lugar de ejecutarse en silencio sin almacén, así que es un fallo de arranque que te encuentras una
+vez y no una desviación que descubres más tarde.
+
+:::
 
 ### Credenciales en reposo {#credentials-at-rest}
 

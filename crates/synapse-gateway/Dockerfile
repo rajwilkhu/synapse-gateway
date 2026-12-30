@@ -8,7 +8,13 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY . .
 # All ledger backends so one image serves any SYNAPSE_LEDGER_BACKENDS value.
-# (--features is additive over the defaults: server + ledger-sqlite.)
+# (--features is additive over the defaults: server + ledger-sqlite +
+# registrations-sqlite.)
+# Note what is deliberately NOT here: `registrations-postgres`. This image can
+# serve SYNAPSE_REGISTRY_BACKEND=sqlite, from the default feature above, and
+# SYNAPSE_REGISTRY_BACKEND=postgres fails at boot. Add the feature to this list
+# to serve a Postgres registration store — the ledger and the registration
+# store have separate features and this list covers only the ledger's.
 RUN cargo build --release --locked -p synapse-gateway --bin synapse-gateway \
       --features "ledger-postgres ledger-pubsub ledger-sns"
 

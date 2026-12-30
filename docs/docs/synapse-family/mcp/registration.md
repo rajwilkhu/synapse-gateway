@@ -461,7 +461,7 @@ statuses:
 | `invalid_outbound_headers` | `400` | `invalid_request` | A header name or value is not a legal HTTP header. The message names the offending header **name** and never its value. |
 | `malformed_request_body` | `400` | `invalid_request` | The body is not valid JSON. |
 | `request_body_unreadable` | `400` | `invalid_request` | The body could not be read to completion — a client that went away mid-body, or a transport fault. |
-| `invalid_request` | `400` | `invalid_request` | The registry refused the row for a rule this surface does not mirror. Deliberately not specific: the registry reports *that* it refused, not which rule applied, so there is no sentence to map. Fall back to the prose. |
+| `invalid_request` | `400` | `invalid_request` | The registry refused the row for a rule this surface does not mirror. **Unreachable today** — this surface establishes every rule the registry checks before calling it — and kept as a drift detector for the first rule the registry grows that these routes do not mirror. Deliberately not specific even so: the registry reports *that* it refused, not which rule applied, so there is no sentence to map. Fall back to the prose. |
 | `invalid_request_body` | `422` | `unprocessable_entity` | The body is valid JSON but a required field is missing or has the wrong type. |
 | `unsupported_media_type` | `415` | `unsupported_media_type` | The request did not declare `Content-Type: application/json`. |
 | `request_body_too_large` | `413` | `payload_too_large` | The body exceeded the 2 MB limit. Send less — the payload is often valid JSON, which is why this is not reported as malformed. |
@@ -471,9 +471,19 @@ No code and no message beside it ever carries a credential or any part of one: t
 reports names only, and a `url` carrying userinfo is refused before any message on this surface
 quotes a host.
 
-The `404` and the `403` these routes return are **not** in this table. Both are fixed bodies with
-`"code": "not_found"` and `"code": "forbidden"`, deliberately uninformative — a refusal that varied
-by reason would let a prober map another tenant's registrations.
+Three responses are **not** in this table, because each has exactly one byte-identical body and
+nothing to narrow — but a client still has to handle their codes, so they are named here rather than
+left to be met in production:
+
+| `error.code` | Status | When |
+|---|---|---|
+| `not_found` | `404` | Every reason a name cannot be served, as [above](#get-mcpserversname). The byte identity is itself the disclosure guard. |
+| `forbidden` | `403` | The caller resolved at fleet scope on a write route. |
+| `registration_store_unavailable` | `503` | A durable store is attached and the write to it failed. Nothing was changed. |
+
+So a client maps **seventeen** codes in total: the fourteen above plus these three. The `503` is the
+one most easily missed, since it appears only once a store is attached and only when that store is
+down.
 
 ### Fleet rows are operator-seeded only {#fleet-rows-are-operator-seeded}
 
@@ -510,12 +520,30 @@ and shared through it:
 | `SYNAPSE_REGISTRY_RESYNC_SECS` | — (off) | How often, in seconds, a running replica re-reads the store, so a registration, pause, or deregistration made on another replica reaches this one without restarting it. Unset or `0` leaves it off, **and that is the default** — see the [MCP roadmap](roadmap.md). Records `synapse_registry_resync_total{outcome}`. |
 | `SYNAPSE_REGISTRY_ENCRYPTION_KEY` | — (off) | 32 raw bytes as standard base64 with canonical padding (`openssl rand -base64 32`). Set it to encrypt outbound `headers` at rest. **Unset or empty means the column is written in cleartext, and that is the default** — see [Credentials at rest](#credentials-at-rest). A value this build cannot use stops the gateway at startup. |
 
-`registrations-sqlite` is a **default** Cargo feature, so a stock build serves
-`SYNAPSE_REGISTRY_BACKEND=sqlite` out of the box; `registrations-postgres` is opt-in and the
-production image enables it explicitly. Naming a backend this binary was not compiled with fails
-startup with a message saying which feature is missing. Both backends create their schema on connect
-from the same `migrations/0003_mcp_registrations.sql`, so there is no separate migration runner to
-invoke.
+`registrations-sqlite` is a **default** Cargo feature, so a stock build — the published image
+included — serves `SYNAPSE_REGISTRY_BACKEND=sqlite` out of the box. Naming a backend this binary was
+not compiled with fails startup with a message saying which feature is missing. Both backends create
+their schema on connect from the same `migrations/0003_mcp_registrations.sql`, so there is no
+separate migration runner to invoke.
+
+:::warning[The published image cannot serve `SYNAPSE_REGISTRY_BACKEND=postgres`]
+
+`registrations-postgres` is opt-in and **the published image does not enable it**.
+[`crates/synapse-gateway/Dockerfile`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/Dockerfile)
+builds `--features "ledger-postgres ledger-pubsub ledger-sns"` — all three of them *ledger*
+backends. The Postgres ledger and the Postgres registration store are **separate features**, and
+having the first does not give you the second, so setting `SYNAPSE_REGISTRY_BACKEND=postgres` on
+that image refuses to boot:
+
+```
+registry backend postgres requested but this binary was not compiled with the registrations-postgres feature
+```
+
+To run a Postgres registration store, add `registrations-postgres` to that `--features` list and
+build your own image. Either way the gateway fails closed at startup rather than running silently
+storeless, so this is a boot failure you meet once and not a drift you discover later.
+
+:::
 
 ### Credentials at rest {#credentials-at-rest}
 

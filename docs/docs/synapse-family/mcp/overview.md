@@ -24,9 +24,11 @@ MCP runs in two deployment modes in Synapse:
      `SYNAPSE_ADDR` behind `GatewayAuth` (`SPIFFE mTLS`, `RFC 8693 STS` + `RFC 9449 DPoP`, or
      `OIDC` JWTs).
    - Lets a tenant register its own upstreams on that same listener via `POST /mcp/servers`,
-     `GET /mcp/servers/{name}`, and `DELETE /mcp/servers/{name}`, each owned by the caller's
-     verified tenant or workspace scope and resolved most-specific-first (workspace → tenant →
-     fleet). Fleet-wide rows stay operator-seeded. See
+     `GET /mcp/servers/{name}`, `PUT /mcp/servers/{name}`, and `DELETE /mcp/servers/{name}`, each
+     owned by the caller's verified tenant or workspace scope and resolved most-specific-first
+     (workspace → tenant → fleet). `PUT` is the credential-rotation route and the only one that can
+     pause a server: an absent `headers` keeps the stored credential, so rotation never means
+     destroy-and-recreate. Fleet-wide rows stay operator-seeded. See
      [Registration](registration.md#self-service-registration).
    - Binds each `Mcp-Session-Id` to `(server, principal)` in a bounded 1024-session LRU table and
      maintains a concurrent 256-entry LRU upstream `rmcp` client pool injecting server-scoped

@@ -129,8 +129,17 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 # but this binary was not compiled with the registrations-sqlite feature",
 # which makes the durable registration store unreachable by configuration
 # alone — the local-development case has to work out of the box.
-# `registrations-postgres` stays opt-in, mirroring `ledger-postgres`: the
-# production image enables it explicitly.
+# `registrations-postgres` stays opt-in. It is named after `ledger-postgres`
+# but does **not** mirror it where it counts: this crate's `Dockerfile` builds
+# `--features "ledger-postgres ledger-pubsub ledger-sns"`, so the published
+# image carries the Postgres *ledger* and no Postgres *registration store*.
+# `SYNAPSE_REGISTRY_BACKEND=postgres` on that image therefore fails at boot
+# with "requested but this binary was not compiled with the
+# registrations-postgres feature"; a Postgres registration store needs a build
+# that adds the feature. An earlier revision of this comment claimed the
+# production image enables it explicitly. That was written without reading the
+# Dockerfile, it shipped, and it is the sentence the docs were taken from — so
+# it is corrected here, at the source, rather than only where it was copied.
 default = ["server", "ledger-sqlite", "registrations-sqlite"]
 server = [
     "dep:axum",
