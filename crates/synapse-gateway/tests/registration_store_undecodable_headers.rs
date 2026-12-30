@@ -1,15 +1,25 @@
-//! What hydration does with a row whose `headers` column this process
-//! cannot decode — the consequence at-rest encryption introduces, asserted
+//! What hydration does with a row one of whose columns this process cannot
+//! decode — the consequence at-rest encryption introduced for `headers`,
+//! and version skew introduces for `source` and `expires_at` — asserted
 //! where it actually bites: `McpRegistry::hydrate` followed by a resolving
 //! read.
 //!
-//! The rule under test (see `registry::headers_from_column_or_mask`) is that
-//! such a row **fails closed to masking**: a `Shadowed` tombstone or a
-//! `Disabled` pause is hydrated anyway, with an empty header map, because
-//! nothing in resolution reads a masking row's headers and dropping the row
-//! would un-mask the scope onto its parent's differently-credentialed
-//! registration; a `Visible` row is still skipped, because serving it with
-//! no credential would dial its upstream unauthenticated.
+//! The rule under test (see `registry::decode_fallible_columns` and the
+//! `registry::retain_if_masking` it is built from) is that such a row
+//! **fails closed to masking**: a `Shadowed` tombstone or a `Disabled`
+//! pause is hydrated anyway, with a masking-safe substitute for the column
+//! that failed, because nothing in resolution reads a masking row past its
+//! visibility and dropping the row would un-mask the scope onto its
+//! parent's differently-credentialed registration; a `Visible` row is still
+//! skipped, because serving it would dial its upstream unauthenticated, or
+//! under a provenance or lease this build cannot read.
+//!
+//! The rule is per *column* only in its substitute, not in its decision, so
+//! each column gets a case here: `headers` (the key-loss shape),
+//! `source` (an older replica reading a newer build's enum value) and
+//! `expires_at` (a timestamp written before `to_text` clamped the year).
+//! Each masking case also asserts the substitute the store reads back, so
+//! none of them can pass by the column having decoded after all.
 //!
 //! **No environment is mutated here, deliberately.** A `v1:` column with
 //! `SYNAPSE_REGISTRY_ENCRYPTION_KEY` unset is exactly the state key loss or
@@ -64,6 +74,32 @@ async fn file_backed_store(dir: &tempfile::TempDir) -> (SqliteRegistrationStore,
 /// read back, so the shape under test — a row written under a key this
 /// process does not have — is not reachable through the trait.
 async fn insert_undecodable_row(dsn: &str, tenant: &str, name: &str, visibility: &str) {
+    insert_row(
+        dsn,
+        tenant,
+        name,
+        visibility,
+        &format!("v1:{UNDECODABLE_PAYLOAD}"),
+        "runtime",
+        None,
+    )
+    .await;
+}
+
+/// [`insert_undecodable_row`] with every fallible column as a parameter, so
+/// a case can make exactly one of them unreadable and leave the rest valid.
+///
+/// Raw SQL for the same reason: `upsert` can only write values this build
+/// can read back, so none of these shapes is reachable through the trait.
+async fn insert_row(
+    dsn: &str,
+    tenant: &str,
+    name: &str,
+    visibility: &str,
+    headers: &str,
+    source: &str,
+    expires_at: Option<&str>,
+) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect(dsn)
@@ -72,15 +108,17 @@ async fn insert_undecodable_row(dsn: &str, tenant: &str, name: &str, visibility:
     sqlx::query(
         "INSERT INTO mcp_registrations \
          (tenant, workspace, name, url, policy, headers, visibility, source, expires_at) \
-         VALUES (?, '', ?, 'https://tenant-own.internal/mcp', NULL, ?, ?, 'runtime', NULL)",
+         VALUES (?, '', ?, 'https://tenant-own.internal/mcp', NULL, ?, ?, ?, ?)",
     )
     .bind(tenant)
     .bind(name)
-    .bind(format!("v1:{UNDECODABLE_PAYLOAD}"))
+    .bind(headers)
     .bind(visibility)
+    .bind(source)
+    .bind(expires_at)
     .execute(&pool)
     .await
-    .expect("insert a row whose headers column this process cannot decode");
+    .expect("insert a row with a column this process cannot decode");
     pool.close().await;
 }
 
@@ -221,5 +259,177 @@ async fn a_visible_row_with_undecodable_headers_is_skipped_not_served_uncredenti
             .url,
         FLEET_URL,
         "a skipped visible row leaves the scope resolving at its parent, as before encryption"
+    );
+}
+
+/// A `source` value this build has never heard of — the version-skew shape:
+/// an older replica reading a store a newer build writes, where
+/// `RegistrationSource` has grown an `Imported` variant for a marketplace
+/// cutover.
+const UNKNOWN_SOURCE: &str = "imported";
+
+/// An `expires_at` an older build wrote before `to_text` clamped the year:
+/// `to_rfc3339_opts` emits a signed, variable-width year outside
+/// `0000..=9999`, and `parse_ts` cannot read it back.
+const UNPARSEABLE_EXPIRY: &str = "+262143-01-01T00:00:00.000000000Z";
+
+/// **The mask survives a `source` this build cannot decode.** The third
+/// column found with the same answer, and the one that used to be thrown
+/// away by the struct literal's next field *after* the headers rule had
+/// already retained the row.
+///
+/// Decodable headers here, deliberately: this isolates `source` as the only
+/// failing column, so the case cannot pass through the headers rule.
+#[tokio::test]
+async fn a_tombstone_with_an_undecodable_source_still_masks_the_fleet_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, dsn) = file_backed_store(&dir).await;
+    store
+        .upsert(&fleet_seed("github"))
+        .await
+        .expect("seed the operator's fleet registration");
+    insert_row(
+        &dsn,
+        "masked-tenant",
+        "github",
+        "shadowed",
+        "{}",
+        UNKNOWN_SOURCE,
+        None,
+    )
+    .await;
+
+    let store: Arc<dyn RegistrationStore> = Arc::new(store);
+    let probe = Arc::clone(&store);
+    let registry = McpRegistry::with_store(store);
+    let hydrated = registry.hydrate().await.expect("hydrate must succeed");
+
+    let resolved =
+        registry.resolve_scoped_at(&McpScope::tenant("masked-tenant"), "github", Utc::now());
+    assert!(
+        resolved.is_none(),
+        "a tombstone whose source this build cannot read must still terminate the walk, not \
+         fall through to the operator's fleet row; resolved to {:?}",
+        resolved.map(|upstream| upstream.url)
+    );
+    assert_eq!(
+        hydrated, 2,
+        "both the fleet seed and the tombstone must hydrate; dropping the tombstone over an \
+         unreadable source is exactly what loses the mask"
+    );
+
+    // Non-vacuous: the substitute proves the column really did fail to
+    // decode. `Runtime` is the masking-safe choice — a declarative
+    // reconcile prunes only rows it reads as `Declarative`.
+    assert_eq!(
+        probe
+            .get(&McpScope::tenant("masked-tenant"), "github")
+            .await
+            .expect("a scope-exact read of a retained row succeeds")
+            .expect("the row is present")
+            .source,
+        RegistrationSource::Runtime,
+        "the unreadable source must come back as the masking-safe substitute, which is also \
+         what proves this case is not passing by the column having decoded"
+    );
+}
+
+/// The same for `expires_at`, closing the series: a `Disabled` pause whose
+/// lease this build cannot parse keeps masking, with no lease.
+///
+/// The least likely of the three — `to_text`'s clamp means no in-tree writer
+/// produces such a value — and closed anyway so that the rule is a property
+/// of every fallible column rather than of the two that were reported.
+#[tokio::test]
+async fn a_paused_row_with_an_undecodable_expiry_still_masks_the_fleet_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, dsn) = file_backed_store(&dir).await;
+    store
+        .upsert(&fleet_seed("erp"))
+        .await
+        .expect("seed the operator's fleet registration");
+    insert_row(
+        &dsn,
+        "paused-tenant",
+        "erp",
+        "disabled",
+        "{}",
+        "runtime",
+        Some(UNPARSEABLE_EXPIRY),
+    )
+    .await;
+
+    let store: Arc<dyn RegistrationStore> = Arc::new(store);
+    let probe = Arc::clone(&store);
+    let registry = McpRegistry::with_store(store);
+    let hydrated = registry.hydrate().await.expect("hydrate must succeed");
+
+    let resolved =
+        registry.resolve_scoped_at(&McpScope::tenant("paused-tenant"), "erp", Utc::now());
+    assert!(
+        resolved.is_none(),
+        "a pause whose lease this build cannot read must not silently resolve at the \
+         operator's fleet row; resolved to {:?}",
+        resolved.map(|upstream| upstream.url)
+    );
+    assert_eq!(
+        hydrated, 2,
+        "the paused row must hydrate alongside the fleet seed"
+    );
+    assert_eq!(
+        probe
+            .get(&McpScope::tenant("paused-tenant"), "erp")
+            .await
+            .expect("a scope-exact read of a retained row succeeds")
+            .expect("the row is present")
+            .expires_at,
+        None,
+        "no lease is the masking-safe substitute: resolution stops at the mask before it \
+         inspects expiry, and the sweep exempts it either way"
+    );
+}
+
+/// The other half of the rule, for `source` as for `headers`: a **`Visible`**
+/// row whose source this build cannot decode is still skipped.
+///
+/// Retention is for masks. A serving row whose provenance decides whether a
+/// declarative reconcile owns it must not be hydrated under a guess, and
+/// skipping it resolves that scope at its parent exactly as before.
+#[tokio::test]
+async fn a_visible_row_with_an_undecodable_source_is_still_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, dsn) = file_backed_store(&dir).await;
+    store
+        .upsert(&fleet_seed("crm"))
+        .await
+        .expect("seed a decodable row so the read is not trivially empty");
+    insert_row(
+        &dsn,
+        "visible-tenant",
+        "crm",
+        "visible",
+        "{}",
+        UNKNOWN_SOURCE,
+        None,
+    )
+    .await;
+
+    let registry = McpRegistry::with_store(Arc::new(store) as Arc<dyn RegistrationStore>);
+    assert_eq!(
+        registry
+            .hydrate()
+            .await
+            .expect("one bad row must not fail the whole boot"),
+        1,
+        "only the decodable fleet seed may hydrate; the visible row with an unreadable source \
+         is skipped"
+    );
+    assert_eq!(
+        registry
+            .resolve_scoped_at(&McpScope::tenant("visible-tenant"), "crm", Utc::now())
+            .expect("resolution continues to the fleet row, as an absent tenant row implies")
+            .url,
+        FLEET_URL,
+        "a skipped visible row leaves the scope resolving at its parent, as before"
     );
 }

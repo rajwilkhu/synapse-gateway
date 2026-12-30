@@ -66,10 +66,10 @@ use synapse_registration_store::{
 };
 
 use super::{
-    col_to_scope_part, db_err, headers_from_column_or_mask, headers_to_column,
-    list_all_fetch_limit, parse_ts, scope_part_to_col, skip_undecodable_row, source_from_str,
-    source_to_str, sweepable_visibilities, to_text, visibility_from_str, visibility_to_str,
-    warn_if_list_all_truncated, MAX_LIST_ALL_ROWS,
+    col_to_scope_part, db_err, decode_fallible_columns, headers_to_column, list_all_fetch_limit,
+    scope_part_to_col, skip_undecodable_row, source_to_str, sweepable_visibilities, to_text,
+    visibility_from_str, visibility_to_str, warn_if_list_all_truncated, DecodedColumns,
+    StoredColumns, MAX_LIST_ALL_ROWS,
 };
 
 /// A row's `(tenant, workspace, name)` identity, rendered for a log line
@@ -97,11 +97,31 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
     let source_col: String = row.try_get("source").map_err(db_err)?;
     let headers_col: String = row.try_get("headers").map_err(db_err)?;
     let expires_at_col: Option<String> = row.try_get("expires_at").map_err(db_err)?;
-    // Decoded before `headers`, and the order is load-bearing: a row whose
-    // headers this process cannot read is kept or refused according to
-    // whether this visibility masks its parent scope. `visibility_from_str`
-    // is total, so it is always in hand by the time that question is asked.
+    // Decoded first, and that order is load-bearing: it is the input the
+    // retain-or-refuse rule reads, and `visibility_from_str` is total, so it
+    // is always in hand before any fallible column is decided about.
     let visibility = visibility_from_str(&visibility_col);
+    // **Every fallible column is decoded here, before the struct literal,
+    // and none of them is `?`-ed inside it.** Struct-literal fields evaluate
+    // in source order, so a retain-or-refuse rule applied to one field was
+    // simply undone by the next field's `?` — see
+    // `decode_fallible_columns`, which is where that whole class now lives.
+    // `row_identity` is passed as a closure, so it is only paid for on a row
+    // that actually failed, and a decode failure names its row without the
+    // error itself ever having seen the column.
+    let DecodedColumns {
+        headers,
+        source,
+        expires_at,
+    } = decode_fallible_columns(
+        || row_identity(row),
+        &visibility,
+        StoredColumns {
+            headers: &headers_col,
+            source: &source_col,
+            expires_at: expires_at_col.as_deref(),
+        },
+    )?;
 
     Ok(ScopedRegistration {
         scope: McpScope {
@@ -111,15 +131,10 @@ fn row_to_registration(row: &SqliteRow) -> Result<ScopedRegistration, Registrati
         name: row.try_get("name").map_err(db_err)?,
         url: row.try_get("url").map_err(db_err)?,
         policy: row.try_get("policy").map_err(db_err)?,
-        // `row_identity` passed as a closure, so it is only paid for on a
-        // row that actually failed — and so a decrypt failure names that
-        // row without the error itself ever having seen the column. See
-        // `headers_from_column_or_mask` for why a masking row survives an
-        // unreadable credential and a visible one does not.
-        headers: headers_from_column_or_mask(|| row_identity(row), &visibility, &headers_col)?,
+        headers,
         visibility,
-        source: source_from_str(&source_col)?,
-        expires_at: expires_at_col.map(|s| parse_ts(&s)).transpose()?,
+        source,
+        expires_at,
     })
 }
 
@@ -362,7 +377,9 @@ impl RegistrationStore for SqliteRegistrationStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{is_list_all_truncated, list_all_fetch_limit, list_all_truncations};
+    use super::super::{
+        is_list_all_truncated, list_all_fetch_limit, list_all_truncations, parse_ts,
+    };
     use super::*;
     use std::collections::HashMap;
     use synapse_registration_store::{RegistrationSource, Visibility};
