@@ -744,15 +744,20 @@ pub(crate) fn is_list_all_truncated(fetched: usize, limit: i64) -> bool {
 ))]
 static LIST_ALL_TRUNCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Current reading of [`LIST_ALL_TRUNCATIONS`]: how many unscoped reads
-/// have truncated in this process so far.
+/// How many unscoped reads have truncated in this process so far — the
+/// current reading of the private `LIST_ALL_TRUNCATIONS` counter.
+///
+/// Both private items named below are referred to in plain backticks, not
+/// intra-doc links: this item is `pub`, and rustdoc's
+/// `private_intra_doc_links` lint rejects a public doc linking a private
+/// one.
 ///
 /// `pub` because `main.rs` is a separate binary crate and reads it once
 /// after boot hydration (see [`spawn_registration_resync`] for why boot is
 /// reported there rather than waiting for a tick). Both production readers
 /// compare two samples and report the difference, which is why this exposes
 /// the running total rather than a "did it truncate" flag — the flag is
-/// [`warn_if_list_all_truncated`]'s return value, for callers that have the
+/// `warn_if_list_all_truncated`'s return value, for callers that have the
 /// read in hand.
 #[cfg(any(
     feature = "server",
@@ -1190,9 +1195,10 @@ pub fn spawn_expiry_sweep(
 /// **Truncation is surfaced on its own counter**,
 /// `synapse_registry_list_all_truncated_total`, not as a third
 /// `registry_resync` label. An unscoped read stops at
-/// [`MAX_LIST_ALL_ROWS`] and otherwise says so only in a log line, which
-/// means a replica that has silently failed to load some registrations
-/// looks healthy on every dashboard.
+/// `MAX_LIST_ALL_ROWS` (private, hence plain backticks from this `pub`
+/// item) and otherwise says so only in a log line, which means a replica
+/// that has silently failed to load some registrations looks healthy on
+/// every dashboard.
 ///
 /// Each tick reports what *its own* read truncated: it samples
 /// [`list_all_truncations`] before the re-sync and reports the difference

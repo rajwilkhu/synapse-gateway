@@ -362,7 +362,7 @@ impl RegistrationStore for SqliteRegistrationStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{is_list_all_truncated, list_all_fetch_limit};
+    use super::super::{is_list_all_truncated, list_all_fetch_limit, list_all_truncations};
     use super::*;
     use std::collections::HashMap;
     use synapse_registration_store::{RegistrationSource, Visibility};
@@ -387,11 +387,25 @@ mod tests {
     }
 
     /// The `LIMIT` on the unscoped read is real: with three rows present and
-    /// a cap of two, `list_all` returns two.
+    /// a cap of two, `list_all` returns two — **and that truncation reaches
+    /// the counter both metric reporters read.**
     ///
     /// Exercised through [`list_all_capped`] with a small cap rather than
     /// through `list_all` with its production 50_000, which would need
     /// 50_001 inserts to say the same thing.
+    ///
+    /// The counter assertion is a strict *increase*, not an exact delta, and
+    /// the difference is the whole point. `LIST_ALL_TRUNCATIONS` is
+    /// process-global and only ever incremented, so `after > before` cannot
+    /// fail spuriously however many other threads in this binary bump it
+    /// meanwhile — whereas an exact delta is precisely the coupling that
+    /// made `super::tests::a_truncating_unscoped_read_is_counted_and_a_full_one_is_not`
+    /// flaky, and which that test shed by asserting on a return value
+    /// instead. This is the only coverage of the `fetch_add` itself: the
+    /// return value a caller sees is the *predicate's* answer, which a build
+    /// that never touched the counter would still get right, while
+    /// `main.rs`'s post-boot report and every re-sync tick's delta have
+    /// nothing to read but the counter.
     #[tokio::test]
     async fn an_unscoped_read_stops_at_its_row_cap() {
         let store = store().await;
@@ -399,12 +413,19 @@ mod tests {
             store.upsert(&registration(name)).await.expect("upsert");
         }
 
+        let truncations_before = list_all_truncations();
         let rows = list_all_capped(&store.pool, 2).await.expect("list_all");
 
         assert_eq!(
             rows.len(),
             2,
             "the unscoped read must stop at its cap, not return every row: {rows:?}"
+        );
+        assert!(
+            list_all_truncations() > truncations_before,
+            "a truncating read must increment LIST_ALL_TRUNCATIONS: that counter is the whole \
+             transport between a backend that truncated and the two places that report it — \
+             `main.rs`'s post-boot read and each re-sync tick's delta"
         );
 
         // The probe row is counted, not returned: at a cap of three the same
