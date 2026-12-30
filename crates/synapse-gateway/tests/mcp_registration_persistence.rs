@@ -108,6 +108,11 @@ async fn a_registration_survives_a_registry_rebuild_from_the_same_store() {
         .resolve_scoped_at(&scope, "github", Utc::now())
         .expect("the registration written by registry_a must survive the rebuild");
     assert_eq!(resolved.url, "https://tenant.internal/mcp");
+    assert!(
+        resolved.read_only,
+        "read_only must survive the restart too — `sample` sets it `true`, so a hydrate that \
+         dropped the column would resolve a server the tenant never registered"
+    );
 }
 
 #[tokio::test]
@@ -144,6 +149,11 @@ async fn a_second_registry_over_one_store_sees_the_first_registrys_writes_after_
         .resolve_scoped_at(&McpScope::fleet(), "erp", Utc::now())
         .expect("replica 2 must see replica 1's write once it hydrates from the shared store");
     assert_eq!(resolved.url, "https://erp.internal/mcp");
+    assert!(
+        resolved.read_only,
+        "read_only must reach the second replica as well: this is the cross-replica half of \
+         the durability claim, and the flag is part of what crosses"
+    );
 }
 
 /// A `RegistrationStore` test double whose `upsert` fails exactly when

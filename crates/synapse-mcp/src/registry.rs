@@ -228,6 +228,19 @@ pub struct RegisteredUpstream {
     pub name: String,
     pub url: String,
     pub policy: Option<String>,
+    /// The owning tenant's read-only declaration, carried through from
+    /// [`ScopedRegistration::read_only`] so the one surface that reports it
+    /// can read it off a resolution result instead of taking a second
+    /// lookup.
+    ///
+    /// **Nothing in this crate reads this field to decide anything**, and
+    /// `synapse-gateway`'s proxy path ignores it just as deliberately. A
+    /// gateway cannot know whether the turn it is serving is read-only —
+    /// only the caller running that turn knows — so a gateway that acted on
+    /// this flag would either block work the caller intended or wave through
+    /// work it did not. It travels so that the caller can decide; see
+    /// [`ScopedRegistration::read_only`] for the full reasoning.
+    pub read_only: bool,
     pub headers: HashMap<String, String>,
     pub source: RegistrationSource,
     expires_at: Option<DateTime<Utc>>,
@@ -239,6 +252,7 @@ impl std::fmt::Debug for RegisteredUpstream {
             .field("name", &self.name)
             .field("url", &self.url)
             .field("policy", &self.policy)
+            .field("read_only", &self.read_only)
             .field("headers", &RedactedHeaders(&self.headers))
             .field("source", &self.source)
             .field("expires_at", &self.expires_at)
@@ -428,6 +442,7 @@ fn entry_from(reg: ScopedRegistration, local_write_seq: u64) -> (ScopeKey, Scope
             name: reg.name,
             url: reg.url,
             policy: reg.policy,
+            read_only: reg.read_only,
             headers: reg.headers,
             source: reg.source,
             expires_at: reg.expires_at,
@@ -1107,7 +1122,12 @@ impl McpRegistry {
                     name: name.to_string(),
                     url: entry.upstream.url,
                     policy: entry.upstream.policy,
-                    read_only: false,
+                    // Carried forward with `url`, `policy` and `headers`,
+                    // and for the same reason: this tombstone *is* the row
+                    // a later reader sees, and `hydrate` loads it as the
+                    // truth after a restart. Resetting the flag here would
+                    // describe a server the tenant never registered.
+                    read_only: entry.upstream.read_only,
                     headers: entry.upstream.headers,
                     visibility: Visibility::Shadowed,
                     source: entry.upstream.source,
@@ -1346,7 +1366,7 @@ impl McpRegistry {
                 name: name.to_string(),
                 url: entry.upstream.url.clone(),
                 policy: entry.upstream.policy.clone(),
-                read_only: false,
+                read_only: entry.upstream.read_only,
                 headers: entry.upstream.headers.clone(),
                 visibility: entry.visibility.clone(),
                 source: entry.upstream.source,
@@ -1433,6 +1453,15 @@ fn fleet_registration(reg: McpRegistration) -> ScopedRegistration {
         name: reg.name,
         url: reg.url,
         policy: reg.policy,
+        // Always `false`, and deliberately not configurable. [`McpRegistration`]
+        // is the operator-facing shape — the declarative `config/mcp.toml`
+        // seed, the k8s CRD overlay and the admin register route all build
+        // one — and giving it a `read_only` would mean changing the seed
+        // TOML schema, the CRD and two documentation surfaces as well. That
+        // was scoped out rather than overlooked, and the consequence is
+        // documented: a caller that dials only `read_only` servers on a
+        // read-only turn reaches no fleet-seeded server at all. `false`
+        // reproduces the behaviour in force before this field existed.
         read_only: false,
         headers: reg.headers,
         visibility: Visibility::Visible,
@@ -2757,6 +2786,153 @@ mod tests {
             ))
             .await,
             RegisterOutcome::Registered,
+        );
+    }
+
+    /// A read-only registration resolves with the flag intact, so the one
+    /// surface that reports it to a tenant can read it off the resolution
+    /// result rather than taking a second lookup.
+    ///
+    /// Nothing in this crate consults the flag to decide anything — see
+    /// `RegisteredUpstream::read_only`. This test pins that it *arrives*,
+    /// which is the whole of Synapse's contract here.
+    #[tokio::test]
+    async fn a_read_only_registration_resolves_with_the_flag_set() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        let scope = McpScope::tenant("acme");
+
+        assert!(
+            r.register_scoped(ScopedRegistration {
+                scope: scope.clone(),
+                name: "crm".to_string(),
+                url: "https://crm.internal/mcp".to_string(),
+                policy: None,
+                read_only: true,
+                headers: HashMap::new(),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+        );
+
+        assert!(
+            r.resolve_scoped_at(&scope, "crm", now)
+                .expect("a visible row must resolve")
+                .read_only,
+            "resolution must carry read_only through to the resolved upstream"
+        );
+
+        // A second, non-read-only row at the same scope, so the assertion
+        // above cannot be satisfied by a resolver that hardcodes `true`.
+        assert!(
+            r.register_scoped(ScopedRegistration {
+                scope: scope.clone(),
+                name: "erp".to_string(),
+                url: "https://erp.internal/mcp".to_string(),
+                policy: None,
+                read_only: false,
+                headers: HashMap::new(),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+        );
+        assert!(
+            !r.resolve_scoped_at(&scope, "erp", now)
+                .expect("the second visible row must resolve")
+                .read_only,
+            "a row registered as not-read-only must not come back read-only"
+        );
+    }
+
+    /// `deregister_scoped`'s tombstone carries `read_only` forward, alongside
+    /// the `url`, `policy` and `headers` it already copies.
+    ///
+    /// Why it matters that this is copied rather than defaulted: the
+    /// tombstone is the row a later reader sees, and `registration_at_scope`
+    /// returns it to the tenant-facing surface. A tombstone that reset the
+    /// flag would describe a server the tenant never registered — and on a
+    /// restart, `hydrate` would load that reset value as the truth.
+    #[tokio::test]
+    async fn a_tombstone_retains_the_read_only_flag_of_the_row_it_replaced() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        let scope = McpScope::tenant("acme");
+
+        assert!(
+            r.register_scoped(ScopedRegistration {
+                scope: scope.clone(),
+                name: "crm".to_string(),
+                url: "https://crm.internal/mcp".to_string(),
+                policy: Some("strict-tools".to_string()),
+                read_only: true,
+                headers: HashMap::from([("Authorization".to_string(), "Bearer kept".to_string(),)]),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+        );
+
+        assert_eq!(
+            r.deregister_scoped(&scope, "crm").await,
+            DeregisterOutcome::Tombstoned,
+        );
+
+        let tombstone = r
+            .registration_at_scope(&scope, "crm", now)
+            .expect("deregistration leaves a tombstone, not an absent row");
+        assert_eq!(tombstone.visibility, Visibility::Shadowed);
+        assert!(
+            tombstone.read_only,
+            "the tombstone must carry the replaced row's read_only forward, exactly as it \
+             already carries url, policy and headers"
+        );
+    }
+
+    /// Pausing a read-only server and resuming it leaves the flag untouched.
+    ///
+    /// A pause exists to be reversed, and it already retains `url`, `policy`
+    /// and the credential. A flag that reset on the way in or out would mean
+    /// a resumed server differed from the one the tenant paused, in a field
+    /// the tenant set deliberately.
+    #[tokio::test]
+    async fn pausing_and_resuming_preserves_read_only() {
+        let r = McpRegistry::new();
+        let now = Utc::now();
+        let scope = McpScope::tenant("acme");
+
+        let row = |visibility: Visibility| ScopedRegistration {
+            scope: scope.clone(),
+            name: "crm".to_string(),
+            url: "https://crm.internal/mcp".to_string(),
+            policy: None,
+            read_only: true,
+            headers: HashMap::new(),
+            visibility,
+            source: RegistrationSource::Runtime,
+            expires_at: None,
+        };
+
+        assert!(r.register_scoped(row(Visibility::Visible)).await);
+        assert!(r.register_scoped(row(Visibility::Disabled)).await);
+
+        assert!(
+            r.registration_at_scope(&scope, "crm", now)
+                .expect("a paused row is present, it just does not resolve")
+                .read_only,
+            "a paused row must still report the flag — the tenant-facing GET reads it from here"
+        );
+
+        assert!(r.register_scoped(row(Visibility::Visible)).await);
+        assert!(
+            r.resolve_scoped_at(&scope, "crm", now)
+                .expect("a resumed row resolves again")
+                .read_only,
+            "resuming must not reset read_only"
         );
     }
 }
