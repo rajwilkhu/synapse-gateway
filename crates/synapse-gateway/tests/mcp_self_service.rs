@@ -3570,6 +3570,97 @@ async fn resuming_a_server_whose_lease_already_elapsed_is_refused() {
     );
 }
 
+/// The other side of that refusal, and the reason memory and the store must
+/// not disagree about `expires_at`: a **tombstoned** row's lease is cleared,
+/// so a later resume is a legitimate `204` and not a `409`.
+///
+/// `deregister_scoped` persists `expires_at: None` deliberately. When its
+/// in-memory half only patched `visibility` and the write stamp, the live
+/// entry kept whatever lease the row being deleted carried — so one replica
+/// refused the resume with `409` while every other replica, hydrating the
+/// same store, answered `204`, and inside the lease window the resume
+/// persisted a TTL the tenant never asked for onto a resurrected row.
+///
+/// The lease is already elapsed at seed time rather than advanced past: the
+/// handler reads `Utc::now()` with no clock seam, and `deregister_scoped`
+/// reads the map without an expiry filter, so an elapsed lease at `DELETE`
+/// time is the same state as one that lapsed after it.
+#[tokio::test]
+async fn a_resume_after_a_deletion_is_not_refused_by_a_lease_the_tombstone_cleared() {
+    let (store, registry) = recording_registry();
+    let app = build_app(registry.clone());
+
+    // The operator's fleet row, so a mishandled resume has somewhere wrong
+    // to re-point the tenant.
+    seed(
+        &registry,
+        McpScope::fleet(),
+        "github",
+        "https://fleet.internal/mcp",
+    )
+    .await;
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("tenant-a"),
+                name: "github".to_string(),
+                url: "https://tenant.example.com/mcp".to_string(),
+                policy: None,
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer tenant-key".to_string()
+                )]),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: Some(Utc::now() - chrono::Duration::seconds(30)),
+            })
+            .await
+    );
+
+    let (status, _) = delete_server(&app, &[("x-synapse-tenant", "tenant-a")], "github").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        store
+            .last_upsert()
+            .expect("the deletion must persist a tombstone")
+            .expires_at,
+        None,
+        "precondition: the tombstone the store holds carries no lease — the assertion below \
+         is that memory holds the same thing"
+    );
+    store.forget_last_upsert();
+
+    let (status, bytes) = put_server(
+        &app,
+        &[("x-synapse-tenant", "tenant-a")],
+        "github",
+        &json!({ "url": "https://tenant.example.com/mcp", "enabled": true }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "a resume of a deleted row must not be refused by a lease the tombstone cleared — the \
+         store holds no lease, so a replica that restarted would answer 204 and this one must \
+         agree: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let persisted = store
+        .last_upsert()
+        .expect("an accepted resume must write the row through to the store");
+    assert_eq!(
+        persisted.expires_at, None,
+        "and the resurrected row must carry no lease: a TTL resurrected out of the replaced \
+         entry is one the tenant never asked for"
+    );
+    assert_eq!(persisted.visibility, Visibility::Visible);
+    assert_eq!(
+        resolves(&registry, &McpScope::tenant("tenant-a"), "github"),
+        Some("https://tenant.example.com/mcp".to_string()),
+        "the tenant's own upstream, not the operator's fleet row"
+    );
+}
+
 /// A workspace caller sees a row paused at its own **tenant**, because the
 /// live read discloses across the whole tenant for a reason that applies
 /// here unchanged: `x-synapse-workspace` is never verified, so a

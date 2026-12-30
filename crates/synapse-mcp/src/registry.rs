@@ -1062,6 +1062,11 @@ impl McpRegistry {
     /// ahead of the store, and a database outage is distinguishable from
     /// "nothing to deregister" in the return value, not only in the logs.
     ///
+    /// **Memory is written by inserting the tombstone value this method just
+    /// persisted, not by patching the live entry**, so the two cannot
+    /// disagree about any field — see the comment at the insert for the two
+    /// failures that patching produced.
+    ///
     /// The persisted tombstone's `expires_at` is always `None`, regardless
     /// of whatever `expires_at` the entry being replaced carried — **not**
     /// copied forward the way the entry's `url`/`policy`/`headers`/`source`
@@ -1128,14 +1133,36 @@ impl McpRegistry {
                         // un-mask it — the one direction of rollback that
                         // would re-expose a parent scope's upstream.
                         let stamp = self.next_local_write();
+                        // **An insert of the value just persisted, not an
+                        // `and_modify` of the live entry**, so memory holds
+                        // byte for byte what the store holds. Two things go
+                        // wrong when only `visibility` and the stamp are
+                        // touched:
+                        //
+                        // - `expires_at` keeps whatever the replaced entry
+                        //   carried, while the store holds `None`. The two
+                        //   then disagree about the field this surface made
+                        //   load-bearing: `mcp_self_service`'s
+                        //   `serves_or_masks` reads it, so a
+                        //   `PUT {"enabled": true}` after the lease elapses
+                        //   answers `409` on this replica and `204` on every
+                        //   other, and inside the window it persists a TTL
+                        //   the tenant never asked for onto a resurrected
+                        //   row.
+                        // - The read lock above is released before the store
+                        //   `upsert` is awaited, so a concurrent lazy prune
+                        //   (`lookup_scope_level`, which takes the write
+                        //   lock and removes an expired entry) can leave an
+                        //   `and_modify` matching nothing at all: the caller
+                        //   is told `204 Tombstoned`, the store holds the
+                        //   mask, and memory holds no row until restart —
+                        //   which is the un-masking this method exists to
+                        //   prevent. An insert cannot miss.
+                        let (key, entry) = entry_from(tombstone, stamp);
                         self.servers
                             .write()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .entry(key)
-                            .and_modify(|entry| {
-                                entry.visibility = Visibility::Shadowed;
-                                entry.local_write_seq = stamp;
-                            });
+                            .insert(key, entry);
                         DeregisterOutcome::Tombstoned
                     }
                     false => DeregisterOutcome::StoreUnavailable,
