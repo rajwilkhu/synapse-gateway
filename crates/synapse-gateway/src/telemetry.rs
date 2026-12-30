@@ -174,13 +174,26 @@ pub struct GatewayMetrics {
     /// (`registry::spawn_registration_resync`, Task 5) — the sibling of
     /// `registry_expiry_sweeps` above, for the same reason.
     ///
-    /// Also carries `"truncated"`, emitted **in addition to** that tick's
-    /// `ok`/`error` when the unscoped read hit `MAX_LIST_ALL_ROWS`, so the
-    /// labels deliberately sum to more than the number of ticks. Without
-    /// it, a replica that silently failed to load some registrations is
-    /// indistinguishable from a healthy one on every dashboard — the cap
-    /// is otherwise reported by a log line alone.
+    /// Exactly one per tick: truncation has its own counter
+    /// (`registry_list_all_truncations` below) rather than a third label
+    /// here, so these labels sum to the number of ticks and nothing has to
+    /// disclaim otherwise.
     registry_resyncs: Counter<u64>,
+    /// One unscoped registration read that hit `MAX_LIST_ALL_ROWS` and
+    /// therefore left rows unloaded, for
+    /// `synapse_registry_list_all_truncated_total`
+    /// (`registry::warn_if_list_all_truncated`, Task 5).
+    ///
+    /// Its own instrument rather than an `outcome` on `registry_resyncs`
+    /// for two reasons. A truncation is not a re-sync outcome — `hydrate`
+    /// truncates at boot, where there is no tick to label, and that is the
+    /// configuration (`SYNAPSE_REGISTRY_RESYNC_SECS` unset) in which the
+    /// cap would otherwise be visible nowhere but a log line. And an extra
+    /// label on a per-tick counter made its labels sum to more than the
+    /// number of ticks, which every reader of that metric then had to be
+    /// told about. A replica serving a partial registry otherwise looks
+    /// healthy on every dashboard.
+    registry_list_all_truncations: Counter<u64>,
     /// Per-agent active-task count backing `a2a_tasks_active`'s gauge, since
     /// an OTel `Gauge` records an absolute value rather than a delta: this is
     /// the running count the delta is computed against. `task_id` threading
@@ -290,6 +303,9 @@ impl GatewayMetrics {
                 .u64_counter("synapse_registry_expiry_sweep_total")
                 .build(),
             registry_resyncs: meter.u64_counter("synapse_registry_resync_total").build(),
+            registry_list_all_truncations: meter
+                .u64_counter("synapse_registry_list_all_truncated_total")
+                .build(),
             active_tasks_by_agent: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -783,12 +799,21 @@ impl GatewayMetrics {
     }
 
     /// One background MCP-registration re-sync attempt (`"ok"` or
-    /// `"error"`), or `"truncated"` alongside it when that attempt's
-    /// unscoped read hit the row cap — see
-    /// `registry::spawn_registration_resync`.
+    /// `"error"`) — see `registry::spawn_registration_resync`.
     pub fn registry_resync(&self, outcome: &'static str) {
         self.registry_resyncs
             .add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
+    /// `count` unscoped registration reads that hit the row cap and left
+    /// rows unloaded — see `registry::warn_if_list_all_truncated`.
+    ///
+    /// Takes a count rather than being a bare increment because both
+    /// callers report a *delta* they observed over a window: `main.rs`
+    /// reports whatever boot hydration truncated, and each re-sync tick
+    /// reports its own. Callers skip zero rather than adding it.
+    pub fn registry_list_all_truncated(&self, count: u64) {
+        self.registry_list_all_truncations.add(count, &[]);
     }
 }
 
@@ -1419,23 +1444,21 @@ mod tests {
         }
     }
 
-    /// The re-sync counter exports under its own Prometheus name, with all
-    /// three labels the spawner can emit — `truncated` included, which is
-    /// recorded *alongside* an `ok` rather than instead of it, so the two
-    /// appear together here exactly as they would on a tick that truncated.
+    /// The re-sync counter exports under its own Prometheus name, with both
+    /// labels the spawner can emit — and *only* those two. `truncated` is
+    /// no longer among them: it is its own instrument, asserted below,
+    /// which is what lets these labels sum to the number of ticks.
     #[cfg(feature = "server")]
     #[test]
     fn registry_resync_instrument_exports_prometheus_name() {
         let (m, exporter) = test_metrics();
         m.registry_resync("ok");
         m.registry_resync("ok");
-        m.registry_resync("truncated");
         m.registry_resync("error");
         let text = scrape(&exporter);
 
         for expected in [
             r#"synapse_registry_resync_total{outcome="ok"} 2"#,
-            r#"synapse_registry_resync_total{outcome="truncated"} 1"#,
             r#"synapse_registry_resync_total{outcome="error"} 1"#,
         ] {
             assert!(
@@ -1443,6 +1466,30 @@ mod tests {
                 "missing `{expected}` in:\n{text}"
             );
         }
+        assert!(
+            !text.contains(r#"synapse_registry_resync_total{outcome="truncated"}"#),
+            "truncation must not come back as a re-sync label: it is counted at boot too, \
+             where there is no tick to label:\n{text}"
+        );
+    }
+
+    /// The truncation counter exports under its own unlabelled Prometheus
+    /// name, and **adds the counts it is given** rather than incrementing
+    /// once per call — both callers report a delta (boot hydration's, and
+    /// each tick's), so a window that truncated twice must read as two.
+    #[cfg(feature = "server")]
+    #[test]
+    fn registry_list_all_truncated_instrument_exports_prometheus_name() {
+        let (m, exporter) = test_metrics();
+        m.registry_list_all_truncated(2);
+        m.registry_list_all_truncated(1);
+        let text = scrape(&exporter);
+
+        assert!(
+            text.lines()
+                .any(|l| l == "synapse_registry_list_all_truncated_total 3"),
+            "missing the unlabelled truncation counter at 3 in:\n{text}"
+        );
     }
 
     #[derive(Clone, Default)]

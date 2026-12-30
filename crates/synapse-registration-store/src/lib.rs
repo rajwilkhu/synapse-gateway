@@ -218,11 +218,12 @@ pub trait RegistrationStore: Send + Sync {
     ///   scope, and every `DELETE` leaves a permanent tombstone) can make
     ///   every replica allocate at startup — and, with a periodic re-sync
     ///   configured, on every tick thereafter. The in-tree backends cap at
-    ///   50_000 rows and warn when they hit it; a caller that re-reads on a
-    ///   timer should surface that truncation more loudly than a log line,
-    ///   since a replica missing some registrations otherwise looks
-    ///   healthy (`synapse-gateway` records
-    ///   `synapse_registry_resync_total{outcome="truncated"}`).
+    ///   50_000 rows and warn when they hit it; a caller should surface that
+    ///   truncation more loudly than a log line, since a replica missing
+    ///   some registrations otherwise looks healthy (`synapse-gateway`
+    ///   records `synapse_registry_list_all_truncated_total`, counting the
+    ///   read at boot as well as each re-sync's, since the boot read is the
+    ///   only one when no re-sync is configured).
     /// - An undecodable row is logged (naming its tenant, workspace and
     ///   name) and skipped rather than returned as `Err`, because an `Err`
     ///   here stops a replica booting at all: a process that starts having

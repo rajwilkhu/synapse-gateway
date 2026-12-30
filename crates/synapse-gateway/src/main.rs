@@ -211,6 +211,20 @@ async fn main() -> Result<()> {
     // Nothing left for `main.rs` to do here: hydrating a second, disconnected
     // registry from this function would populate memory no live request ever
     // reads from.
+    //
+    // Task 5 review: except to report what that hydration truncated. The read
+    // is capped at `MAX_LIST_ALL_ROWS` and bumps a process-global counter from
+    // inside the backend, so this is the only place a *boot* truncation can be
+    // turned into a metric: the re-sync task cannot do it (its first tick's
+    // "before" sample already includes this, so the difference is zero), and
+    // with `SYNAPSE_REGISTRY_RESYNC_SECS` unset there is no tick at all —
+    // exactly the deployment where hydration's read is the only `list_all` the
+    // process ever performs and the cap would otherwise be visible nowhere but
+    // a log line. Reads as 0 when no store is attached, so it needs no guard.
+    match synapse::registry::list_all_truncations() {
+        0 => {}
+        truncated => metrics.registry_list_all_truncated(truncated),
+    }
 
     tracing::info!(
         guardrails = ?config.guardrails_mode,

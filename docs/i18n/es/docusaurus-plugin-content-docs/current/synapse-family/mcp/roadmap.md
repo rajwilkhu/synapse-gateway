@@ -48,11 +48,12 @@ loopback (`mcp_gateway_router`). Todavía no se soporta:
   resincronización si `SYNAPSE_REGISTRY_RESYNC_SECS` está definido—, así que este crecimiento se
   paga en el arranque de cada una, y de nuevo por intervalo. Esa lectura sin alcance se detiene
   en 50 000 filas y registra una advertencia indicando cuántas recuperó; los registros que queden
-  más allá de ese punto no se cargan y se resolverán en un alcance ancestro o no se resolverán. Una
-  resincronización configurada registra además
-  `synapse_registry_resync_total{outcome="truncated"}` cuando un ciclo alcanza ese tope, de modo
-  que una réplica cargada a medias se ve en las métricas y no solo en los logs. Hasta
-  que existan cuotas, acota esto con política del operador en el borde.
+  más allá de ese punto no se cargan y se resolverán en un alcance ancestro o no se resolverán. Toda
+  lectura que alcance el tope —incluida la del arranque, por lo que esto no depende de que haya una
+  resincronización configurada— incrementa además
+  `synapse_registry_list_all_truncated_total`, de modo que una réplica cargada a medias se ve en
+  las métricas y no solo en los logs. Hasta que existan cuotas, acota esto con política del
+  operador en el borde.
 - **OAuth delegado de usuario hacia servidores MCP upstream.** No hay flujo de consentimiento de
   usuario, intercambio de código de autorización, almacén de tokens por usuario ni gestión de
   refresco. Un upstream protegido por OAuth sigue necesitando una credencial estática suministrada

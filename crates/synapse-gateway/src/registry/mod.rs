@@ -112,10 +112,10 @@ use zeroize::Zeroizing;
 ///
 /// 50_000 is chosen to sit far above any plausible legitimate fleet while
 /// still bounding a single boot's allocation; the warning, not the number,
-/// is the part an operator acts on — and since a periodic re-sync re-pays
-/// that read on a timer, the warning is now accompanied by a metric
-/// (`registry_resync("truncated")`, via [`list_all_truncations`]) rather
-/// than being the only signal.
+/// is the part an operator acts on — and it is no longer the only signal:
+/// every truncating read bumps [`LIST_ALL_TRUNCATIONS`], which
+/// `synapse_registry_list_all_truncated_total` exports whether the read was
+/// boot hydration's or a re-sync tick's.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
 pub(crate) const MAX_LIST_ALL_ROWS: i64 = 50_000;
 
@@ -744,13 +744,22 @@ pub(crate) fn is_list_all_truncated(fetched: usize, limit: i64) -> bool {
 ))]
 static LIST_ALL_TRUNCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Current reading of [`LIST_ALL_TRUNCATIONS`].
+/// Current reading of [`LIST_ALL_TRUNCATIONS`]: how many unscoped reads
+/// have truncated in this process so far.
+///
+/// `pub` because `main.rs` is a separate binary crate and reads it once
+/// after boot hydration (see [`spawn_registration_resync`] for why boot is
+/// reported there rather than waiting for a tick). Both production readers
+/// compare two samples and report the difference, which is why this exposes
+/// the running total rather than a "did it truncate" flag — the flag is
+/// [`warn_if_list_all_truncated`]'s return value, for callers that have the
+/// read in hand.
 #[cfg(any(
     feature = "server",
     feature = "registrations-sqlite",
     feature = "registrations-postgres"
 ))]
-pub(crate) fn list_all_truncations() -> u64 {
+pub fn list_all_truncations() -> u64 {
     LIST_ALL_TRUNCATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -759,20 +768,30 @@ pub(crate) fn list_all_truncations() -> u64 {
 /// the *only* signal — a log line is not something a dashboard alerts on,
 /// and a replica missing some registrations otherwise looks healthy. See
 /// [`MAX_LIST_ALL_ROWS`] and [`is_list_all_truncated`].
+///
+/// Returns whether it truncated. The two backend call sites discard that
+/// (they have nowhere to put it: `RegistrationStore::list_all` yields rows,
+/// not a report, and threading a flag through the trait to reach a counter
+/// would be a worse trade than the atomic). It exists so a test can assert
+/// on *this call's* answer instead of on the process-global counter, which
+/// every other test in the binary shares and bumps from another thread.
 #[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
-pub(crate) fn warn_if_list_all_truncated(fetched: usize, limit: i64) {
-    // A plain guard rather than a `match` on the predicate: clippy's
+pub(crate) fn warn_if_list_all_truncated(fetched: usize, limit: i64) -> bool {
+    // `bool::then` over a `match` on the predicate: clippy's
     // `match_like_matches_macro` rejects the two-arm form for a boolean, and
-    // there is no second outcome to express.
-    if is_list_all_truncated(fetched, limit) {
-        LIST_ALL_TRUNCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        tracing::warn!(
-            limit,
-            "MCP registration store holds more rows than an unscoped read will fetch; \
-             registrations beyond this cap were NOT hydrated and will resolve at an ancestor \
-             scope or not at all"
-        );
-    }
+    // this keeps the whole thing one expression whose value *is* the answer,
+    // rather than an early `return` beside a trailing `false`.
+    is_list_all_truncated(fetched, limit)
+        .then(|| {
+            LIST_ALL_TRUNCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                limit,
+                "MCP registration store holds more rows than an unscoped read will fetch; \
+                 registrations beyond this cap were NOT hydrated and will resolve at an ancestor \
+                 scope or not at all"
+            );
+        })
+        .is_some()
 }
 
 /// The cap plus the one probe row an unscoped read fetches to tell a full
@@ -1168,15 +1187,24 @@ pub fn spawn_expiry_sweep(
 /// attached; a storeless registry's `resync` is a no-op that would tick
 /// forever reading nothing.
 ///
-/// **Truncation is surfaced here, as `registry_resync("truncated")`, in
-/// addition to that tick's own outcome** (so the labels sum to more than
-/// the number of ticks, deliberately). An unscoped read stops at
+/// **Truncation is surfaced on its own counter**,
+/// `synapse_registry_list_all_truncated_total`, not as a third
+/// `registry_resync` label. An unscoped read stops at
 /// [`MAX_LIST_ALL_ROWS`] and otherwise says so only in a log line, which
 /// means a replica that has silently failed to load some registrations
-/// looks healthy on every dashboard. The counter behind
-/// [`list_all_truncations`] is bumped by whichever backend truncated, so
-/// this reports a truncation at boot too — on the first tick after it,
-/// rather than never.
+/// looks healthy on every dashboard.
+///
+/// Each tick reports what *its own* read truncated: it samples
+/// [`list_all_truncations`] before the re-sync and reports the difference
+/// after, since the backends bump that counter from inside
+/// `RegistrationStore::list_all`, which hands back rows rather than a
+/// report. Boot is reported by `main.rs` instead, straight after hydration
+/// — a tick could not do it (the first tick's "before" sample already
+/// includes whatever boot truncated, so the difference would be zero), and
+/// with `SYNAPSE_REGISTRY_RESYNC_SECS` unset there is no tick at all, which
+/// is precisely the configuration where hydration's read is the only
+/// `list_all` the process ever does. Between the two, a truncation is
+/// reported whether or not this task runs.
 #[cfg(feature = "server")]
 pub fn spawn_registration_resync(
     registry: Arc<synapse_mcp::McpRegistry>,
@@ -1215,8 +1243,9 @@ pub fn spawn_registration_resync(
                             tracing::warn!(%error, "MCP registration re-sync failed");
                         }
                     }
-                    if list_all_truncations() > truncations_before {
-                        metrics.registry_resync("truncated");
+                    match list_all_truncations().saturating_sub(truncations_before) {
+                        0 => {}
+                        truncated => metrics.registry_list_all_truncated(truncated),
                     }
                 }
             }
@@ -1257,30 +1286,28 @@ mod tests {
             });
     }
 
-    /// A truncating unscoped read advances [`list_all_truncations`], and a
-    /// read that fits does not — the half of
-    /// `registry_resync("truncated")` that is testable without a table of
-    /// 50_001 rows.
+    /// A truncating unscoped read reports itself and a read that fits does
+    /// not — the half of `synapse_registry_list_all_truncated_total` that
+    /// is testable without a table of 50_001 rows.
     ///
-    /// Deltas, not absolutes: the counter is process-global and every other
-    /// test in this binary shares it, so an absolute assertion would couple
-    /// this test to execution order. The non-truncating call is asserted
-    /// first and separately, because a counter bumped unconditionally
-    /// would satisfy the second assertion on its own.
+    /// Asserted on [`warn_if_list_all_truncated`]'s **return value**, not on
+    /// [`list_all_truncations`]. The counter is process-global and
+    /// `sqlite::tests::an_unscoped_read_stops_at_its_row_cap` bumps it from
+    /// another thread in this same binary (it reads three rows at a cap of
+    /// two), so even a delta is racy: an interleaving between the sample
+    /// and the first call breaks the "must not be counted" assertion with
+    /// nothing wrong with the code. A return value removes the shared
+    /// mutable state from the assertion rather than serializing the tests
+    /// around it, which a `TEST_LOCK` would have done while leaving the
+    /// coupling in place.
     #[test]
     fn a_truncating_unscoped_read_is_counted_and_a_full_one_is_not() {
-        let before = list_all_truncations();
-        warn_if_list_all_truncated(50_000, MAX_LIST_ALL_ROWS);
-        assert_eq!(
-            list_all_truncations(),
-            before,
+        assert!(
+            !warn_if_list_all_truncated(50_000, MAX_LIST_ALL_ROWS),
             "a table holding exactly the cap truncated nothing and must not be counted"
         );
-
-        warn_if_list_all_truncated(50_001, MAX_LIST_ALL_ROWS);
-        assert_eq!(
-            list_all_truncations(),
-            before + 1,
+        assert!(
+            warn_if_list_all_truncated(50_001, MAX_LIST_ALL_ROWS),
             "the probe row coming back means registrations were left unloaded, which must be \
              visible in metrics and not only in a log line"
         );

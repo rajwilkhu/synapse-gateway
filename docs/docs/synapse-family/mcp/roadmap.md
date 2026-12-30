@@ -47,9 +47,10 @@ supported:
   per interval. That unscoped read stops at 50,000 rows and logs a warning naming how many it
   fetched;
   registrations beyond that point are not loaded and will resolve at an ancestor scope or not at
-  all. A configured re-sync also records `synapse_registry_resync_total{outcome="truncated"}` when
-  a tick hits that cap, so a partially-loaded replica is visible in metrics rather than only in
-  logs. Until quotas exist, bound this by operator policy at the edge.
+  all. Every read that hits the cap — the boot one included, so this does not depend on a re-sync
+  being configured — also increments `synapse_registry_list_all_truncated_total`, so a
+  partially-loaded replica is visible in metrics rather than only in logs. Until quotas exist,
+  bound this by operator policy at the edge.
 - **Delegated user OAuth to upstream MCP servers.** There is no user-consent flow,
   authorization-code exchange, per-user token store, or refresh handling. An OAuth-protected
   upstream still needs a static credential supplied in a registration's `headers`; see
