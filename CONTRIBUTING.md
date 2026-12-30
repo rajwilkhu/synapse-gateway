@@ -43,7 +43,7 @@ This file is the short version.
 git clone https://github.com/sustentabilitas/synapse-gateway.git
 cd synapse-gateway
 
-# Build every crate in the workspace (gateway default features: server + ledger-sqlite)
+# Build every crate in the workspace (gateway default features: server + ledger-sqlite + registrations-sqlite)
 cargo build
 
 # Run the test suite

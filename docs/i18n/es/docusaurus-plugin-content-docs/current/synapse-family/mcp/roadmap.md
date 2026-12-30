@@ -6,7 +6,7 @@ description: Lo que las superficies de gateway MCP de Synapse todavía no soport
 
 `synapse-gateway` monta un proxy MCP gobernado multitenant (`GET /mcp/servers`,
 `ANY /mcp/{server}`) alimentado desde `config/mcp.toml` y `/internal/mcp/servers`, con registro de
-autoservicio con alcance por tenant en `POST /mcp/servers`, `GET /mcp/servers/{name}` y
+autoservicio con alcance por tenant en `POST /mcp/servers`, `GET`, `PUT` y
 `DELETE /mcp/servers/{name}`, mientras que `synapse-mcp` ofrece además un router independiente de
 loopback (`mcp_gateway_router`). Todavía no se soporta:
 
@@ -39,7 +39,7 @@ loopback (`mcp_gateway_router`). Todavía no se soporta:
   `config/mcp.toml` (`SYNAPSE_MCP_PATH`) o un CRD `SynapseMcpServer`, que todas las réplicas releen
   al arrancar y en cada recarga.
 - **Límites de tasa, cuotas o topes por alcance en los registros de autoservicio.**
-  `POST /mcp/servers` y `DELETE /mcp/servers/{name}` no tienen límite de tasa y no existe tope
+  `POST /mcp/servers` y `PUT`/`DELETE /mcp/servers/{name}` no tienen límite de tasa y no existe tope
   alguno sobre cuántos registros puede tener un tenant o un workspace. Un `DELETE` nunca elimina la
   fila: la reescribe como una lápida permanente (consulta
   [Registro](registration.md#tombstones)), así que repetir ciclos de alta y baja acumula filas que
@@ -59,10 +59,23 @@ loopback (`mcp_gateway_router`). Todavía no se soporta:
   refresco. Un upstream protegido por OAuth sigue necesitando una credencial estática suministrada
   en los `headers` de un registro; consulta
   [Registro](registration.md#not-built-delegated-user-oauth).
-- **Medición y registro en el ledger de las rutas de autoservicio.** `POST /mcp/servers`,
-  `GET /mcp/servers/{name}` y `DELETE /mcp/servers/{name}` no toman reserva de cuota, no registran
+- **Medición y registro en el ledger de las rutas de autoservicio.** `POST /mcp/servers` y
+  `GET`/`PUT`/`DELETE /mcp/servers/{name}` no toman reserva de cuota, no registran
   métricas de petición, no escriben filas `mcp_call` en el ledger y no ejecutan ninguna llamada de
   Service Extension. La ruta del catálogo y el plano de datos `/mcp/{server}` sí hacen todo eso.
+- **No hay forma de listar los servidores pausados de un tenant.** `PUT /mcp/servers/{name}` con
+  `"enabled": false` escribe una pausa reversible que conserva la credencial de la fila, y una fila
+  así está deliberadamente ausente del catálogo: `GET /mcp/servers` es la superficie de
+  descubrimiento orientada al agente y omite toda fila que no sirve. `GET /mcp/servers/{name}` sí la
+  informa, así que un servidor pausado se puede inspeccionar y reanudar **por nombre**, pero no hay
+  ninguna ruta que los enumere. Una interfaz de gestión tiene que llevar la cuenta de los nombres que
+  pausó; consulta [Registro](registration.md#pausing-and-resuming).
+- **No hay relleno retroactivo para el cifrado de credenciales en reposo.**
+  `SYNAPSE_REGISTRY_ENCRYPTION_KEY` cifra los `headers` de salida de las filas escritas *después* de
+  definirla. Las filas que ya están en el almacén —lápidas incluidas, que conservan una credencial
+  real y nunca se barren— siguen en texto claro hasta que algo las reescriba, y nada en el gateway
+  las reescribe por ti. Dejar de definir la clave es recuperable; rotarla no. Consulta
+  [Credenciales en reposo](registration.md#credentials-at-rest).
 - **Una única vinculación activa de `ContextStore` en `mcp_gateway_router` independiente.** Al
   integrar `synapse-mcp::mcp_gateway_router` de forma independiente con `synapse-context` (en
   lugar de usar el pool LRU multitenant de 256 clientes de `synapse-gateway`), solo hay una

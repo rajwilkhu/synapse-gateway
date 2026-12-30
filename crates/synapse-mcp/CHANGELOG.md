@@ -77,6 +77,25 @@
     included — keeps a masking row whatever its `expires_at`, and removes nothing, since a row
     absent from a capped, row-skipping read is not evidence it is gone. Convergence is therefore
     eventual, with the same last-writer-wins contract `register_scoped` already documents.
+  - Added `McpRegistry::register_scoped_detailed`, returning the same three-way `RegisterOutcome`
+    (`Registered` / `Invalid` / `StoreUnavailable`) that `register_with_options_detailed` does, so a
+    caller answering a client can tell a rejected payload from a store outage without re-deriving it
+    from a pre-check it maintains beside the registration. `register_scoped`'s `bool` is unchanged
+    and is implemented over it.
+  - Added `McpRegistry::registration_at_scope` — a **scope-exact** read that returns the row at one
+    `(scope, name)` without walking the ancestor chain, and, unlike every resolving read, **can see
+    a masking row**. It is what makes a paused registration readable and updatable at all: a
+    `Visibility::Disabled` row terminates the ancestor walk with `None`, so `resolve_scoped_at` and
+    `resolve_scoped_detailed_at` report the very row an update exists to rotate a credential on as
+    absent.
+  - **`Visibility::Disabled` is honoured everywhere masking is.** It terminates the ancestor walk
+    exactly as a tombstone does, so a paused registration does not fall through to a differently
+    credentialed parent-scope row of the same name; `list_scoped_at` omits it, because the catalog
+    resolves each candidate name and a masking row resolves to nothing; and `hydrate`/`resync`
+    retain it whatever its `expires_at`, through the shared `Visibility::is_expiry_exempt`, for the
+    same reason the store's own sweep does. Unlike a tombstone it keeps `url`, `policy` and
+    `headers`, so an `upsert` back to `Visible` restores a working server without the caller
+    re-supplying the credential.
   - Re-exported `synapse_registration_store`'s `RegistrationSource`; `McpScope`,
     `ScopedRegistration`, and `Visibility` come from that crate directly.
 - **Declarative hot-reload reconciliation & header expansion (`registry`, `seed`)**:

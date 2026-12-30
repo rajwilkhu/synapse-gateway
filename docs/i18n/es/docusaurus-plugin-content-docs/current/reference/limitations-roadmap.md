@@ -76,9 +76,12 @@ explica cada carencia.
 
 ## Operación {#operations}
 
-- **Los registros dinámicos A2A y MCP están en memoria, por instancia.** Los agentes y servidores
-  MCP registrados en ejecución mediante `/internal/a2a/agents` o `/internal/mcp/servers` solo
-  existen en la instancia que recibió la llamada, y se pierden al reiniciar. Declara las entradas
+- **El registro dinámico A2A está en memoria, por instancia.** Los agentes registrados en
+  ejecución mediante `/internal/a2a/agents` solo existen en la instancia que recibió la llamada, y
+  se pierden al reiniciar. Con el registro MCP pasa lo mismo **salvo que
+  `SYNAPSE_REGISTRY_BACKEND` conecte un almacén duradero**, que hace que los registros MCP creados en
+  caliente sobrevivan a un reinicio y se compartan entre réplicas, aunque no al instante: consulta
+  [synapse-mcp](#synapse-mcp) más abajo. Declara las entradas
   compartidas en toda la flota en `a2a.toml` y `mcp.toml` o mediante los CRDs de Kubernetes
   `SynapseA2aAgent` y `SynapseMcpServer` (`SYNAPSE_K8S_WATCH=true`); consulta
   [Ejecutar más de una instancia](../deployment/production-checklist.md#running-more-than-one-instance)
@@ -112,9 +115,20 @@ no se admite:
   refresco; un upstream protegido por OAuth necesita una credencial estática en los `headers` de un
   registro.
 - **Medición y registro en el ledger de las rutas de autoservicio** (`POST /mcp/servers`,
-  `GET`/`DELETE /mcp/servers/{name}`): sin reserva de cuota, métricas de petición, filas `mcp_call`
-  en el ledger ni llamadas de Service Extension. El catálogo y el plano de datos `/mcp/{server}` sí
-  tienen todo eso.
+  `GET`/`PUT`/`DELETE /mcp/servers/{name}`): sin reserva de cuota, métricas de petición, filas
+  `mcp_call` en el ledger ni llamadas de Service Extension. El catálogo y el plano de datos
+  `/mcp/{server}` sí tienen todo eso.
+- **No hay forma de listar los servidores pausados de un tenant.** Un servidor pausado con
+  `PUT /mcp/servers/{name}` (`"enabled": false`) es legible por nombre mediante
+  `GET /mcp/servers/{name}` pero está deliberadamente ausente del catálogo, que omite toda fila que
+  no sirve. Nada los enumera; consulta
+  [Registro](../synapse-family/mcp/registration.md#pausing-and-resuming).
+- **No hay relleno retroactivo para el cifrado de credenciales en reposo.**
+  `SYNAPSE_REGISTRY_ENCRYPTION_KEY` está desactivada por defecto, y al definirla solo cifra las filas
+  escritas a partir de ese momento: las filas ya almacenadas, lápidas incluidas, siguen en texto claro
+  hasta que algo las reescriba. Rotar la clave destruye el texto plano de las filas escritas con la
+  anterior. Consulta
+  [Credenciales en reposo](../synapse-family/mcp/registration.md#credentials-at-rest).
 - **Vinculaciones concurrentes en `mcp_gateway_router` independiente.** Mientras que
   `synapse-gateway` mantiene un pool de hasta 256 sesiones upstream multitenant concurrentes,
   `synapse-mcp::mcp_gateway_router` independiente usa el `ContextStore` de `synapse-context` (un

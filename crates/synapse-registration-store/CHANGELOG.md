@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Added — `Visibility::Disabled`, a reversible pause that keeps its credential (`types`)**:
+  a third visibility beside `Visible` and `Shadowed`. Like a tombstone it masks the parent scope, so
+  a paused row does not fall through to a differently credentialed registration of the same name at
+  an ancestor scope; unlike a tombstone it retains `url`, `policy` and `headers`, so an `upsert`
+  back to `Visible` restores a working server without the caller re-supplying the credential.
+- **Added — `Visibility::masks_parent_scope()` and `is_expiry_exempt()` (`types`)**: the two
+  predicates every reader shares, both true for `Shadowed` and `Disabled`. `is_expiry_exempt` is
+  *defined as* `masks_parent_scope`, so `delete_expired`'s exemption cannot drift from what
+  resolution treats as masking: the sweep now skips an expired `Disabled` row for the same reason it
+  has always skipped a tombstone — deleting it would un-mask the parent scope.
+- **Added — `Visibility::ALL`**, so a round-trip or exhaustiveness case can walk every variant
+  rather than a hand-written list that a new variant silently escapes.
+- **Clarified — a tombstone has always retained the real credential (`types`, trait doc)**: a
+  `Shadowed` row written the ordinary way, by `McpRegistry::deregister_scoped`, copies the replaced
+  registration's `url`, `policy` **and `headers`** forward verbatim with `expires_at: None`, and the
+  sweep never removes it — so that credential is persisted indefinitely. Only a tombstone a caller
+  registers *directly*, to pre-emptively block a name it never registered, leaves those fields empty,
+  which is the case the trait's "deliberately unvalidated" exemption is about. Credential retention
+  is therefore **not** new with `Disabled`; what is new is a masking row whose credential is meant
+  to be read back out again. A backend must store `url`/`policy`/`headers` for a `Disabled` row
+  exactly as it does for a `Visible` one — blanking them for any non-`Visible` row, the natural
+  generalisation from how a tombstone *can* be stored, loses the customer's credential.
+
 ## 0.1.0
 
 - Initial release: the `RegistrationStore` trait (tenant-scoped MCP server registration storage

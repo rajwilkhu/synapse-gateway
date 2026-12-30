@@ -38,11 +38,22 @@
 -- intentional encoding choice here, not a general normalisation pass over
 -- tenant/workspace spelling.
 --
--- `url` and `headers` are NOT NULL but their *content* is unconstrained: a
--- `Visibility::Shadowed` tombstone stores `url = ''` and `headers = '{}'`
--- deliberately unvalidated (see synapse-registration-store's trait doc on
--- `RegistrationStore::upsert`), so neither column may carry a CHECK that
--- would reject an empty value.
+-- `url` and `headers` are NOT NULL but their *content* is unconstrained,
+-- because a `Visibility::Shadowed` tombstone may legitimately store
+-- `url = ''` and `headers = '{}'`: validation of both columns is the
+-- registry's concern, not this schema's, and it exempts a tombstone
+-- (see synapse-registration-store's trait doc on `RegistrationStore::upsert`).
+-- So neither column may carry a CHECK that would reject an empty value.
+--
+-- That exemption is about what the columns MAY hold, not what they usually
+-- do, and conflating the two understates the paragraph below. Only a
+-- tombstone written directly — `register_scoped` with `Shadowed`, to
+-- pre-emptively block a name this scope never registered — is empty. The
+-- ordinary kind, written by `deregister_scoped`, copies the replaced row's
+-- `url`, `policy` AND `headers` forward verbatim with `expires_at = NULL`,
+-- so it holds a real credential and the sweep never removes it. A
+-- `Visibility::Disabled` pause likewise stores all three exactly as a
+-- `Visible` row does — that is the point of it.
 --
 -- CREDENTIALS AT REST. `headers` holds the outbound headers the gateway
 -- attaches when it calls the registered upstream — the field whose whole

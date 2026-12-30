@@ -117,8 +117,8 @@ See [Discovery and proxy](../synapse-family/a2a/discovery.md#post-a2aagentsid).
   [MCP registration store](../configuration/environment-variables.md#mcp-registration-store)
   (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`); `outcome` is `ok` or `error`. Emitted only when
   `SYNAPSE_REGISTRY_BACKEND` attaches a store. It carries no `server` or `tool` label: a sweep is
-  fleet-wide and not tied to any one request. The three self-service registration routes
-  (`POST /mcp/servers`, `GET`/`DELETE /mcp/servers/{name}`) emit **no** metrics at all — see the
+  fleet-wide and not tied to any one request. The four self-service registration routes
+  (`POST /mcp/servers`, `GET`/`PUT`/`DELETE /mcp/servers/{name}`) emit **no** metrics at all — see the
   [MCP roadmap](../synapse-family/mcp/roadmap.md).
 - `synapse_registry_resync_total` counts background re-reads of that same store
   (`SYNAPSE_REGISTRY_RESYNC_SECS`), which is what makes a registration written on one replica

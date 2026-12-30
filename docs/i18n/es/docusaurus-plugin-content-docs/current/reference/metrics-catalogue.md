@@ -122,8 +122,8 @@ Consulta [Descubrimiento y proxy](../synapse-family/a2a/discovery.md#post-a2aage
   [almacén de registros MCP](../configuration/environment-variables.md#mcp-registration-store)
   (`SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS`); `outcome` es `ok` o `error`. Solo se emite cuando
   `SYNAPSE_REGISTRY_BACKEND` conecta un almacén. No lleva etiqueta `server` ni `tool`: un barrido
-  abarca toda la flota y no está ligado a ninguna petición concreta. Las tres rutas de registro de
-  autoservicio (`POST /mcp/servers`, `GET`/`DELETE /mcp/servers/{name}`) **no** emiten ninguna
+  abarca toda la flota y no está ligado a ninguna petición concreta. Las cuatro rutas de registro de
+  autoservicio (`POST /mcp/servers`, `GET`/`PUT`/`DELETE /mcp/servers/{name}`) **no** emiten ninguna
   métrica; consulta la [hoja de ruta de MCP](../synapse-family/mcp/roadmap.md).
 - `synapse_registry_resync_total` cuenta las relecturas en segundo plano de ese mismo almacén
   (`SYNAPSE_REGISTRY_RESYNC_SECS`), que son las que hacen visible en las demás réplicas un registro
