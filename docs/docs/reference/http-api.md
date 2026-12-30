@@ -41,7 +41,7 @@ quotas are controlled by [`quotas.toml`](../configuration/quotas-and-rate-limiti
 | `POST` | `/a2a/agents/{id}` | Proxy an A2A JSON-RPC 2.0 or SSE request to a registered agent. |
 | `POST` | `/internal/mcp/servers` | Register an upstream MCP server (admin listener, `SYNAPSE_ADMIN_ADDR`). |
 | `DELETE` | `/internal/mcp/servers/{name}` | Remove an upstream MCP server (admin listener, `SYNAPSE_ADMIN_ADDR`). |
-| `GET` | `/mcp/servers` | List authorized MCP servers (with gateway-rewritten `endpoint_url`s). |
+| `GET` | `/mcp/servers` | List authorized MCP servers (with gateway-rewritten `endpoint_url`s and a per-entry `read_only` the gateway reports but does not enforce). |
 | `POST` | `/mcp/servers` | Register an MCP server owned by the caller's own tenant or workspace scope. |
 | `GET` | `/mcp/servers/{name}` | Read one registration the caller resolves: its own tenant's row in full, an inherited operator row as its name only. |
 | `PUT` | `/mcp/servers/{name}` | Update, pause (`"enabled": false`) or resume a registration at **exactly** the caller's own scope. |
@@ -450,11 +450,18 @@ listener scheme) without exposing upstream URLs, `policy`, or outbound `headers`
   "servers": [
     {
       "name": "github",
-      "endpoint_url": "https://gateway.example.com/mcp/github"
+      "endpoint_url": "https://gateway.example.com/mcp/github",
+      "read_only": false
     }
   ]
 }
 ```
+
+`read_only` is the owning tenant's declaration that the server is safe to call on a read-only turn.
+**The gateway reports it and does not enforce it** — this catalog is not filtered by it, and
+`/mcp/{server}` proxies to read-only and read-write servers identically. See
+[Read-only servers](../synapse-family/mcp/registration.md#read-only-servers). It is present on every
+entry, including operator-seeded ones, which are always `false`.
 
 ### `POST` / `GET` / `DELETE /mcp/{server}` {#mcp-server}
 

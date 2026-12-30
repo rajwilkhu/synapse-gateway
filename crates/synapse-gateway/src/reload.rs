@@ -1895,6 +1895,7 @@ url = "https://declarative-erp.internal/mcp"
                 name: "erp".to_string(),
                 url: "https://persisted-runtime-erp.internal/mcp".to_string(),
                 policy: None,
+                read_only: false,
                 headers: HashMap::new(),
                 visibility: StoreVisibility::Visible,
                 source: StoreSource::Runtime,

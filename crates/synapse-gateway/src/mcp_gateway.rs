@@ -90,6 +90,39 @@ pub struct McpServerCatalog {
 pub struct McpServerCatalogEntry {
     pub name: String,
     pub endpoint_url: String,
+    /// The owning tenant's read-only declaration for this server.
+    ///
+    /// **Why this field is here when `url`, `policy` and `source` are
+    /// deliberately not.** Those three describe a registration the operator
+    /// made and an upstream hostname is operator-private, so the catalog
+    /// omits them and `mcp_self_service`'s own-row `GET` withholds them from
+    /// an inherited row. `read_only` is a different kind of thing: it does
+    /// not disclose anything about the registration's origin, it constrains
+    /// how a caller may use a server it has already been told it can call.
+    /// This is also the only route that *lists* the servers resolvable at a
+    /// caller's scope, so it is the only place a caller filtering a
+    /// read-only turn can learn the flag per server without an own-row `GET`
+    /// per name on a per-turn hot path.
+    ///
+    /// **Synapse does not act on this.** Nothing here filters the catalog by
+    /// it and nothing on the proxy path consults it — see
+    /// [`synapse_registration_store::ScopedRegistration::read_only`]. A
+    /// caller deciding its turn is read-only is what gives the flag effect.
+    ///
+    /// Fleet-seeded entries always report `false`: an operator has no way to
+    /// declare a declarative seed read-only (see
+    /// `synapse_mcp::registry`'s `fleet_registration`), so a caller that
+    /// dials only `read_only` servers on a read-only turn reaches none of
+    /// them. That is the conservative direction and it matches the behaviour
+    /// in force before this field existed.
+    ///
+    /// `#[serde(default)]` is required rather than decorative: this struct
+    /// derives `Deserialize` as well as `Serialize`, so without it a client
+    /// built against this type would fail to parse a catalog served by a
+    /// gateway predating the field. Adding a field is additive for
+    /// serializing consumers, so `McpServerCatalog::version` stays `"1.0"`.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Clone)]
@@ -683,6 +716,7 @@ async fn list_mcp_servers(
         .filter(|s| policy.allows_mcp_server(&ctx, &tenant, &s.name))
         .map(|s| McpServerCatalogEntry {
             endpoint_url: format!("{gateway_base}/mcp/{}", s.name),
+            read_only: s.read_only,
             name: s.name,
         })
         .collect();
@@ -2352,6 +2386,7 @@ mod tests {
                     name: "scoped-tool".into(),
                     url: format!("http://{addr}/mcp"),
                     policy: None,
+                    read_only: false,
                     headers: HashMap::new(),
                     visibility: Visibility::Visible,
                     source: RegistrationSource::Runtime,

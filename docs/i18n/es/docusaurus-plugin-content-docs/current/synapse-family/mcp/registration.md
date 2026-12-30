@@ -220,6 +220,7 @@ curl -s -X POST https://gateway.internal/mcp/servers \
     "url": "https://crm.acme.example.com/mcp",
     "ttl_seconds": 3600,
     "policy": "strict-tools",
+    "read_only": false,
     "headers": { "Authorization": "Bearer acme-crm-token" }
   }'
 ```
@@ -228,7 +229,9 @@ El cuerpo acepta los mismos campos que `POST /internal/mcp/servers` (`name`, `ur
 `policy`, `headers`), comprobados por los mismos validadores **más una política de URL orientada al
 tenant que las rutas de operador no aplican** (véase [más abajo](#tenant-facing-url-policy)), y los
 `headers` también se almacenan
-literalmente sin expansión `${ENV_VAR}`. **No** hay campo `tenant`, `workspace` ni `scope`: el
+literalmente sin expansión `${ENV_VAR}`. También acepta un campo que la ruta de operador no tiene:
+`read_only` (booleano, opcional, `false` por omisión) — véase
+[Servidores de solo lectura](#read-only-servers). **No** hay campo `tenant`, `workspace` ni `scope`: el
 alcance propietario procede únicamente de la identidad resuelta del cliente (consulta más arriba la
 [advertencia sobre el modo de autenticación](#scopes-and-resolution) para saber cuánto vale
 «resuelta» en cada modo), y un cuerpo que reclame el alcance de otro tenant no es que se ignore, es
@@ -302,6 +305,7 @@ curl -s -X PUT https://gateway.internal/mcp/servers/crm \
 |---|---|---|---|
 | `url` | string | Sí | La nueva URL upstream, validada exactamente igual que la de `POST`, incluida la [política de URL orientada al tenant](#tenant-facing-url-policy). |
 | `policy` | string \| null | No | **Ausente conserva** la política almacenada; un valor la sustituye; un `null` explícito la borra. |
+| `read_only` | boolean | No | **Ausente conserva** la declaración almacenada; `true` la activa; `false` la borra. Véase [Servidores de solo lectura](#read-only-servers). |
 | `headers` | object | No | **Ausente conserva** la credencial almacenada; un valor la sustituye; un `{}` explícito la borra. |
 | `enabled` | boolean | No | **Ausente conserva** el estado actual de la fila; `false` la pausa; `true` la reanuda. |
 
@@ -383,6 +387,58 @@ Un `PUT` sin `enabled` arrastra la visibilidad actual *sea cual sea*, incluida u
 volver a crearlo es tarea de `POST`, que siempre ha podido hacer upsert sobre una lápida en el
 alcance propio del cliente.
 
+### Servidores de solo lectura {#read-only-servers}
+
+`read_only` es la declaración del tenant propietario de que un servidor registrado se puede llamar
+sin riesgo en un **turno de solo lectura**: uno en el que el cliente pretende leer estado y no
+cambiarlo. Se establece en `POST`, se cambia en `PUT`, se lee de vuelta en
+`GET /mcp/servers/{name}` para las filas propias, y se lee por entrada en el catálogo
+`GET /mcp/servers`.
+
+:::warning[Synapse no aplica `read_only`]
+
+El indicador se **almacena e informa, nunca se actúa sobre él**. Ninguna ruta de código de Synapse
+filtra un catálogo, rechaza una solicitud, oculta una herramienta ni altera una llamada por su
+causa: el catálogo lista por igual los servidores de solo lectura y los de lectura-escritura, y
+`/mcp/{name}` hace de proxy a ambos de forma idéntica.
+
+Esto es deliberado, no algo sin terminar. Que un turno dado sea de solo lectura solo lo puede saber
+el cliente que lo ejecuta; el gateway ve una solicitud cada vez y ninguna intención. Un gateway que
+actuara sobre el indicador bloquearía trabajo que el cliente sí pretendía hacer, o dejaría pasar
+trabajo que no. Así que el cliente decide qué servidores puede llamar un turno de solo lectura, y
+este indicador es cómo averigua lo que declaró el tenant.
+
+Un cliente que además inspeccione el `annotations.readOnlyHint` de cada herramienta está eligiendo
+cómo resolver una herramienta que contradice la declaración de su servidor. Esa resolución también
+es política del cliente, no de Synapse.
+
+:::
+
+El indicador viaja con la registración a todas partes donde va la registración: sobrevive a un
+reinicio y llega a cada réplica a través del [almacén duradero](#durable-registration-store), lo
+conserva una **pausa** (`"enabled": false`) y se restaura intacto al reanudar, y se arrastra a la
+lápida `Shadowed` que escribe un `DELETE`, de modo que una fila eliminada sigue describiendo lo que
+se eliminó. **No** lo hereda un `POST` posterior sobre esa lápida: una nueva registración toma el
+indicador de su propio cuerpo, porque volver a crear un servidor es una declaración nueva y no una
+enmienda a la que eliminaste.
+
+:::info[Un servidor de flota sembrado declarativamente siempre es `read_only: false`]
+
+No hay `read_only` en `config/mcp.toml`, ni en la superposición del CRD de Kubernetes, ni en
+`POST /internal/mcp/servers`. Por tanto, toda fila de flota sembrada por el operador informa
+`false`, y ninguna configuración de operador lo cambia.
+
+Vale la pena decir la consecuencia con claridad: **un cliente que en un turno de solo lectura llame
+únicamente a servidores con `read_only` no alcanza ningún servidor sembrado por la flota.** Esa es
+la dirección conservadora —un turno de solo lectura obtiene en silencio menos servidores, nunca
+más— y es idéntica al comportamiento vigente antes de que existiera el indicador. Si necesitas que
+los servidores sembrados por el operador estén disponibles en turnos de solo lectura, hoy las
+opciones son que el tenant los registre él mismo con `read_only: true`, o tratar los nombres
+sembrados por la flota como de solo lectura en el cliente en vez de preguntarle a Synapse cuáles lo
+son.
+
+:::
+
 ### `GET /mcp/servers/{name}` {#get-mcpserversname}
 
 Resuelve un nombre a través de la cadena de alcances del cliente, exactamente como hace el plano de
@@ -394,6 +450,7 @@ resolvió:**
   "name": "crm",
   "url": "https://crm.acme.example.com/mcp",
   "policy": "strict-tools",
+  "read_only": false,
   "source": "runtime",
   "inherited": false,
   "enabled": true
@@ -405,6 +462,7 @@ resolvió:**
   "name": "crm",
   "url": "https://crm.acme.example.com/mcp",
   "policy": "strict-tools",
+  "read_only": false,
   "source": "runtime",
   "inherited": false,
   "enabled": false
@@ -420,7 +478,16 @@ resolvió:**
 
 La URL upstream, la política y el origen de una fila escrita por el operador nunca se revelan a un
 tenant —el catálogo adopta la misma postura—, así que solo vuelven el nombre y el indicador
-`inherited`. La frontera de divulgación es el **tenant**, no el alcance exacto: un cliente de
+`inherited`.
+
+`read_only` **también se omite del cuerpo heredado de esta ruta, pero por otro motivo**, y vale la
+pena tener clara la distinción porque el catálogo *no* lo omite. El indicador de una fila de flota no
+tiene nada de confidencial: siempre es `false` y ninguna superficie de operador puede ponerlo de otro
+modo, así que no hay nada que revelar. Se omite aquí porque un campo que parece una declaración sin
+llevar ninguna decisión invita a que un cliente le lea un significado. El catálogo lo informa en
+todas las entradas, incluidas las heredadas, porque esa superficie existe para filtrarse y un cliente
+debe poder leer el campo en cada entrada sin casos especiales; esta ruta existe para mostrarle a un
+tenant lo que él mismo registró. La frontera de divulgación es el **tenant**, no el alcance exacto: un cliente de
 workspace ve las filas de su propio tenant completas, de forma deliberada, porque
 `x-synapse-workspace` no es una frontera autenticada en ningún modo de autenticación, de modo que
 una frontera exacta por workspace se eludiría con solo omitir el encabezado.

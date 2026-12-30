@@ -1,0 +1,54 @@
+-- Adds the per-registration `read_only` declaration to `mcp_registrations`.
+--
+-- WHAT THIS COLUMN MEANS. The owning tenant's statement that the registered
+-- server is safe to call on a read-only turn. Synapse **stores and reports
+-- it and never acts on it** — no resolution, dialling, catalog or policy
+-- path reads it to permit or refuse anything. See
+-- `synapse_registration_store::ScopedRegistration::read_only` for why that
+-- is deliberate rather than unfinished.
+--
+-- THIS FILE IS THE REPOSITORY'S FIRST `ALTER TABLE`, so there is no
+-- precedent to copy and this file is the one being set. Two properties of
+-- how migrations run here constrain its shape, and both are easy to miss:
+--
+--   1. **There is no migration runner and no version table.** Each backend's
+--      `connect()` executes its migration files directly, on *every* start
+--      (`sqlx::raw_sql(include_str!(…))`). `0001`-`0003` are all
+--      `CREATE TABLE IF NOT EXISTS`, so re-running them is a no-op and the
+--      absence of a runner never mattered. An `ALTER TABLE` is the first
+--      statement here that is not naturally idempotent.
+--   2. **Both durable backends load this same file.** That is deliberate —
+--      see `registry/postgres.rs`'s module doc — so that one copy of the
+--      schema exists rather than two hand-synced ones. It also means no
+--      statement in this file may be backend-specific.
+--
+-- Those two together rule out the obvious fix. Postgres has
+-- `ADD COLUMN IF NOT EXISTS`; **SQLite has no conditional DDL at all**, and
+-- no portable expression can stand in for it, so a single shared file
+-- cannot be made idempotent with plain SQL. Rather than split this file per
+-- backend and give up property 2, the statement below stays bare and
+-- **idempotency lives in each backend's `ensure_read_only_column`**, which
+-- asks its own catalog whether the column exists before running this file
+-- and re-checks the catalog if the statement fails, so that two replicas
+-- booting at once cannot turn a lost race into a failed boot. Each backend
+-- knows its own dialect's catalog; this file does not have to.
+--
+-- `BOOLEAN`, in a table whose every other column is `TEXT`. That
+-- `TEXT`-everywhere property is real and `registry/postgres.rs` leans on it,
+-- but it was never a rule about type *names* — it was about avoiding
+-- SQLite-only encodings (integer timestamps, `AUTOINCREMENT`,
+-- `INTEGER PRIMARY KEY` rowid aliasing) so that one file is valid on both
+-- engines. `BOOLEAN NOT NULL DEFAULT FALSE` passes that same test: SQLite
+-- accepts the type name (NUMERIC affinity) and has recognised the `TRUE`
+-- and `FALSE` keywords since 3.23, Postgres has a native type, and `sqlx`
+-- maps a Rust `bool` to and from both. Storing `'true'`/`'false'` as TEXT
+-- to preserve a cosmetic uniformity would have bought a column that no
+-- longer validates itself and a new per-row decode that could fail.
+--
+-- `DEFAULT FALSE` is what makes this migration safe on a populated table.
+-- Every pre-existing row — tombstones and paused rows included — reads back
+-- as not-read-only, which is exactly the behaviour in force before the
+-- column existed, so no deployment changes on upgrade. A tenant that wants
+-- a server declared read-only says so on a write; nothing is inferred and
+-- there is no backfill to run.
+ALTER TABLE mcp_registrations ADD COLUMN read_only BOOLEAN NOT NULL DEFAULT FALSE;

@@ -396,6 +396,23 @@ pub struct ScopedRegistration {
     pub name: String,
     pub url: String,
     pub policy: Option<String>,
+    /// The owning tenant's declaration that this server is safe to call on a
+    /// read-only turn — no tool it exposes is expected to mutate anything.
+    ///
+    /// **Synapse stores and reports this flag and never acts on it.** No
+    /// resolution, dialling, catalog or policy path in this workspace reads
+    /// it to permit or refuse anything, and none may start: whether a given
+    /// turn is read-only is knowable only to the caller running that turn,
+    /// and a gateway that guessed would either block work the caller
+    /// intended or wave through work it did not. The caller decides which
+    /// servers a read-only turn may dial; this field is how it finds out
+    /// what the tenant declared.
+    ///
+    /// Defaults to `false` everywhere it is not explicitly set — the
+    /// column's default, a `POST` body that omits it, a row written before
+    /// the column existed, and every fleet-scoped registration (which has
+    /// no way to declare otherwise; see `fleet_registration`).
+    pub read_only: bool,
     pub headers: HashMap<String, String>,
     pub visibility: Visibility,
     pub source: RegistrationSource,
@@ -409,6 +426,8 @@ impl std::fmt::Debug for ScopedRegistration {
             .field("name", &self.name)
             .field("url", &self.url)
             .field("policy", &self.policy)
+            // Printed plainly: a declaration about the server, not a secret.
+            .field("read_only", &self.read_only)
             .field("headers", &RedactedHeaders(&self.headers))
             .field("visibility", &self.visibility)
             .field("source", &self.source)
@@ -450,6 +469,7 @@ mod tests {
             name: "test-server".to_string(),
             url: "https://example.com".to_string(),
             policy: None,
+            read_only: false,
             headers,
             visibility: Visibility::Visible,
             source: RegistrationSource::Runtime,

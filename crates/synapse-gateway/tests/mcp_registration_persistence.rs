@@ -52,6 +52,11 @@ fn sample(scope: McpScope, name: &str, url: &str) -> ScopedRegistration {
         name: name.to_string(),
         url: url.to_string(),
         policy: Some("strict-tools".to_string()),
+        // Non-default, like `policy` and `headers` above and for the reason
+        // this helper's doc gives: `false` is this field's default, so a
+        // hydrate that dropped it would still read back `false` and every
+        // assertion made against a row built here would hold anyway.
+        read_only: true,
         headers,
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
@@ -103,6 +108,11 @@ async fn a_registration_survives_a_registry_rebuild_from_the_same_store() {
         .resolve_scoped_at(&scope, "github", Utc::now())
         .expect("the registration written by registry_a must survive the rebuild");
     assert_eq!(resolved.url, "https://tenant.internal/mcp");
+    assert!(
+        resolved.read_only,
+        "read_only must survive the restart too — `sample` sets it `true`, so a hydrate that \
+         dropped the column would resolve a server the tenant never registered"
+    );
 }
 
 #[tokio::test]
@@ -139,6 +149,11 @@ async fn a_second_registry_over_one_store_sees_the_first_registrys_writes_after_
         .resolve_scoped_at(&McpScope::fleet(), "erp", Utc::now())
         .expect("replica 2 must see replica 1's write once it hydrates from the shared store");
     assert_eq!(resolved.url, "https://erp.internal/mcp");
+    assert!(
+        resolved.read_only,
+        "read_only must reach the second replica as well: this is the cross-replica half of \
+         the durability claim, and the flag is part of what crosses"
+    );
 }
 
 /// A `RegistrationStore` test double whose `upsert` fails exactly when
@@ -337,6 +352,7 @@ async fn a_deregistered_tenant_tombstone_survives_a_restart_and_still_blocks_the
                     name: "github".to_string(),
                     url: "https://tenant.internal/mcp".to_string(),
                     policy: None,
+                    read_only: false,
                     headers: HashMap::new(),
                     visibility: Visibility::Visible,
                     source: RegistrationSource::Runtime,
@@ -422,6 +438,7 @@ async fn a_disabled_registration_survives_a_restart_and_still_blocks_the_parent(
                     name: "github".to_string(),
                     url: "https://tenant.internal/mcp".to_string(),
                     policy: None,
+                    read_only: false,
                     headers: HashMap::from([(
                         "Authorization".to_string(),
                         "Bearer tenant-key".to_string(),
@@ -1232,5 +1249,171 @@ async fn a_resync_interval_of_zero_never_runs() {
             .map(|upstream| upstream.url),
         None,
         "a disabled re-sync must not have read the store at all"
+    );
+}
+
+// --- `0004_mcp_registrations_read_only.sql`: the repository's first
+// `ALTER TABLE`, and the two things that makes newly possible to get wrong.
+// ---
+
+/// A row written before the `read_only` column existed reads back as
+/// `read_only: false` rather than failing the read.
+///
+/// This is the only test that proves the `DEFAULT FALSE` backfill instead of
+/// assuming it. The pre-migration table is built by running
+/// `0003_mcp_registrations.sql` **alone** against a raw pool and inserting a
+/// row directly — `connect()` cannot produce this state, because it applies
+/// `0004` on the way in, which is precisely the thing under test.
+///
+/// What the `DEFAULT` buys, stated accurately: without it the `ALTER` is
+/// refused outright by SQLite on a non-empty table (a `NOT NULL` column
+/// needs a default to backfill with), so this is the clause that makes the
+/// migration applicable to a populated database at all.
+///
+/// An earlier revision of this comment claimed instead that a `NULL` here
+/// would make every read of the row fail and that `hydrate` would propagate
+/// that into a failed boot. Both halves were wrong. `read_only` is read with
+/// `unwrap_or(false)`, so no value in that column can fail a read; and
+/// `hydrate` reads through `list_all`, which routes a decode failure through
+/// `skip_undecodable_row` — logging and **dropping** the row rather than
+/// propagating, precisely so one bad row cannot stop every replica
+/// starting. The old claim had the failure mode backwards, which is why the
+/// `?` it was defending is gone.
+#[tokio::test]
+async fn a_row_written_before_the_column_existed_reads_back_not_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "pre-migration.db");
+
+    // The 0003-only table, exactly as a deployment that last ran PR #62
+    // would have it.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&dsn)
+        .await
+        .expect("open the file directly, before any `connect()` applies 0004");
+    sqlx::raw_sql(include_str!("../migrations/0003_mcp_registrations.sql"))
+        .execute(&pool)
+        .await
+        .expect("create the table from 0003 alone");
+    sqlx::query(
+        "INSERT INTO mcp_registrations \
+         (tenant, workspace, name, url, policy, headers, visibility, source, expires_at) \
+         VALUES ('acme', '', 'legacy-crm', 'https://legacy.internal/mcp', NULL, '{}', \
+         'visible', 'runtime', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert a row into the pre-migration table");
+    pool.close().await;
+
+    // Now connect the way the gateway does, which applies 0004.
+    let store = SqliteRegistrationStore::connect(&dsn)
+        .await
+        .expect("connect must apply 0004 to an existing, populated table");
+
+    let fetched = store
+        .get(&McpScope::tenant("acme"), "legacy-crm")
+        .await
+        .expect("a pre-migration row must still be readable after the column is added")
+        .expect("the row must survive the ALTER");
+
+    assert!(
+        !fetched.read_only,
+        "a row that predates the column must read back as not-read-only, which is the \
+         behaviour that was in force before the column existed"
+    );
+}
+
+/// `connect()` succeeds on a database that already has the `read_only`
+/// column — the `ALTER` must be skipped, not re-run.
+///
+/// SQLite has no `ADD COLUMN IF NOT EXISTS`, and every migration file runs
+/// on every start, so without `ensure_read_only_column`'s catalog check the
+/// *second* start of any gateway would fail with `duplicate column name`.
+/// That makes this the single-process half of the concurrent-boot hazard;
+/// the multi-replica half is forgiven by the re-check after a failed
+/// `ALTER`, which needs a live Postgres to exercise.
+#[tokio::test]
+async fn connect_is_idempotent_across_repeated_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "double-connect.db");
+
+    let first = SqliteRegistrationStore::connect(&dsn)
+        .await
+        .expect("first connect creates the table and adds the column");
+    first
+        .upsert(&sample(
+            McpScope::tenant("acme"),
+            "crm",
+            "https://crm.internal/mcp",
+        ))
+        .await
+        .expect("upsert through the first connection");
+    drop(first);
+
+    let second = SqliteRegistrationStore::connect(&dsn)
+        .await
+        .expect("a second connect must skip the ALTER, not fail on a duplicate column");
+
+    assert!(
+        second
+            .get(&McpScope::tenant("acme"), "crm")
+            .await
+            .expect("get after reconnect")
+            .expect("the row must survive the reconnect")
+            .read_only,
+        "the reconnected store must read the same flag the first one wrote"
+    );
+}
+
+/// A pre-existing `read_only` column of the **wrong type** fails boot,
+/// rather than starting on a column the gateway cannot use.
+///
+/// This is the deterministic half of the recovery branch in
+/// `ensure_read_only_column`, and the reason its catalog check matches on
+/// type and not only on name. A name-only check would report "present" here,
+/// skip `0004`, and let the gateway start while every read of the column
+/// failed — accepting `read_only: true` writes it could not store and
+/// reporting every row as not-read-only. Instead: the check reports absent,
+/// `0004` runs and fails with a duplicate column, the re-check *still*
+/// reports absent, and the error is returned.
+///
+/// This is also the one path that proves the re-check is a genuine
+/// re-examination and not an unconditional "forgive the error": a lost
+/// `ALTER` race recovers (the column is there, of the right type), and this
+/// does not.
+#[tokio::test]
+async fn a_read_only_column_of_the_wrong_type_fails_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = file_dsn(&dir, "wrong-type.db");
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&dsn)
+        .await
+        .expect("open the file directly to plant a conflicting column");
+    sqlx::raw_sql(include_str!("../migrations/0003_mcp_registrations.sql"))
+        .execute(&pool)
+        .await
+        .expect("create the table from 0003 alone");
+    sqlx::query("ALTER TABLE mcp_registrations ADD COLUMN read_only TEXT")
+        .execute(&pool)
+        .await
+        .expect("plant a read_only column of a type this backend cannot read");
+    pool.close().await;
+
+    // `SqliteRegistrationStore` has no `Debug`, so `expect_err` is not
+    // available; match the result instead.
+    let error = match SqliteRegistrationStore::connect(&dsn).await {
+        Err(error) => error,
+        Ok(_) => panic!(
+            "a conflicting read_only column must fail boot, not be silently tolerated — a \
+             name-only catalog check is what lets this through"
+        ),
+    };
+
+    assert!(
+        format!("{error}").contains("read_only"),
+        "the failure must name the conflicting column so an operator can act on it, got: {error}"
     );
 }

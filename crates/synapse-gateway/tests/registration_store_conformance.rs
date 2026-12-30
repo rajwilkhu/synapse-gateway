@@ -77,6 +77,125 @@ async fn postgres_store_passes_conformance() {
     run_conformance_suite(Arc::new(store)).await;
 }
 
+/// `PostgresRegistrationStore::connect` is idempotent across repeated calls —
+/// the `0004` `ALTER TABLE` is skipped on a database that already has the
+/// column rather than re-issued.
+///
+/// The SQLite half of this is
+/// `mcp_registration_persistence::connect_is_idempotent_across_repeated_calls`,
+/// and it cannot stand in for this one: the two backends' catalog queries
+/// share no code, and this one is the harder of the pair to get right.
+/// `information_schema.columns` filtered by `table_name` alone would answer
+/// about a same-named table in *any* schema, so a cluster with a
+/// `mcp_registrations` in some other schema would make the guard report
+/// "present" and skip an `ALTER` the table this backend actually reads still
+/// needs. `to_regclass` resolves through the same `search_path` that the
+/// unqualified `CREATE TABLE` in `0003` used, which is why the guard uses it.
+///
+/// Multiple replicas against one database is the whole reason this backend
+/// exists, so "the second process to start must not fail boot" is a
+/// first-class requirement here rather than an edge case.
+#[cfg(feature = "registrations-postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires SYNAPSE_TEST_POSTGRES_DSN"]
+async fn postgres_connect_is_idempotent_across_repeated_calls() {
+    use synapse::registry::postgres::PostgresRegistrationStore;
+    use synapse_registration_store::{
+        McpScope, RegistrationSource, RegistrationStore, ScopedRegistration, Visibility,
+    };
+
+    let dsn = std::env::var("SYNAPSE_TEST_POSTGRES_DSN").unwrap_or_else(|_| {
+        panic!(
+            "postgres_connect_is_idempotent_across_repeated_calls requires \
+             SYNAPSE_TEST_POSTGRES_DSN to be set (you asked for it explicitly via --ignored)"
+        )
+    });
+
+    reset_postgres_schema(&dsn).await;
+
+    let first = PostgresRegistrationStore::connect(&dsn)
+        .await
+        .expect("first connect creates the table and adds the column");
+    first
+        .upsert(&ScopedRegistration {
+            scope: McpScope::tenant("idempotent-connect-tenant"),
+            name: "crm".to_string(),
+            url: "https://crm.internal/mcp".to_string(),
+            policy: None,
+            read_only: true,
+            headers: std::collections::HashMap::new(),
+            visibility: Visibility::Visible,
+            source: RegistrationSource::Runtime,
+            expires_at: None,
+        })
+        .await
+        .expect("upsert through the first connection");
+
+    // A second, independent connect against the same database — a second
+    // replica starting, or this one restarting. Sequential, so this half
+    // exercises only the catalog pre-check.
+    let second = PostgresRegistrationStore::connect(&dsn)
+        .await
+        .expect("a second connect must skip the ALTER, not fail on a duplicate column");
+
+    assert!(
+        second
+            .get(&McpScope::tenant("idempotent-connect-tenant"), "crm")
+            .await
+            .expect("get through the second connection")
+            .expect("the row written by the first connection must be visible")
+            .read_only,
+        "the second connection must read the same flag the first one wrote"
+    );
+}
+
+/// Two replicas booting **at the same time** against one database both
+/// succeed.
+///
+/// This is the case the bare `ALTER` actually depends on, and the one the
+/// sequential test above cannot reach: there, the first `connect` always
+/// finds the column absent and the second always finds it present, so only
+/// the catalog pre-check ever runs. Here both futures can observe the column
+/// absent and both issue the `ALTER`; the loser gets a duplicate-column
+/// error, and **the post-failure re-check is the only thing that turns that
+/// into a successful boot**. Without it, whichever replica loses the race
+/// dies on a table that is, in fact, correct.
+///
+/// `reset_postgres_schema` drops the table, so neither future starts from a
+/// migrated state. The assertion is simply that both are `Ok`: a race this
+/// test does not win still passes through the pre-check path and proves
+/// nothing, but it can never *fail* unless the recovery is broken — so a
+/// green run is weak evidence and a red run is conclusive, which is the
+/// right asymmetry for a concurrency guard.
+#[cfg(feature = "registrations-postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires SYNAPSE_TEST_POSTGRES_DSN"]
+async fn two_concurrent_connects_both_succeed() {
+    use synapse::registry::postgres::PostgresRegistrationStore;
+
+    let dsn = std::env::var("SYNAPSE_TEST_POSTGRES_DSN").unwrap_or_else(|_| {
+        panic!(
+            "two_concurrent_connects_both_succeed requires SYNAPSE_TEST_POSTGRES_DSN to be set \
+             (you asked for it explicitly via --ignored)"
+        )
+    });
+
+    reset_postgres_schema(&dsn).await;
+
+    let (a, b) = tokio::join!(
+        PostgresRegistrationStore::connect(&dsn),
+        PostgresRegistrationStore::connect(&dsn),
+    );
+
+    assert!(
+        a.is_ok() && b.is_ok(),
+        "both concurrent connects must succeed; the loser of the ALTER race must recover via the \
+         post-failure catalog re-check rather than failing boot (a: {:?}, b: {:?})",
+        a.err(),
+        b.err(),
+    );
+}
+
 /// `list_for_scope`'s query (`WHERE tenant = ? AND workspace = ? AND name >
 /// ? ORDER BY name ASC LIMIT ?`) must be served by an index range scan on
 /// `(tenant, workspace, name)` with no separate sort pass for `ORDER BY

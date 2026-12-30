@@ -1224,6 +1224,66 @@ pub(crate) fn source_from_str(s: &str) -> Result<RegistrationSource, Registratio
     }
 }
 
+/// Apply one migration step unless its result is already present, and
+/// forgive the race where another process got there first.
+///
+/// **Why this shape exists.** There is no migration runner and no version
+/// table: each backend's `connect()` executes every migration file on
+/// *every* start. That was free while `0001`-`0003` were all
+/// `CREATE TABLE IF NOT EXISTS`, and `0004` is the first `ALTER TABLE` —
+/// the first statement that is not naturally idempotent on re-run. Postgres
+/// has `ADD COLUMN IF NOT EXISTS`; SQLite has no conditional DDL at all, and
+/// both backends load the *same* file on purpose, so no shared SQL can be
+/// idempotent on both. The decision, therefore: the SQL stays bare and the
+/// idempotency lives here.
+///
+/// Each backend supplies the two dialect-specific halves — `is_applied`,
+/// which asks its own catalog, and `apply`, which runs the file — and this
+/// function owns the control flow they would otherwise duplicate
+/// byte-for-byte, exactly as both modules' own docs argue conversion helpers
+/// should.
+///
+/// **The re-check is the whole point, and it is not an unconditional
+/// forgiveness.** Two processes can both see the step unapplied and both
+/// run it; the loser gets a conflict, and treating that as fatal would mean
+/// the second replica to start dies on a schema that is in fact correct. So
+/// a failed `apply` is forgiven *only* when a second catalog read now
+/// reports the step applied. A genuine failure — no permission to `ALTER`,
+/// a lock timeout, or a same-named column of a type the backend cannot
+/// read — still fails, and failing boot is right there: a gateway that
+/// started anyway would accept writes to a column it cannot use.
+///
+/// **`CREATE TABLE IF NOT EXISTS` needs this too, which was not obvious.**
+/// `IF NOT EXISTS` reads as self-guarding, and on a *sequential* re-run it
+/// is. It is not atomic against a *concurrent* create: on PostgreSQL two
+/// simultaneous `CREATE TABLE IF NOT EXISTS mcp_registrations` statements
+/// race on the implicit composite type the table declares, and the loser
+/// fails with `duplicate key value violates unique constraint
+/// "pg_type_typname_nsp_index"` rather than quietly doing nothing. So two
+/// replicas booting at once against a fresh database could fail boot — a
+/// hazard that predates `read_only` entirely and was found by the
+/// concurrent-connect test added for `0004`'s guard. Routing `0003` through
+/// here as well closes it.
+#[cfg(any(feature = "registrations-sqlite", feature = "registrations-postgres"))]
+pub(crate) async fn ensure_migration_step<IsApplied, IsAppliedFut, Apply, ApplyFut>(
+    is_applied: IsApplied,
+    apply: Apply,
+) -> Result<(), RegistrationStoreError>
+where
+    IsApplied: Fn() -> IsAppliedFut,
+    IsAppliedFut: std::future::Future<Output = Result<bool, RegistrationStoreError>>,
+    Apply: FnOnce() -> ApplyFut,
+    ApplyFut: std::future::Future<Output = Result<(), RegistrationStoreError>>,
+{
+    match is_applied().await? {
+        true => Ok(()),
+        false => match apply().await {
+            Ok(()) => Ok(()),
+            Err(apply_failed) => is_applied().await?.then_some(()).ok_or(apply_failed),
+        },
+    }
+}
+
 /// The registration-store backend named by [`RegistryStoreConfig::backend`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistryBackend {
@@ -1918,6 +1978,7 @@ mod tests {
                 name: "expired".to_string(),
                 url: "https://expired.internal/mcp".to_string(),
                 policy: None,
+                read_only: false,
                 headers: std::collections::HashMap::new(),
                 visibility: Visibility::Visible,
                 source: RegistrationSource::Runtime,

@@ -211,6 +211,7 @@ curl -s -X POST https://gateway.internal/mcp/servers \
     "url": "https://crm.acme.example.com/mcp",
     "ttl_seconds": 3600,
     "policy": "strict-tools",
+    "read_only": false,
     "headers": { "Authorization": "Bearer acme-crm-token" }
   }'
 ```
@@ -218,7 +219,9 @@ curl -s -X POST https://gateway.internal/mcp/servers \
 The body takes the same fields as `POST /internal/mcp/servers` (`name`, `url`, `ttl_seconds`,
 `policy`, `headers`), checked by the same validators **plus a tenant-facing URL policy the operator
 routes do not apply** (see [below](#tenant-facing-url-policy)), and `headers` are likewise stored
-verbatim without `${ENV_VAR}` expansion. There is **no** `tenant`, `workspace`, or `scope` field: the owning
+verbatim without `${ENV_VAR}` expansion. It also takes one field the operator route does not:
+`read_only` (boolean, optional, default `false`) — see
+[Read-only servers](#read-only-servers). There is **no** `tenant`, `workspace`, or `scope` field: the owning
 scope comes only from the caller's resolved identity (see the
 [auth-mode caveat](#scopes-and-resolution) above for what "resolved" is worth in each mode), and a
 body claiming another tenant's scope is not merely ignored — the field does not exist to
@@ -291,6 +294,7 @@ curl -s -X PUT https://gateway.internal/mcp/servers/crm \
 |---|---|---|---|
 | `url` | string | Yes | The new upstream URL, validated exactly as `POST`'s is — the [tenant-facing URL policy](#tenant-facing-url-policy) included. |
 | `policy` | string \| null | No | **Absent keeps** the stored policy; a value replaces it; an explicit `null` clears it. |
+| `read_only` | boolean | No | **Absent keeps** the stored declaration; `true` sets it; `false` clears it. See [Read-only servers](#read-only-servers). |
 | `headers` | object | No | **Absent keeps** the stored credential; a value replaces it; an explicit `{}` clears it. |
 | `enabled` | boolean | No | **Absent keeps** the row's current state; `false` pauses it; `true` resumes it. |
 
@@ -367,6 +371,53 @@ tombstone included. A tenant that deleted a server and then updates it keeps a d
 re-creating one is `POST`'s job, which has always been able to upsert over a tombstone at the
 caller's own scope.
 
+### Read-only servers {#read-only-servers}
+
+`read_only` is the owning tenant's declaration that a registered server is safe to call on a
+**read-only turn** — one where the caller intends to read state and not change it. Set it on `POST`,
+change it on `PUT`, read it back on `GET /mcp/servers/{name}` for your own rows, and read it per
+entry in the `GET /mcp/servers` catalog.
+
+:::warning[Synapse does not enforce `read_only`]
+
+The flag is **stored and reported, never acted on**. No Synapse code path filters a catalog,
+refuses a request, hides a tool, or alters a dial because of it — the catalog lists read-only and
+read-write servers alike, and `/mcp/{name}` proxies to both identically.
+
+This is deliberate, not unfinished. Whether a given turn is read-only is knowable only to the
+caller running it; the gateway sees one request at a time and no intent. A gateway that acted on the
+flag would either block work the caller meant to do or wave through work it did not. So the caller
+decides which servers a read-only turn may dial, and this flag is how it learns what the tenant
+declared.
+
+A caller that also inspects per-tool `annotations.readOnlyHint` is choosing how to resolve a tool
+that contradicts its server's declaration. That resolution is the caller's policy too, not
+Synapse's.
+
+:::
+
+The flag travels with the registration everywhere the registration goes: it survives a restart and
+reaches every replica through the [durable store](#durable-registration-store), it is kept by a
+**pause** (`"enabled": false`) and restored intact on resume, and it is carried into the `Shadowed`
+tombstone a `DELETE` writes, so a deleted row still describes what was deleted. It is **not**
+inherited by a later `POST` over that tombstone: a re-registration takes the flag from its own body,
+because re-creating a server is a fresh declaration rather than an amendment to the one you deleted.
+
+:::info[A declaratively seeded fleet server is always `read_only: false`]
+
+There is no `read_only` in `config/mcp.toml`, in the Kubernetes CRD overlay, or on
+`POST /internal/mcp/servers`. Every operator-seeded fleet row therefore reports `false`, and no
+operator configuration changes that.
+
+The consequence is worth stating plainly: **a caller that dials only `read_only` servers on a
+read-only turn reaches no fleet-seeded server at all.** That is the conservative direction — a
+read-only turn silently gets fewer servers, never more — and it is identical to the behaviour in
+force before the flag existed. If you need operator-seeded servers available on read-only turns, the
+options today are to have the tenant register them itself with `read_only: true`, or to treat
+fleet-seeded names as read-only in the caller rather than asking Synapse which they are.
+
+:::
+
 ### `GET /mcp/servers/{name}` {#get-mcpserversname}
 
 Resolves one name through the caller's scope chain, exactly as the data plane does. **What the `200`
@@ -377,6 +428,7 @@ body contains depends on who owns the row that resolved:**
   "name": "crm",
   "url": "https://crm.acme.example.com/mcp",
   "policy": "strict-tools",
+  "read_only": false,
   "source": "runtime",
   "inherited": false,
   "enabled": true
@@ -388,6 +440,7 @@ body contains depends on who owns the row that resolved:**
   "name": "crm",
   "url": "https://crm.acme.example.com/mcp",
   "policy": "strict-tools",
+  "read_only": false,
   "source": "runtime",
   "inherited": false,
   "enabled": false
@@ -402,7 +455,16 @@ body contains depends on who owns the row that resolved:**
 ```
 
 An operator-authored fleet row's upstream URL, policy, and source are never disclosed to a tenant —
-the catalog takes the same position — so only the name and the `inherited` flag come back. The
+the catalog takes the same position — so only the name and the `inherited` flag come back.
+
+`read_only` is **also withheld from this route's inherited body, for a different reason**, and the
+distinction is worth keeping straight because the catalog does *not* withhold it. Nothing about a
+fleet row's flag is confidential: it is always `false` and no operator surface can set it otherwise,
+so there is nothing to disclose. It is omitted here because a field that looks like a declaration
+while carrying no decision invites a client to read meaning into it. The catalog reports it on every
+entry, inherited rows included, because that surface exists to be filtered on and a client must be
+able to read the field off every entry without special-casing; this route exists to show a tenant
+what it itself registered. The
 disclosure boundary is the **tenant**, not the exact scope: a workspace caller sees its own tenant's
 rows in full, deliberately, because `x-synapse-workspace` is not an authenticated boundary in any
 auth mode, so a workspace-exact boundary would be bypassed by simply dropping the header.

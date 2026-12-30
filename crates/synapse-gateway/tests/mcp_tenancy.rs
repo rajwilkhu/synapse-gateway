@@ -381,6 +381,7 @@ fn visible(scope: McpScope, name: &str, url: &str) -> ScopedRegistration {
         name: name.to_string(),
         url: url.to_string(),
         policy: None,
+        read_only: false,
         headers: HashMap::new(),
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
@@ -906,5 +907,92 @@ async fn a_tool_level_rbac_denial_hides_only_the_denied_tool_from_tools_list() {
     assert!(
         !names.contains(&"delete_repo"),
         "the RBAC-denied tool must be filtered out of tools/list: {rpc}"
+    );
+}
+
+/// The catalog reports `read_only` per entry, so a caller can decide which
+/// servers a read-only turn may dial without an own-row `GET` per name.
+///
+/// Three entries in one response, because one would not distinguish a
+/// faithful mapping from a hardcoded value: a tenant row declared read-only,
+/// a tenant row that is not, and a fleet seed — which is always `false`,
+/// since no operator-facing surface can declare a declarative seed read-only
+/// (see `synapse_mcp::registry`'s `fleet_registration`).
+///
+/// Nothing here asserts that the catalog *filters* on the flag, because it
+/// does not and must not: Synapse cannot know whether the turn being served
+/// is read-only. The catalog reports; the caller decides.
+#[tokio::test]
+async fn the_catalog_reports_read_only_per_server() {
+    let upstream = spawn_upstream().await;
+    let registry = Arc::new(McpRegistry::new());
+
+    registry
+        .register("fleet-wide".into(), upstream.clone(), None)
+        .await;
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("acme"),
+                name: "reporting".to_string(),
+                url: upstream.clone(),
+                policy: None,
+                read_only: true,
+                headers: HashMap::new(),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+    );
+    assert!(
+        registry
+            .register_scoped(ScopedRegistration {
+                scope: McpScope::tenant("acme"),
+                name: "crm".to_string(),
+                url: upstream.clone(),
+                policy: None,
+                read_only: false,
+                headers: HashMap::new(),
+                visibility: Visibility::Visible,
+                source: RegistrationSource::Runtime,
+                expires_at: None,
+            })
+            .await
+    );
+
+    let app = build_app(registry);
+    let (status, body) = get_servers(&app, &[("x-synapse-tenant", "acme")]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let flags: HashMap<&str, bool> = body["servers"]
+        .as_array()
+        .expect("servers must be an array")
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().expect("every entry has a name"),
+                s["read_only"]
+                    .as_bool()
+                    .unwrap_or_else(|| panic!("every entry must carry read_only: {body}")),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        flags.get("reporting"),
+        Some(&true),
+        "a server the tenant declared read-only must say so: {body}"
+    );
+    assert_eq!(
+        flags.get("crm"),
+        Some(&false),
+        "one it did not must not: {body}"
+    );
+    assert_eq!(
+        flags.get("fleet-wide"),
+        Some(&false),
+        "a fleet seed is always false — there is no operator surface that can declare one \
+         read-only: {body}"
     );
 }

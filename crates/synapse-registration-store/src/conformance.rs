@@ -118,6 +118,10 @@ fn sample_registration(scope: McpScope, name: &str, url: &str) -> ScopedRegistra
         name: name.to_string(),
         url: url.to_string(),
         policy: Some("strict-tools".to_string()),
+        // `true`, for this helper's stated reason: `false` is this field's
+        // `Default`, so a backend that dropped the column entirely would
+        // still satisfy every assertion made against a sample built here.
+        read_only: true,
         headers,
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
@@ -128,9 +132,14 @@ fn sample_registration(scope: McpScope, name: &str, url: &str) -> ScopedRegistra
 // --- `upsert`/`get`: every field round-trips, and upsert replaces rather than
 // duplicates. ---
 
-/// Every field of a `ScopedRegistration` — scope, name, url, policy, headers,
-/// visibility, source, and expires_at — survives an `upsert` then `get`
-/// unchanged.
+/// Every field of a `ScopedRegistration` — scope, name, url, policy,
+/// read_only, headers, visibility, source, and expires_at — survives an
+/// `upsert` then `get` unchanged.
+///
+/// `read_only` is set to `true` here rather than left at its `false`
+/// default, because this case's name claims *every* field: a backend that
+/// never persisted the column at all would read back `false` and pass, and
+/// the assertion would hold by construction rather than by evidence.
 pub async fn upsert_then_get_round_trips_every_field(store: Arc<dyn RegistrationStore>) {
     let scope = McpScope::tenant("conformance-round-trip-tenant");
     let expires_at = Utc::now() + chrono::Duration::seconds(3600);
@@ -145,6 +154,7 @@ pub async fn upsert_then_get_round_trips_every_field(store: Arc<dyn Registration
         name: "round-trip-server".to_string(),
         url: "https://round-trip.internal/mcp".to_string(),
         policy: Some("strict-tools".to_string()),
+        read_only: true,
         headers: headers.clone(),
         visibility: Visibility::Visible,
         source: RegistrationSource::Declarative,
@@ -162,6 +172,10 @@ pub async fn upsert_then_get_round_trips_every_field(store: Arc<dyn Registration
     assert_eq!(fetched.name, "round-trip-server");
     assert_eq!(fetched.url, "https://round-trip.internal/mcp");
     assert_eq!(fetched.policy, Some("strict-tools".to_string()));
+    assert!(
+        fetched.read_only,
+        "read_only must round-trip: a backend that never persisted the column reads back false"
+    );
     assert_eq!(fetched.headers, headers, "headers must round-trip intact");
     assert_eq!(fetched.visibility, Visibility::Visible);
     assert_eq!(fetched.source, RegistrationSource::Declarative);
@@ -709,6 +723,7 @@ fn racer_registration(scope: McpScope, name: &str, i: usize) -> ScopedRegistrati
         name: name.to_string(),
         url: format!("https://racer-{i}.internal/mcp"),
         policy: Some(format!("racer-{i}-policy")),
+        read_only: false,
         headers,
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
@@ -813,6 +828,7 @@ pub async fn a_shadowed_visibility_round_trips_distinctly_from_an_absent_row(
         name: tombstoned_name.to_string(),
         url: String::new(),
         policy: None,
+        read_only: false,
         headers: HashMap::new(),
         visibility: Visibility::Shadowed,
         source: RegistrationSource::Runtime,
@@ -995,6 +1011,7 @@ pub async fn list_all_returns_every_row_at_every_scope(store: Arc<dyn Registrati
         name: "list-all-tombstone".to_string(),
         url: String::new(),
         policy: None,
+        read_only: false,
         headers: HashMap::new(),
         visibility: Visibility::Shadowed,
         source: RegistrationSource::Runtime,
@@ -1314,6 +1331,7 @@ pub async fn an_absent_policy_and_an_empty_headers_map_round_trip(
         name: "empty-optional-fields-server".to_string(),
         url: "https://empty-optional-fields.internal/mcp".to_string(),
         policy: None,
+        read_only: false,
         headers: HashMap::new(),
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
@@ -1391,6 +1409,7 @@ pub async fn a_header_map_with_awkward_names_and_values_round_trips(
         name: "awkward-headers-server".to_string(),
         url: "https://awkward-headers.internal/mcp".to_string(),
         policy: Some("strict-tools".to_string()),
+        read_only: false,
         headers: headers.clone(),
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
@@ -1428,6 +1447,131 @@ pub async fn a_header_map_with_awkward_names_and_values_round_trips(
     );
 }
 
+/// A `read_only: true` registration keeps that flag at **every** visibility,
+/// and all three read paths report it as faithfully as `get` does.
+///
+/// Two things make this worth a case of its own rather than one more
+/// assertion on the round-trip case:
+///
+/// - **Visibility.** A `Visibility::Disabled` pause and a
+///   `Visibility::Shadowed` tombstone are the two states whose whole purpose
+///   is to carry a row's content forward while it does not serve —
+///   `deregister_scoped` copies `url`, `policy` and `headers` into its
+///   tombstone, and a pause stores all three exactly as a live row does. A
+///   flag that silently reset on either would make a resumed server differ
+///   from the one the tenant paused.
+/// - **Read path.** `get`, `list_for_scope` and `list_all` decode rows
+///   through the same `row_to_registration` in both durable backends today,
+///   but nothing in the trait requires that, and `list_all` in particular
+///   is the path `hydrate` boots from. Asserting through all three is what
+///   makes "the flag survives a restart" evidence rather than inference.
+/// - **Both directions.** Every case carries a `false` twin alongside its
+///   `true` row. Without one, a backend that bound a literal `TRUE` — or
+///   ignored the field and happened to default it — would satisfy the whole
+///   suite, since no other case asserts anything about `false`. The twin is
+///   what makes this a round-trip rather than a one-way check.
+pub async fn a_read_only_flag_round_trips_at_every_visibility(store: Arc<dyn RegistrationStore>) {
+    let scope = McpScope::tenant("conformance-read-only-tenant");
+    let cases = [
+        ("read-only-visible", Visibility::Visible),
+        ("read-only-disabled", Visibility::Disabled),
+        ("read-only-shadowed", Visibility::Shadowed),
+    ];
+
+    let row = |name: &str, visibility: &Visibility, read_only: bool| ScopedRegistration {
+        scope: scope.clone(),
+        name: name.to_string(),
+        url: format!("https://{name}.internal/mcp"),
+        policy: None,
+        read_only,
+        headers: HashMap::new(),
+        visibility: visibility.clone(),
+        source: RegistrationSource::Runtime,
+        expires_at: None,
+    };
+    let twin = |name: &str| format!("{name}-read-write");
+
+    for (name, visibility) in &cases {
+        store
+            .upsert(&row(name, visibility, true))
+            .await
+            .expect("upsert a read-only row");
+        store
+            .upsert(&row(&twin(name), visibility, false))
+            .await
+            .expect("upsert its read-write twin");
+
+        let fetched = store
+            .get(&scope, name)
+            .await
+            .expect("get")
+            .expect("row must exist after upsert");
+        assert!(
+            fetched.read_only,
+            "read_only must survive `get` at visibility {visibility:?}"
+        );
+        assert!(
+            !store
+                .get(&scope, &twin(name))
+                .await
+                .expect("get the twin")
+                .expect("the twin must exist after upsert")
+                .read_only,
+            "and a row written read-write must not come back read-only at visibility \
+             {visibility:?} — a backend binding a literal TRUE would pass every other assertion \
+             in this suite"
+        );
+    }
+
+    // One `list_for_scope` page covers all six rows: the scope holds exactly
+    // these, so an omission shows as a missing name rather than being paged
+    // past.
+    let listed = store
+        .list_for_scope(&scope, 16, None)
+        .await
+        .expect("list_for_scope");
+    for (name, visibility) in &cases {
+        let found = |wanted: &str| {
+            listed
+                .iter()
+                .find(|r| r.name == wanted)
+                .unwrap_or_else(|| {
+                    panic!("{wanted} must appear in list_for_scope at {visibility:?}")
+                })
+                .read_only
+        };
+        assert!(
+            found(name),
+            "read_only must survive `list_for_scope` at visibility {visibility:?}"
+        );
+        assert!(
+            !found(&twin(name)),
+            "and a read-write row must not become read-only across `list_for_scope` at \
+             visibility {visibility:?}"
+        );
+    }
+
+    let all = store.list_all().await.expect("list_all");
+    for (name, visibility) in &cases {
+        let found = |wanted: &str| {
+            all.iter()
+                .find(|r| r.scope == scope && r.name == wanted)
+                .unwrap_or_else(|| panic!("{wanted} must appear in list_all at {visibility:?}"))
+                .read_only
+        };
+        assert!(
+            found(name),
+            "read_only must survive `list_all` at visibility {visibility:?} — this is the path \
+             `hydrate` boots from, so a false here is a flag lost across a restart"
+        );
+        assert!(
+            !found(&twin(name)),
+            "and a read-write row must not become read-only across `list_all` at visibility \
+             {visibility:?}"
+        );
+    }
+}
+
 /// Runs every conformance case against `store` in turn. Requires a
 /// multi-threaded async runtime to call into (see the module doc above) for
 /// the concurrent case to actually prove what it claims.
@@ -1447,6 +1591,7 @@ pub async fn run_conformance_suite(store: Arc<dyn RegistrationStore>) {
     list_all_returns_every_row_at_every_scope(Arc::clone(&store)).await;
     an_absent_policy_and_an_empty_headers_map_round_trip(Arc::clone(&store)).await;
     a_header_map_with_awkward_names_and_values_round_trips(Arc::clone(&store)).await;
+    a_read_only_flag_round_trips_at_every_visibility(Arc::clone(&store)).await;
     // Last, deliberately: this is the only case that calls `delete_expired`
     // besides `delete_expired_removes_only_rows_past_now`, and the suite
     // shares one store across every case — running it at the end keeps its

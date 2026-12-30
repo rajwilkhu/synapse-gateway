@@ -101,6 +101,7 @@ fn registration(
         name: name.to_string(),
         url: "https://byo.internal/mcp".to_string(),
         policy: None,
+        read_only: false,
         headers,
         visibility: Visibility::Visible,
         source: RegistrationSource::Runtime,
