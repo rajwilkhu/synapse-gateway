@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 3.0.0
+
 ## 2.0.0
 
 - **Added — `RegisteredUpstream.read_only`, carried through every mapping between the store and
