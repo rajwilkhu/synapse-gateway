@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.0.0
+
 - Add `RegistrationSource` (`Runtime` vs `Declarative`), `A2aRegistry::reconcile_declarative` (atomically adding, updating, and pruning declarative entries under a single write lock while preserving runtime `POST /internal/a2a/agents` registrations), and `build_seed_registrations` (validating agent IDs and fetching/parsing cards all-or-nothing without mutating an `A2aRegistry`) for zero-downtime hot-reload and Kubernetes CRD reconciliation.
 - Add optional `policy: Option<String>` guardrail metadata field to `RegisterA2aAgentRequest`, `A2aSeedAgent`, `A2aRegistration`, and `RegisteredA2aAgent` (whitespace-trimmed; omitted from public catalog, card, and resolve responses).
 - Validate agent identifiers via `is_valid_agent_id` (`1..=128` ASCII `[A-Za-z0-9._-]` bytes, rejecting `.` and `..`) across `parse_seed_toml` / `seed_from_path` (returns `Err`), `A2aRegistry::try_register` (returns `false`), `POST /internal/a2a/agents` (`400 Bad Request`), and `seed_agents` (skips with warning).
