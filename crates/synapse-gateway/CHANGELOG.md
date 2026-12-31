@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-31
+
 ### Fixed
 
 - **Two replicas starting at once against a fresh Postgres registration database could fail boot (`src/registry/postgres.rs`)**: `connect()` ran `migrations/0003_mcp_registrations.sql` directly, and `CREATE TABLE IF NOT EXISTS` **is not atomic against a concurrent create on PostgreSQL** — a table declares an implicit composite type of the same name, so two simultaneous creates race on `pg_type`'s unique index and the loser fails with `duplicate key value violates unique constraint "pg_type_typname_nsp_index"` rather than quietly doing nothing. `IF NOT EXISTS` reads as self-guarding and is, on a sequential re-run; this is the concurrent case. The table creation now goes through the same check-apply-recheck as the new `0004` migration, so a lost race is recognised and forgiven rather than fatal.
