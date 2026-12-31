@@ -21,10 +21,10 @@ route_planner.rs     look up the alias → routing_strategy → guardrails → l
   │
 gateway.rs           jev block checks, extract spec checks, hybrid branch
   │
-routing/classify.rs  standard, native Vertex or Jev lane
+routing/classify.rs  standard, native Gemini or Jev lane
   │
   ├── routing/executor.rs   standard lane: walk legs through genai
-  ├── vertex_native.rs      native Vertex lane: walk vertex legs
+  ├── vertex_native.rs      native Gemini lane: walk vertex legs
   └── jev_native.rs         Jev lane: walk typesafe legs, then fall back to chat legs
   │
 server.rs            render JSON or server-sent events, add routing headers
@@ -86,7 +86,7 @@ turns the request into a `RoutePlan`, an ordered list of legs, in `plan_route`:
 4. **Choose the legs.** A static route uses its legs in order. A `strategy = "jev"` route goes
    through `plan_tiered`:
    - a request with a `jev` block fails with `400`;
-   - for a native Vertex request, only `vertex` legs are kept, and tiers left without legs are
+   - for a native Gemini request, only `vertex` legs are kept, and tiers left without legs are
      skipped;
    - `decide` calls Jev with the route's `timeout_ms`, or skips the call for
      `"routing_strategy": "static"`. A parsed decision writes its own ledger row;
@@ -118,7 +118,7 @@ Back in `gateway.rs`:
 [`routing/classify.rs`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/src/routing/classify.rs)
 picks the lane from the body alone: a `jev` block with questions means the Jev lane; a `vertex`
 block with `cached_content`, `response_schema`, `thinking_config` or a `gs://` media URI means
-the native Vertex lane; anything else, the standard lane. See
+the native Gemini lane; anything else, the standard lane. See
 [Lane detection](../overview/architecture.md#lane-detection).
 
 ## 6. Execution
@@ -143,10 +143,10 @@ dropped.
 - Both return `502 all_legs_failed` with every leg's failure when the chain runs out, or
   `503 all_circuits_open` when every leg's circuit breaker is open.
 
-**Native Vertex lane.** `Gateway::native_committed` walks the chain's `vertex` legs, turns each
+**Native Gemini lane.** `Gateway::native_committed` walks the chain's `vertex` legs, turns each
 leg's effort into a thinking budget with `with_leg_thinking`, and calls `stream_generate` in
 [`vertex_native.rs`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/src/vertex_native.rs),
-which translates the request to Vertex's format and calls the leg's region. A `5xx`, `429`,
+which translates the request to Gemini's format and calls the leg's region. A `5xx`, `429`,
 `408` or connection error moves to the next leg; any other `4xx` stops the chain. For a
 buffered request, `collect_committed` drains the committed stream into one completion. Google
 credentials come from
@@ -155,7 +155,7 @@ credentials come from
 **Jev lane.** `Gateway::jev_attempt` sends the questions to each `typesafe` leg through
 [`jev_native.rs`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/src/jev_native.rs).
 When every leg fails retryably, the remaining legs answer as a chat completion on the native
-Vertex or standard lane.
+Gemini or standard lane.
 
 The provider HTTP timeout, `SYNAPSE_REQUEST_TIMEOUT_SECS`, is set on each provider's client
 when the gateway is built in

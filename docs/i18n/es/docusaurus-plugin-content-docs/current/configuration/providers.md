@@ -10,9 +10,26 @@ comprueba que cada proveedor al que hacen referencia tus rutas tiene lo que nece
 
 ## Ids de proveedor {#provider-ids}
 
+:::note[Google renombró Vertex AI como Gemini; los identificadores no cambian]
+
+Esta documentación llama **Gemini** a la plataforma, siguiendo
+[el propio cambio de nombre de Google](https://docs.cloud.google.com/gemini/platform/name-changes):
+Vertex AI → Gemini, y la Vertex AI API → la Gemini platform API.
+
+**Todos los identificadores conservan su grafía original**, porque el cambio de Google es de
+nombre de producto y no dice nada sobre endpoints, variables de entorno, roles de IAM ni SDKs.
+Así que el id de proveedor sigue siendo `vertex`, el bloque de petición sigue siendo
+`"vertex"`, las claves de precios siguen siendo `vertex:<modelo>`, y las variables siguen
+siendo `VERTEX_PROJECT_ID`, `VERTEX_PROJECT`, `VERTEX_LOCATION` y `GOOGLE_VERTEX_BASE_URL`.
+Que la prosa diga «Gemini» junto a una configuración que dice `vertex` es correcto y no está
+desactualizado: renombrar los identificadores rompería todos los `routes.toml` existentes y
+todo cliente que envíe un bloque `vertex`, sin ninguna ganancia funcional.
+
+:::
+
 | Id de proveedor | Llama a | Obligatorias | Opcionales |
 |---|---|---|---|
-| `vertex` | Google Vertex AI (Gemini) | `VERTEX_PROJECT_ID` (o el heredado `VERTEX_PROJECT`), más Application Default Credentials | `VERTEX_LOCATION` (por defecto `global`) |
+| `vertex` | Google Gemini (antes Vertex AI) | `VERTEX_PROJECT_ID` (o el heredado `VERTEX_PROJECT`), más Application Default Credentials | `VERTEX_LOCATION` (por defecto `global`) |
 | `openai` | OpenAI | `OPENAI_API_KEY` | `OPENAI_BASE_URL` (por defecto `https://api.openai.com/v1`) |
 | `qwen` | Alibaba Cloud DashScope (Qwen) | `DASHSCOPE_API_KEY` | `DASHSCOPE_BASE_URL` (por defecto `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`) |
 | `oai_compat` | Cualquier servidor compatible con OpenAI, como vLLM, Ollama o TGI | `OAI_COMPAT_BASE_URL` | `OAI_COMPAT_API_KEY` |
@@ -20,17 +37,17 @@ comprueba que cada proveedor al que hacen referencia tus rutas tiene lo que nece
 
 ## `vertex` {#vertex}
 
-Synapse se autentica en Vertex AI con Application Default Credentials: una clave de cuenta de
+Synapse se autentica en Gemini con Application Default Credentials: una clave de cuenta de
 servicio indicada por `GOOGLE_APPLICATION_CREDENTIALS`, tus credenciales de
 `gcloud auth application-default login`, o el servidor de metadatos en Google Cloud. Al
 arrancar solo comprueba que el proyecto está definido. Las credenciales ausentes o no válidas
 aparecen en la primera petición.
 
-Los tramos de Vertex funcionan en dos carriles:
+Los tramos de Gemini funcionan en dos carriles:
 
-- En el **carril estándar**, Synapse llama al endpoint `global` de Vertex AI a través del crate
+- En el **carril estándar**, Synapse llama al endpoint `global` de Gemini a través del crate
   `genai`. La `region` del tramo se ignora.
-- En el **carril Vertex nativo**, Synapse llama a la API REST de Vertex en la `region` del
+- En el **carril Gemini nativo**, Synapse llama a la API REST de Gemini en la `region` del
   tramo, o en `VERTEX_LOCATION` cuando el tramo no tiene ninguna. `global` usa
   `aiplatform.googleapis.com`, las multirregiones `us` y `eu` usan
   `aiplatform.us.rep.googleapis.com` y `aiplatform.eu.rep.googleapis.com`, y una región

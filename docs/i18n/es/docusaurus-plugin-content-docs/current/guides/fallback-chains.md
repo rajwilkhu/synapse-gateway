@@ -12,7 +12,7 @@ permiten poner primero un modelo más barato o más rápido y reservar uno más 
 
 Las claves se describen en [Rutas](../configuration/routes.md), y el
 [tutorial de fallback](../get-started/tutorials/fallback-across-providers.md) muestra una
-cadena que conmuta de Vertex AI a OpenAI.
+cadena que conmuta de Gemini a OpenAI.
 
 ## El orden de los tramos {#the-order-of-legs}
 
@@ -28,7 +28,7 @@ Cada petición la sirve un solo tramo. Synapse nunca envía la misma petición a
 vez. En el **carril estándar**, cada tramo `(provider, model)` tiene su propio circuit breaker
 y su política de reintentos (hasta 3 intentos en total con backoff exponencial ante errores
 transitorios antes de conmutar al siguiente tramo, y omitiendo los tramos cuyo circuit breaker
-esté abierto). En los carriles Vertex nativo, Jev y de embeddings, cada tramo tiene un intento
+esté abierto). En los carriles Gemini nativo, Jev y de embeddings, cada tramo tiene un intento
 por petición. Consulta
 [Limitaciones y hoja de ruta](../reference/limitations-roadmap.md#resilience).
 
@@ -55,16 +55,16 @@ llega el primer fragmento. A partir de ahí Synapse se compromete con ese tramo 
 fragmentos según llegan; un fallo posterior termina el stream con un evento `error`. Consulta
 [Streaming y llamadas a herramientas](streaming-and-tools.md#fallback-while-streaming).
 
-### Carril Vertex nativo {#native-vertex-lane}
+### Carril Gemini nativo {#native-vertex-lane}
 
-Las peticiones con [funcionalidades nativas de Vertex](native-vertex.md) solo usan los tramos
+Las peticiones con [funcionalidades nativas de Gemini](native-vertex.md) solo usan los tramos
 `vertex` de la ruta, y son más estrictas con lo que reintentan:
 
 - Una respuesta `5xx`, `429` o `408`, un error de conexión o un tiempo de espera agotado al
   abrir el stream pasa al siguiente tramo `vertex`.
-- Cualquier otro `4xx` detiene la cadena y devuelve `400` con el mensaje de Vertex. Estos
+- Cualquier otro `4xx` detiene la cadena y devuelve `400` con el mensaje de Gemini. Estos
   errores, como un esquema no válido o una caché caducada, fallarían en todos los tramos.
-- Una vez que Vertex AI acepta la petición, Synapse queda fijado a ese tramo, tanto
+- Una vez que Gemini acepta la petición, Synapse queda fijado a ese tramo, tanto
   para clientes con streaming como sin él. Un fallo a partir de ese momento hace fallar la
   petición con `502` y el código de error `upstream_error`.
 
@@ -87,7 +87,7 @@ y se omite un tramo cuyo proveedor no esté configurado. Consulta
 | Carril | Respuesta |
 |---|---|
 | Estándar | `502` con el código de error `all_legs_failed` y un array `failures` que indica el proveedor, el modelo y el mensaje de error de cada tramo, o `503` con `all_circuits_open` cuando el circuit breaker de todos los tramos está abierto. |
-| Vertex nativo | `502` con el código de error `upstream_error` y el error del último tramo. |
+| Gemini nativo | `502` con el código de error `upstream_error` y el error del último tramo. |
 | Jev, sin otros tramos | `502` con el código de error `all_legs_failed`. |
 
 ```json
@@ -119,7 +119,7 @@ cortó a mitad de camino no aparecen en el registro. Consulta
   en otra región.
 - **Pon primero el tramo por el que quieres pagar.** Los tramos posteriores solo se ejecutan
   cuando fallan los anteriores, así que ordénalos por preferencia, no por potencia.
-- **Ten en cuenta las peticiones nativas.** Una petición Vertex nativa solo puede usar tramos
+- **Ten en cuenta las peticiones nativas.** Una petición Gemini nativa solo puede usar tramos
   `vertex`, así que una ruta que las sirva necesita más de un tramo `vertex` para poder
   conmutar.
 - **Prueba cada tramo por separado.** En el carril estándar, un tramo mal configurado, como un

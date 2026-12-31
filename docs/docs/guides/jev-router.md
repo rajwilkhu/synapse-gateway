@@ -77,7 +77,7 @@ table. Choosing efforts:
 A client's own effort always wins on its lane:
 
 - On the standard lane, a `reasoning_effort` in the request body replaces the tier's effort.
-- On the native Vertex lane, a `vertex.thinking_config` replaces the tier's `thinkingBudget`.
+- On the native Gemini lane, a `vertex.thinking_config` replaces the tier's `thinkingBudget`.
   The native lane ignores `reasoning_effort`, so sending only `reasoning_effort` on a native
   request leaves the tier's budget in place.
 
@@ -90,7 +90,7 @@ The chosen tier's legs run first, in order. If they all fail, Synapse tries each
 tier, nearest first, then each easier tier, nearest first. For a four-tier route where Jev
 picked the second tier, the order is tiers 2, 3, 4, 1. Each leg keeps its own tier's effort.
 
-Requests with [native Vertex features](native-vertex.md) can only use `vertex` legs. If the
+Requests with [native Gemini features](native-vertex.md) can only use `vertex` legs. If the
 chosen tier has none, the nearest tier that does serves the request, harder tiers first. If
 no tier has a `vertex` leg, the request fails with `400`.
 
@@ -143,7 +143,7 @@ which may echo customer text.
 
 If the serving tier's legs fail, [tier fallback](#tier-fallback) takes over. When every leg
 of every eligible tier fails, the request fails as on a static route: `502` with
-`all_legs_failed` on the standard lane, or `502` with `upstream_error` on the native Vertex
+`all_legs_failed` on the standard lane, or `502` with `upstream_error` on the native Gemini
 lane.
 
 ### Without a TypeSafe key

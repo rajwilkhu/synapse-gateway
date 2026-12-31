@@ -41,7 +41,7 @@ docker run --rm -p 8080:8080 -p 9090:9090 \
   sustentabilitas/synapse-gateway
 ```
 
-Los tramos de Vertex AI se autentican con las Application Default Credentials de Google.
+Los tramos de Gemini se autentican con las Application Default Credentials de Google.
 El usuario del contenedor no tiene directorio home, así que las credenciales de
 `gcloud auth application-default login` no están disponibles dentro de él. Monta una clave
 de cuenta de servicio y define `GOOGLE_APPLICATION_CREDENTIALS`, o ejecútalo en Google

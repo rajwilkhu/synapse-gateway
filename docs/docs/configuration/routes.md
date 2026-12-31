@@ -39,7 +39,7 @@ contains characters other than letters, digits, `-` and `_`.
 |---|---|---|
 | `provider` | Yes | `vertex`, `openai`, `qwen`, `oai_compat` or `typesafe`. See [Providers](providers.md). |
 | `model` | Yes | The provider's model name, sent as is. It is also the model half of the `provider:model` key in `pricing.toml`. |
-| `region` | No | Vertex location for this leg on the native Vertex lane, such as `global`, `us` or `us-central1`. Ignored on other lanes. |
+| `region` | No | Gemini location for this leg on the native Gemini lane, such as `global`, `us` or `us-central1`. Ignored on other lanes. |
 
 ## Fallback
 
@@ -48,7 +48,7 @@ client never sees the failed attempts. What counts as a failure depends on the l
 
 - On the **standard lane**, any failure moves to the next leg: an error response, no first
   chunk within `SYNAPSE_REQUEST_TIMEOUT_SECS`, or a stream that stalls or breaks.
-- On the **native Vertex lane**, only the route's `vertex` legs take part, and only a
+- On the **native Gemini lane**, only the route's `vertex` legs take part, and only a
   `5xx`, `429` or `408` response, a connection error or a timeout moves on. Any other `4xx`
   stops the chain.
 - A **streaming** response can fall back only until its first chunk reaches the client.
@@ -61,12 +61,12 @@ design a chain.
 
 ## Regions
 
-A leg's `region` applies only on the native Vertex lane. A native Vertex leg without a
+A leg's `region` applies only on the native Gemini lane. A native Gemini leg without a
 `region` uses `VERTEX_LOCATION` (default `global`). Use it to pin a model to the location
 that serves it, for example `global` for Gemini preview models, without changing the
-process-wide default. Standard-lane Vertex calls always use the `global` endpoint.
+process-wide default. Standard-lane Gemini calls always use the `global` endpoint.
 
-A Vertex context cache must be in the same location as the leg that uses it.
+A Gemini context cache must be in the same location as the leg that uses it.
 
 ## Jev routes
 
@@ -124,7 +124,7 @@ Declare 2 to 10 `[[routes."<alias>".tiers]]` tables, ordered from easiest to har
 ### Effort
 
 On the standard lane, Synapse hands a tier's effort to the `genai` crate as its
-`ReasoningEffort` option, and genai translates it for each provider. On the native Vertex
+`ReasoningEffort` option, and genai translates it for each provider. On the native Gemini
 lane, Synapse sets `thinkingBudget` itself:
 
 | Effort | `openai`, `qwen`, `oai_compat`: `reasoning_effort` | `vertex`, standard lane, Gemini 3: `thinkingLevel` | `vertex`, native lane: `thinkingBudget` |
@@ -137,14 +137,14 @@ lane, Synapse sets `thinkingBudget` itself:
 | `xhigh` | `xhigh` | `HIGH` | 16384 |
 | `max` | `xhigh` | `HIGH` | 24576 |
 
-On the standard lane, Vertex models whose name does not contain `gemini-3` get a
+On the standard lane, Gemini models whose name does not contain `gemini-3` get a
 `thinkingBudget` from genai instead: 1000 tokens for `minimal` and `low`, 8000 for `medium`,
 and 24000 for `high`, `xhigh` and `max`.
 
 With `none`, the model's default applies; on some Gemini models that default is dynamic
 thinking, which can cost more than `minimal`. A client's own effort always wins on its
 lane: `reasoning_effort` on the standard lane, translated the same way, and
-`vertex.thinking_config` on the native Vertex lane.
+`vertex.thinking_config` on the native Gemini lane.
 
 The [Jev router guide](../guides/jev-router.md#effort) explains how to choose an effort for
 each tier.
@@ -152,7 +152,7 @@ each tier.
 ### Tier fallback
 
 The chosen tier's legs run first, then each harder tier's, then each easier tier's. A
-request with native Vertex features only uses `vertex` legs; if the chosen tier has none,
+request with native Gemini features only uses `vertex` legs; if the chosen tier has none,
 the nearest tier that does serves it, harder tiers first. Clients can send
 `"routing_strategy": "static"` to skip the decision and start at `default_tier`.
 
@@ -260,6 +260,6 @@ The named policy must be defined in `guardrails.toml`; under the default
 ## Gemini passthrough by alias
 
 A Gemini SDK client can name a route alias as its model. The gateway walks that route's
-leading `vertex` legs, sends each leg's own model to Vertex, and scans under the route's
+leading `vertex` legs, sends each leg's own model to Gemini, and scans under the route's
 policy. `strategy = "jev"` routes are not available on the passthrough. An alias whose route
 has no leading `vertex` legs gets `400`.

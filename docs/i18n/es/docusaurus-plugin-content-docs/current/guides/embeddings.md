@@ -1,13 +1,13 @@
 ---
 sidebar_position: 6
 title: Embeddings
-description: Sirve POST /v1/embeddings compatible con OpenAI mediante tramos de fallback con dimensiones fijadas en Vertex AI y OpenAI, con contabilidad de costes por tenant.
+description: Sirve POST /v1/embeddings compatible con OpenAI mediante tramos de fallback con dimensiones fijadas en Gemini y OpenAI, con contabilidad de costes por tenant.
 ---
 
 Usa el endpoint de embeddings de Synapse cuando construyas o consultes un índice vectorial y
 quieras el mismo enrutamiento, fallback y contabilidad de costes por tenant que obtienes con
 el chat. Los clientes llaman a `POST /v1/embeddings`, compatible con OpenAI, con un alias;
-Synapse lo sirve desde un modelo de embeddings de Vertex AI o compatible con OpenAI y
+Synapse lo sirve desde un modelo de embeddings de Gemini o compatible con OpenAI y
 garantiza que todos los tramos devuelven vectores de la misma longitud, de modo que una
 conmutación nunca escribe vectores incompatibles en tu índice.
 
@@ -26,7 +26,7 @@ legs = [
 ]
 ```
 
-Synapse fija `dimensions` en todos los tramos: envía `outputDimensionality` a Vertex AI y
+Synapse fija `dimensions` en todos los tramos: envía `outputDimensionality` a Gemini y
 `dimensions` a OpenAI, así que los dos tramos de arriba devuelven 768 floats, aunque
 `text-embedding-3-small` devuelve 1,536 por defecto. Todos los modelos de un alias deben
 admitir reducir su salida a ese tamaño; los modelos antiguos de tamaño fijo, como
@@ -46,7 +46,7 @@ los embeddings después de una conmutación.
 
 Los tramos de embeddings admiten dos proveedores:
 
-- **`vertex`** llama al endpoint `:predict` de Vertex AI en el proyecto de
+- **`vertex`** llama al endpoint `:predict` de Gemini en el proyecto de
   `VERTEX_PROJECT_ID` y la ubicación de `VERTEX_LOCATION` (por defecto `global`), con las
   mismas credenciales que el chat. La `region` de un tramo no se usa para los embeddings.
 - **`openai`** llama a `POST <OPENAI_BASE_URL>/embeddings` con `OPENAI_API_KEY`. Apunta
@@ -81,7 +81,7 @@ La respuesta tiene un vector de 768 floats por entrada, aquí abreviado:
 ```
 
 - `input` es una cadena o un array de cadenas. Synapse divide los arrays grandes en lotes de
-  250 para Vertex AI y de 2,048 para OpenAI, y devuelve los vectores en el orden de entrada.
+  250 para Gemini y de 2,048 para OpenAI, y devuelve los vectores en el orden de entrada.
 - `dimensions` es opcional. Si lo envías, debe ser igual a las `dimensions` del alias, o la
   petición falla con `400`: el tamaño del vector lo decide el alias, no el cliente.
 - `model` en la respuesta es el alias, no el modelo que la sirvió.
@@ -116,7 +116,7 @@ tokens), de modo que el uso nunca se registra en silencio con coste cero. Consul
 [Precios](../configuration/pricing.md#how-cost-is-computed).
 
 El número de tokens lo proporciona el proveedor: el `statistics.token_count` de cada entrada
-en Vertex AI y `usage.total_tokens` en OpenAI.
+en Gemini y `usage.total_tokens` en OpenAI.
 
 ## Atribución y registro de costes {#attribution-and-the-ledger}
 

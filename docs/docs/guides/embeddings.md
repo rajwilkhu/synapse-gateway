@@ -1,12 +1,12 @@
 ---
 sidebar_position: 6
 title: Embeddings
-description: Serve OpenAI-compatible POST /v1/embeddings through dimension-pinned fallback legs on Vertex AI and OpenAI, with per-tenant cost accounting.
+description: Serve OpenAI-compatible POST /v1/embeddings through dimension-pinned fallback legs on Gemini and OpenAI, with per-tenant cost accounting.
 ---
 
 Use Synapse's embeddings endpoint when you build or query a vector index and want the same
 routing, fallback and per-tenant cost accounting you get for chat. Clients call the
-OpenAI-compatible `POST /v1/embeddings` with an alias; Synapse serves it from a Vertex AI or
+OpenAI-compatible `POST /v1/embeddings` with an alias; Synapse serves it from a Gemini or
 OpenAI-compatible embedding model and guarantees that every leg returns vectors of the same
 length, so a failover never writes mismatched vectors into your index.
 
@@ -25,7 +25,7 @@ legs = [
 ]
 ```
 
-Synapse pins `dimensions` on every leg: it sends Vertex AI `outputDimensionality` and OpenAI
+Synapse pins `dimensions` on every leg: it sends Gemini `outputDimensionality` and OpenAI
 `dimensions`, so both legs above return 768 floats, even though `text-embedding-3-small`
 returns 1,536 by default. Every model in an alias must support reducing its output to that
 size; older fixed-size models such as `textembedding-gecko` or `text-embedding-ada-002`
@@ -43,7 +43,7 @@ record which model produced each vector and re-embed after a failover.
 
 Embedding legs support two providers:
 
-- **`vertex`** calls the Vertex AI `:predict` endpoint in the project from
+- **`vertex`** calls the Gemini `:predict` endpoint in the project from
   `VERTEX_PROJECT_ID` and the location from `VERTEX_LOCATION` (default `global`), with the
   same credentials as chat. A leg's `region` is not used for embeddings.
 - **`openai`** calls `POST <OPENAI_BASE_URL>/embeddings` with `OPENAI_API_KEY`. Point
@@ -76,7 +76,7 @@ The response has one vector of 768 floats per input, shortened here:
 ```
 
 - `input` is a string or an array of strings. Synapse splits large arrays into batches of
-  250 for Vertex AI and 2,048 for OpenAI, and returns the vectors in input order.
+  250 for Gemini and 2,048 for OpenAI, and returns the vectors in input order.
 - `dimensions` is optional. If you send it, it must equal the alias's `dimensions`, or the
   request fails with `400`: the alias, not the client, decides the vector size.
 - `model` in the response is the alias, not the model that served it.
@@ -108,7 +108,7 @@ Unlike chat, an embedding model without an entry is not free: it is priced at
 `SYNAPSE_EMBED_DEFAULT_INPUT_PRICE_PER_MTOK` (default `0.10` USD per 1,000,000 tokens), so
 usage is never silently recorded as zero cost. See [Pricing](../configuration/pricing.md#how-cost-is-computed).
 
-Token counts come from the provider: the per-input `statistics.token_count` from Vertex AI,
+Token counts come from the provider: the per-input `statistics.token_count` from Gemini,
 and `usage.total_tokens` from OpenAI.
 
 ## Attribution and the ledger

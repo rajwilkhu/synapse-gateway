@@ -67,7 +67,7 @@ curl -s http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-Esta vez la respuesta llega con `"model": "gpt-4o-mini"`. Vertex AI rechazó el primer
+Esta vez la respuesta llega con `"model": "gpt-4o-mini"`. Gemini rechazó el primer
 tramo, así que Synapse pasó al siguiente tramo de la ruta y devolvió la respuesta de
 OpenAI. El cliente envió la misma petición y recibió una única respuesta correcta; nunca
 vio el intento fallido.
@@ -139,7 +139,7 @@ los dos tipos de cliente es lo que ya se ha enviado cuando falla un tramo:
   evento `data: {"error": {"type": "upstream_error", ...}}` seguido de `data: [DONE]`.
 
 Estas reglas se aplican al carril estándar, que sirvió todas las peticiones de este
-tutorial. Una petición Vertex nativa usa solo los tramos `vertex` de la ruta, así que en
+tutorial. Una petición Gemini nativa usa solo los tramos `vertex` de la ruta, así que en
 `chat` el tramo de OpenAI no puede rescatarla. Entre tramos `vertex`, el carril nativo solo
 pasa al siguiente tras una respuesta `5xx`, `429` o `408`, un error de conexión o un tiempo
 de espera agotado; consulta

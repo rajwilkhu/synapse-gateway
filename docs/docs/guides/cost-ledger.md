@@ -15,7 +15,7 @@ exact invoice: read [Accuracy](#accuracy) before billing customers from it.
 | Event | `lane` | `provider` and `model` |
 |---|---|---|
 | A chat completion served on the standard lane | `standard` | The leg that served it. |
-| A chat completion served on the native Vertex lane | `native` | The `vertex` leg that served it. |
+| A chat completion served on the native Gemini lane | `native` | The `vertex` leg that served it. |
 | A Jev lane answer, or a hybrid extraction's Jev answer | `jev` | `typesafe` and the Jev build. |
 | A Jev router decision | `jev` | `typesafe` and `jev_router.model`. |
 | Each hybrid extraction | `standard` or `native` | The leg that served it. |
@@ -131,12 +131,12 @@ Pub/Sub messages use `requestId` as their ordering key.
 
 The ledger is only as accurate as the token counts and prices behind it. Known gaps:
 
-- **Cached input on the native Vertex lane is priced at full rate.** `input_tokens` is Vertex
+- **Cached input on the native Gemini lane is priced at full rate.** `input_tokens` is Gemini
   AI's `promptTokenCount`, which includes tokens read from a context cache, and Synapse
-  prices them all at the `input` price. Vertex AI bills cached tokens at a discount and
+  prices them all at the `input` price. Gemini bills cached tokens at a discount and
   charges separately for cache storage, so cached requests are overstated.
-- **Thinking tokens on the native Vertex lane are not counted.** `output_tokens` is Vertex
-  AI's `candidatesTokenCount`, which excludes thinking tokens, and Vertex AI bills thinking as
+- **Thinking tokens on the native Gemini lane are not counted.** `output_tokens` is Gemini
+  AI's `candidatesTokenCount`, which excludes thinking tokens, and Gemini bills thinking as
   output. Requests that think are understated. On the standard lane, Gemini's thinking tokens
   are included in `output_tokens`.
 - **Failed attempts are not recorded.** Tokens a provider consumed on a leg that failed

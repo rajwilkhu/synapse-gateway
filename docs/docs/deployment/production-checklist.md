@@ -34,8 +34,8 @@ that explains the setting in full.
 
 - [ ] **Store provider keys as secrets.** Pass them from your orchestrator's secret store or
   an `--env-file`, never baked into an image or written on a command line.
-- [ ] **Give Vertex AI its own identity.** Use Workload Identity or the metadata server on
-  Google Cloud, or a service-account key limited to calling Vertex AI elsewhere. See
+- [ ] **Give Gemini its own identity.** Use Workload Identity or the metadata server on
+  Google Cloud, or a service-account key limited to calling Gemini elsewhere. See
   [Credentials](docker.md#credentials).
 
 ## Timeouts

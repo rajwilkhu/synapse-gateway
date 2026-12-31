@@ -70,7 +70,7 @@ Se usa en `legs`, en los `legs` de cada nivel y en los alias de embeddings.
 |---|---|---|---|---|
 | `provider` | string | Sí | — | `vertex`, `openai`, `qwen`, `oai_compat` o `typesafe`. Los tramos de embeddings admiten `vertex` y `openai`. Consulta [Proveedores](../configuration/providers.md). |
 | `model` | string | Sí | — | El nombre del modelo del proveedor, enviado tal cual. |
-| `region` | string | No | `VERTEX_LOCATION` | Ubicación de Vertex para este tramo en el carril Vertex nativo. Se ignora en los demás casos. |
+| `region` | string | No | `VERTEX_LOCATION` | Ubicación de Gemini para este tramo en el carril Gemini nativo. Se ignora en los demás casos. |
 
 ### `[routes."<alias>".jev_router]` {#routesaliasjev_router}
 

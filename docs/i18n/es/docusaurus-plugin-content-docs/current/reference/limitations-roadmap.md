@@ -17,14 +17,14 @@ resto sin error:
   [`POST /v1/chat/completions`](./http-api.md#post-v1chatcompletions). Por tanto, una respuesta
   puede ser más larga que el `max_tokens` que enviaste. Consulta
   [Llamadas a herramientas](../guides/streaming-and-tools.md#tool-calling) para `tool_choice`.
-- En el **carril Vertex nativo**, solo se reenvían `temperature`, `max_tokens`, `tools`,
+- En el **carril Gemini nativo**, solo se reenvían `temperature`, `max_tokens`, `tools`,
   `tool_choice` y el bloque `vertex`. `response_format` se ignora (usa
   `vertex.response_schema`), y los mensajes `system` se envían como turnos de usuario. Consulta
   [Otros campos de la petición](../guides/native-vertex.md#other-request-fields).
 - Los fragmentos del streaming no llevan `usage`. Los recuentos de tokens van al registro de
   costes y a las métricas.
 - Los cuerpos de las peticiones de chat están limitados a 2 MB (`POST /a2a/agents/{id}` y
-  `/mcp/{server}` admiten hasta 16 MiB). Envía los medios grandes a Vertex AI mediante una URI de
+  `/mcp/{server}` admiten hasta 16 MiB). Envía los medios grandes a Gemini mediante una URI de
   Cloud Storage.
 
 ## Resiliencia {#resilience}
@@ -32,14 +32,14 @@ resto sin error:
 - **Los reintentos y los circuit breakers solo se aplican al carril estándar.** Cada tramo
   `(provider, model)` del carril estándar tiene su propia política de reintentos y su propio
   circuit breaker, y registra las métricas `synapse_resilience_*` y los logs
-  `synapse::resilience`. En los carriles Vertex nativo, Jev y de embeddings, cada tramo tiene
+  `synapse::resilience`. En los carriles Gemini nativo, Jev y de embeddings, cada tramo tiene
   un intento por petición sin circuit breaker, y el siguiente tramo de la cadena proporciona
   la conmutación por error. Consulta
   [Cadenas de fallback](../guides/fallback-chains.md#the-order-of-legs).
 
 ## Tiempos de espera {#timeouts}
 
-- **El carril Vertex nativo no tiene tiempo de espera de primer fragmento ni de inactividad.**
+- **El carril Gemini nativo no tiene tiempo de espera de primer fragmento ni de inactividad.**
   Solo `SYNAPSE_REQUEST_TIMEOUT_SECS` acota una llamada, y cubre toda la respuesta, así que un
   primer token lento espera el tiempo de espera completo antes de que se pruebe el siguiente
   tramo `vertex`. Consulta [Tiempos de espera](../guides/native-vertex.md#timeouts).
@@ -68,8 +68,8 @@ resto sin error:
 ## Precisión del registro de costes {#cost-ledger-accuracy}
 
 Los costes del registro son estimaciones calculadas a partir de los recuentos de tokens de los
-proveedores y de tu `pricing.toml`. La entrada en caché de Vertex nativo se valora a la tarifa
-completa, los tokens de razonamiento de Vertex nativo no se cuentan, los intentos fallidos y los
+proveedores y de tu `pricing.toml`. La entrada en caché de Gemini nativo se valora a la tarifa
+completa, los tokens de razonamiento de Gemini nativo no se cuentan, los intentos fallidos y los
 streams abandonados no registran tokens, los modelos de chat sin precio cuestan 0, y se pueden
 descartar filas cuando la cola está llena. [Precisión](../guides/cost-ledger.md#accuracy)
 explica cada carencia.

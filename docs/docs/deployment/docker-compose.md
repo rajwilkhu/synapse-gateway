@@ -11,7 +11,7 @@ account for anything but the model providers.
 
 :::note
 This is an example, not the repository's `docker-compose.e2e.yml`. That file runs Synapse's
-live Vertex AI integration tests and is not meant for deployments.
+live Gemini integration tests and is not meant for deployments.
 :::
 
 ## Files
@@ -31,7 +31,7 @@ synapse-compose/
 
 Copy `config/routes.toml`, `config/pricing.toml` and `config/guardrails.toml` from the
 [quickstart](../get-started/quickstart.md#create-the-configuration). They define the
-`gemini-flash` and `chat` routes, served by Vertex AI with a fallback to OpenAI, and the
+`gemini-flash` and `chat` routes, served by Gemini with a fallback to OpenAI, and the
 `default` guardrails policy that scans them. The gateway does not start without
 `guardrails.toml`.
 
