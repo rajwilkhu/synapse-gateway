@@ -610,7 +610,7 @@ a ser duraderos y compartidos a través de él:
 | `SYNAPSE_REGISTRY_DSN` | — | Cadena de conexión del almacén de registros, con su propio pool. Obligatoria en cuanto se define `SYNAPSE_REGISTRY_BACKEND`; nombrar un backend sin ella impide el arranque. |
 | `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS` | `60` | Cada cuántos segundos el barrido en segundo plano borra del almacén las filas caducadas. Registra `synapse_registry_expiry_sweep_total{outcome}`. |
 | `SYNAPSE_REGISTRY_RESYNC_SECS` | — (desactivado) | Cada cuántos segundos una réplica en ejecución relee el almacén, de modo que un registro, una pausa o una baja hechos en otra réplica lleguen a esta sin reiniciarla. Sin definir o `0` lo deja desactivado, **y ese es el valor por defecto**: véase la [hoja de ruta de MCP](roadmap.md). Registra `synapse_registry_resync_total{outcome}`. |
-| `SYNAPSE_REGISTRY_ENCRYPTION_KEY` | — (desactivado) | 32 bytes crudos en base64 estándar con relleno canónico (`openssl rand -base64 32`). Defínela para cifrar en reposo los `headers` de salida. **Sin definir o vacía, la columna se escribe en texto claro, y ese es el valor por defecto**: véase [Credenciales en reposo](#credentials-at-rest). Un valor que esta compilación no pueda usar detiene el gateway al arrancar. |
+| `SYNAPSE_REGISTRY_ENCRYPTION_KEY` | — (desactivado) | 32 bytes crudos en base64 estándar con relleno canónico (`openssl rand -base64 32`) — véase [Generar y establecer la clave](#setting-the-encryption-key) para la receta de Kubernetes. Defínela para cifrar en reposo los `headers` de salida. **Sin definir o vacía, la columna se escribe en texto claro, y ese es el valor por defecto**: véase [Credenciales en reposo](#credentials-at-rest). Un valor que esta compilación no pueda usar detiene el gateway al arrancar. |
 
 `registrations-sqlite` **sí** es una feature de Cargo por defecto, así que una compilación estándar
 —incluida la imagen publicada— sirve `SYNAPSE_REGISTRY_BACKEND=sqlite` sin más. Nombrar un backend
@@ -719,6 +719,119 @@ con acceso de **escritura** al almacén, que ya puede exfiltrar cualquier creden
 deliberado, no un descuido.
 
 :::
+
+### Generar y establecer la clave {#setting-the-encryption-key}
+
+#### Generarla
+
+```bash
+openssl rand -base64 32
+```
+
+Esa forma es exacta, no una sugerencia: el gateway descodifica el valor como **base64 estándar con
+relleno canónico** y exige **32 bytes una vez descodificado**. Se rechazan el base64 seguro para
+URL (`-`/`_` en lugar de `+`/`/`), el base64 sin relleno, una cadena hexadecimal y una frase de
+contraseña. `openssl rand -base64 32` emite una sola línea; si la generas de otro modo, compruébala:
+
+```bash
+# Debe imprimir 32. Cualquier otra cosa detendrá el gateway al arrancar.
+printf %s "$KEY" | base64 -d | wc -c
+```
+
+Un valor que esta compilación no pueda usar **detiene el gateway al arrancar**, en vez de aparecer
+en la primera solicitud que escriba una registración: así una clave mal formada falla de forma
+ruidosa, inmediata y en el entorno al que la desplegaste primero.
+
+#### Establecerla fuera de Kubernetes
+
+La variable se lee del entorno del proceso:
+
+```bash
+SYNAPSE_REGISTRY_ENCRYPTION_KEY="$(openssl rand -base64 32)" synapse-gateway
+```
+
+Mantenla fuera del historial del shell y de cualquier archivo que llegue al control de versiones.
+Para desarrollo local contra un archivo SQLite desechable nada de esto importa demasiado; para
+cualquier cosa que guarde una credencial real de un tenant, todo importa.
+
+#### Establecerla en Kubernetes
+
+Ponla en un `Secret` y referénciala con `secretKeyRef`. **Nunca en un ConfigMap**: cualquiera con
+`get configmap` en el namespace puede leerlos, y acaban rutinariamente en diffs, paneles y paquetes
+de soporte.
+
+```bash
+kubectl create secret generic synapse-registry-encryption \
+  --namespace infrastructure \
+  --from-literal=key="$(openssl rand -base64 32)"
+```
+
+```yaml title="deployment.yaml"
+env:
+  - name: SYNAPSE_REGISTRY_ENCRYPTION_KEY
+    valueFrom:
+      secretKeyRef:
+        name: synapse-registry-encryption
+        key: key
+        # Deliberadamente SIN `optional: true` — véase más abajo.
+```
+
+:::danger[No pongas `optional: true` en este `secretKeyRef`]
+
+Es un valor por omisión frecuente, y copiarlo de una variable de entorno vecina es la vía más
+probable a que esto salga mal. Con `optional: true`, un `Secret` que falte, esté mal nombrado o esté
+en el namespace equivocado produce **ninguna variable, ningún fallo de arranque y ninguna
+advertencia de que se esperaba algo**: porque «sin establecer» es una configuración legítima que
+significa «escribir en texto claro», y el gateway no puede distinguir una clave deliberadamente
+ausente de un `secretKeyRef` que se resolvió en nada.
+
+El resultado es un gateway que arranca limpiamente y escribe en texto plano todas las credenciales
+de los tenants. Sin `optional` (el valor por omisión, y el que quieres), el pod no arranca y te
+enteras en segundos en vez de en la próxima auditoría.
+
+:::
+
+Si escribes el `Secret` como YAML en lugar de con `kubectl create`, usa **`stringData`, no `data`**:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: synapse-registry-encryption
+  namespace: infrastructure
+stringData:
+  key: "<salida de openssl rand -base64 32>"
+```
+
+Los valores de `data` deben ir ya codificados en base64, así que poner ahí una clave que ya es
+base64 significa codificarla en base64 **dos veces**. El gateway descodifica entonces una capa,
+encuentra unos 44 bytes de texto base64 en lugar de 32 bytes crudos, y se niega a arrancar.
+`stringData` toma el valor literal y deja que Kubernetes haga la única codificación. (Aquí un fallo
+de arranque es el buen resultado: es la misma validación que detecta un pegado truncado.)
+
+#### Cambiarla después exige reiniciar los pods
+
+La variable se lee del entorno **dos veces, ambas temprano**: una al arrancar para validarla (esto es
+lo que detiene el gateway ante un valor mal formado, y lo que registra la advertencia de texto claro
+cuando falta), y otra en el primer uso, donde la clave ya analizada se cachea para el resto de la
+vida del proceso. Kubernetes tampoco actualiza las variables de entorno de `secretKeyRef` en un
+contenedor en marcha. Así que editar el `Secret` no cambia nada hasta que los pods se reinicien, y
+un rollout es justo el momento en que descubres si el nuevo valor se analiza bien.
+
+Antes de hacerlo, lee [Rotar la clave destruye credenciales](#credentials-at-rest) más arriba. Rotar
+no es aquí una operación rutinaria: una clave *distinta* destruye el texto plano de todas las filas
+escritas bajo la anterior, y cualquier escritura sobre una fila cuyos encabezados no se puedan
+descodificar vuelve a cifrar la columna a partir de un mapa vacío sustituido y destruye también el
+texto cifrado. Restaurar la *misma* clave lo recupera todo; restaurar una distinta no recupera nada.
+
+#### Establécela antes de la primera escritura, no después
+
+**No hay relleno retroactivo.** Solo se cifran las filas escritas después de establecer la clave, así
+que una tabla que ya ha aceptado registraciones conserva su texto claro —lápidas incluidas, que
+retienen una credencial real sin caducidad y que la barrida nunca elimina—. En un despliegue donde el
+almacén y la clave se introducen a la vez, configura la clave en el **mismo cambio** que
+`SYNAPSE_REGISTRY_BACKEND`, o antes; «ya activaremos el cifrado luego» deja filas que nada volverá a
+reescribir.
 
 Cómo se relacionan el almacén y la memoria:
 
