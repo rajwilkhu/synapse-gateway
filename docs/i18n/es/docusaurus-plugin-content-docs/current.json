@@ -39,10 +39,6 @@
     "message": "Arquitectura interna",
     "description": "The label for category 'Internals' in sidebar 'docsSidebar'"
   },
-  "sidebar.docsSidebar.category.Synapse family": {
-    "message": "Familia Synapse",
-    "description": "The label for category 'Synapse family' in sidebar 'docsSidebar'"
-  },
   "sidebar.docsSidebar.category.Proxy": {
     "message": "Proxy",
     "description": "The label for category 'Proxy' in sidebar 'docsSidebar'"
@@ -58,5 +54,9 @@
   "sidebar.docsSidebar.category.Contributing": {
     "message": "Contribuir",
     "description": "The label for category 'Contributing' in sidebar 'docsSidebar'"
+  },
+  "sidebar.docsSidebar.category.Capabilities": {
+    "message": "Capacidades",
+    "description": "The label for category 'Capabilities' in sidebar 'docsSidebar'"
   }
 }
