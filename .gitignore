@@ -16,3 +16,7 @@ service-account.json
 # Superpowers worktrees and SDD scratch (git-ignored working state, never committed).
 .worktrees/
 .superpowers/
+
+# Python bytecode from scripts/ (e.g. publish-order.py)
+__pycache__/
+*.pyc

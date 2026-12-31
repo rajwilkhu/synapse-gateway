@@ -74,6 +74,21 @@ jobs:
       - name: ax run ${{ matrix.run }}
         run: ax run ${{ matrix.run }} ${{ env.AFFECTED }}
 
+  # Every workspace crate that another depends on must be releasable, or the
+  # dependent's first release fails on crates.io with `no matching package
+  # named '<crate>' found`. That error names only the *first* missing
+  # dependency, so a gap here surfaces one failed release at a time rather
+  # than all at once — which is exactly how v3.0.1 and the synapse-mcp release
+  # after it both failed. Cheap enough (no toolchain, no cargo) to run on
+  # every PR.
+  publish-order:
+    name: crates are releasable
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: scripts/publish-order.py --check
+        run: python3 scripts/publish-order.py --check
+
   docs:
     name: docs site
     runs-on: ubuntu-latest
