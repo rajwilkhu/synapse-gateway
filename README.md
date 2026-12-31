@@ -7,9 +7,23 @@
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen.svg)](LICENSE)
 [![CI](https://github.com/sustentabilitas/synapse-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/sustentabilitas/synapse-gateway/actions/workflows/ci.yml)
 
-**The LLM gateway that keeps native power.** Synapse is an open-source Rust workspace: an
-OpenAI-compatible LLM gateway with native Vertex AI and Jev routing lanes, plus a
-reverse-proxy sidecar, an A2A agent registry and an on-demand MCP gateway.
+**The gateway your agents call through.** Synapse is an open-source Rust workspace that puts
+one binary between your agents and the things they call — models, tools, and the identity
+that travels with each request:
+
+- an **OpenAI-compatible LLM gateway** with native Vertex AI and Jev routing lanes, so
+  provider-specific features survive the trip;
+- an **MCP gateway and multi-tenant registry** — route tool calls to registered servers, and
+  let each tenant register its own, scoped per fleet, tenant and workspace;
+- **verified agent identity** at the edge (SPIFFE, DPoP, OIDC), injected downstream so a tool
+  server sees who is calling;
+- **identity-bound egress** via a reverse-proxy sidecar, so sandboxed agent code calls out
+  with an identity it cannot choose;
+- plus an **A2A agent registry** with durable, resumable tasks.
+
+> Tenant scoping is an *isolation* boundary only under `SYNAPSE_AUTH_MODE=strict`. Under the
+> default (`disabled`) the tenant is read from a request header and is caller-asserted —
+> attribution, not isolation.
 
 **Documentation:** https://synapse-gateway.readthedocs.io/en/latest/ · [Español](https://synapse-gateway.readthedocs.io/en/latest/es/)
 

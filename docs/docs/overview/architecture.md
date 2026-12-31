@@ -1,8 +1,13 @@
 ---
 sidebar_position: 2
 title: Architecture
-description: How Synapse moves a chat completion request through guardrails, route planning, one of three lanes and a fallback chain of providers.
+description: How Synapse moves a chat completion request through guardrails, route planning, one of three lanes and a fallback chain of providers — and how an MCP tool call takes a different path through the same binary.
 ---
+
+This page is about the **model** path: how Synapse serves a chat completion. The gateway
+also serves an MCP tool path, and the two differ enough to be worth separating — see
+[The MCP request path](#the-mcp-request-path) below, and
+[MCP registration](../synapse-family/mcp/registration.md) for the detail.
 
 Synapse accepts OpenAI-compatible chat completion requests and serves each one through one
 of three backend lanes: the **standard** lane, the **native Vertex** lane or the **Jev**
@@ -125,3 +130,52 @@ Lane detection and routing strategy are independent. On a `strategy = "jev"` rou
 router chooses which tier's legs form the chain, and the lane still follows the request
 body: a native Vertex request is served by the nearest tier that has a `vertex` leg. See the
 [Jev router guide](../guides/jev-router.md).
+
+## The MCP request path {#the-mcp-request-path}
+
+A tool call does not go through the lanes above at all. It arrives at `/mcp/{server}` as MCP
+over Streamable HTTP and is served like this:
+
+```text
+                      ┌──────────────────────────────────────────┐
+  MCP client ───────► │ GatewayAuth (SYNAPSE_AUTH_MODE)          │
+  POST /mcp/{server}  │   SPIFFE / DPoP / OIDC → verified tenant │
+                      └────────────────┬─────────────────────────┘
+                                       ▼
+                      ┌──────────────────────────────────────────┐
+                      │ Scope resolution, most specific first    │
+                      │   workspace → tenant → fleet             │
+                      │   first row found ends the walk;         │
+                      │   a tombstone or pause ends it with none │
+                      └────────────────┬─────────────────────────┘
+                                       ▼
+                      ┌──────────────────────────────────────────┐
+                      │ RBAC (access policy) + quotas            │
+                      │   deny wins, per server and per tool     │
+                      └────────────────┬─────────────────────────┘
+                                       ▼
+                      ┌──────────────────────────────────────────┐
+                      │ Upstream dial                            │
+                      │   registered url + stored outbound       │
+                      │   headers + injected tenant identity     │
+                      └──────────────────────────────────────────┘
+```
+
+Four things differ from the model path, and each is the reason a separate diagram exists:
+
+- **The route is resolved per caller, not per config.** Two tenants sending the identical
+  request to `/mcp/crm` can reach different upstreams, because `crm` is resolved through
+  each caller's own scope chain. Nothing in the model path behaves this way.
+- **Registrations are data, not configuration.** A tenant can create, update, pause and
+  delete its own servers at runtime over the self-service API; a provider route cannot be
+  changed without a reload.
+- **The gateway holds the upstream credential.** A registration's outbound `headers` are
+  stored and attached on dial — encryptable at rest, never returned by any read route. The
+  model path reads provider credentials from the process environment instead.
+- **Two gates, and deny wins.** Resolution answers *may this caller see this server*; the
+  access policy then answers *may this caller use this tool on it*. A server that resolves
+  can still be refused per tool.
+
+The catalog at `GET /mcp/servers` is the agent-facing view of the same resolution: it lists
+what the caller can reach, RBAC-filtered, with every upstream URL rewritten to
+`{gateway}/mcp/{name}` so a private hostname never leaves the gateway.

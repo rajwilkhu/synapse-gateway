@@ -1,32 +1,52 @@
 ---
 sidebar_position: 1
 title: What is Synapse?
-description: Synapse is an open-source Rust LLM gateway that is OpenAI-compatible on the outside and keeps native Vertex AI and Jev routing on the inside.
+description: Synapse is an open-source Rust gateway for agents — an OpenAI-compatible LLM gateway, an MCP gateway and multi-tenant registry, verified agent identity, and identity-bound egress, in one binary.
 ---
 
-Synapse is an open-source LLM gateway written in Rust. Your clients send standard OpenAI
-`POST /v1/chat/completions` requests; Synapse routes each one through a config-driven
-fallback chain of providers and records what it cost. Unlike generic OpenAI-compatible
-proxies, it keeps a native Vertex AI lane, so Vertex-only features survive the trip, and a
-lane for TypeSafe System One (Jev), a hosted service that answers typed questions with
-structured decisions. You run Synapse as a single binary or Docker image, or embed it in a
-Rust service as a library. See [Installation](../get-started/installation.md).
+Synapse is an open-source gateway for agents, written in Rust. One binary sits between your
+agents and the things they call: **models**, **tools**, and the **identity** that travels
+with each request.
 
-Synapse is a Cargo workspace. The crates are:
+- **Models.** Clients send standard OpenAI `POST /v1/chat/completions` requests; Synapse
+  routes each through a config-driven fallback chain of providers and records what it cost.
+  Unlike generic OpenAI-compatible proxies it keeps a native Vertex AI lane, so Vertex-only
+  features survive the trip, plus a lane for TypeSafe System One (Jev).
+- **Tools.** An MCP gateway routes Streamable HTTP tool traffic per server, and an MCP
+  **registry** decides which servers a given caller may reach — including servers a tenant
+  registers for itself, without an operator editing config.
+- **Identity.** SPIFFE, DPoP and OIDC at the edge. The verified caller becomes a tenant
+  attribution the gateway injects downstream, so a tool server sees who is calling rather
+  than taking the caller's word for it.
 
-- **`synapse-gateway`**: the LLM gateway, and the subject of most of this documentation.
-- **`synapse-proxy`**: a config-driven reverse-proxy sidecar with path-prefix routing,
-  context injection, request and response transforms, and streaming passthrough. See
-  [synapse-proxy](../synapse-family/proxy/overview.md).
-- **`synapse-a2a`**: an agent-to-agent (A2A) registry with admin registration and public
-  discovery endpoints, served by the gateway binary. See
-  [synapse-a2a](../synapse-family/a2a/overview.md).
-- **`synapse-mcp`**: an on-demand MCP gateway that routes Streamable HTTP traffic per
-  server and injects per-session tenant identity. See
-  [synapse-mcp](../synapse-family/mcp/overview.md).
-- **`synapse-context`**: the shared context store (a static base plus a TTL overlay) used
-  by `synapse-proxy` and `synapse-mcp`. See
-  [Workspace crates](../internals/workspace-crates.md#synapse-context).
+Run it as a single binary or Docker image, or embed it in a Rust service as a library. See
+[Installation](../get-started/installation.md).
+
+:::info[Where to start, by what you came for]
+
+- Routing models → [Architecture](architecture.md) and [Routes](../configuration/routes.md)
+- Tool servers and who may call them →
+  [MCP registration](../synapse-family/mcp/registration.md)
+- Letting tenants bring their own MCP servers →
+  [Tenant-scoped self-service registration](../synapse-family/mcp/registration.md#self-service-registration)
+- Evaluating the security posture → [MCP security](../synapse-family/mcp/security.md)
+
+:::
+
+## The workspace
+
+Synapse is a Cargo workspace:
+
+| Crate | What it is |
+|---|---|
+| **`synapse-gateway`** | The gateway binary — LLM routing, the MCP gateway and registry, A2A, and the admin surfaces. The subject of most of this documentation. |
+| **`synapse-mcp`** | The MCP gateway and scope-aware registry: per-server Streamable HTTP routing, fleet/tenant/workspace resolution, and injected tenant identity. See [synapse-mcp](../synapse-family/mcp/overview.md). |
+| **`synapse-registration-store`** | The durable store behind MCP registrations — the `RegistrationStore` trait, its scope and visibility types, an in-memory backend, and the conformance suite every backend is proven against. See [Workspace crates](../internals/workspace-crates.md#synapse-registration-store). |
+| **`synapse-identity`** | Caller identity at the edge: SPIFFE/mTLS peer verification, DPoP proof checking and OIDC validation. See [Workspace crates](../internals/workspace-crates.md#synapse-identity). |
+| **`synapse-a2a`** | An agent-to-agent (A2A) registry with admin registration and public discovery, served by the gateway binary. See [synapse-a2a](../synapse-family/a2a/overview.md). |
+| **`synapse-task-store`** | The durable store behind A2A tasks: leases, event logs and the conformance suite its backends satisfy. See [Workspace crates](../internals/workspace-crates.md#synapse-task-store). |
+| **`synapse-proxy`** | A config-driven reverse-proxy sidecar: path-prefix routing, context injection, request and response transforms, streaming passthrough. Its purpose is **identity-bound egress** — a sandboxed workload calls out with an identity it cannot choose. See [synapse-proxy](../synapse-family/proxy/overview.md). |
+| **`synapse-context`** | The shared context store (a static base plus a TTL overlay) used by `synapse-proxy` and `synapse-mcp`. See [Workspace crates](../internals/workspace-crates.md#synapse-context). |
 
 ## Why is Synapse different?
 
@@ -45,6 +65,29 @@ router asks Jev how demanding each request is to pick a model tier and reasoning
 the Jev lane answers typed questions or gates hybrid extractions. Because Synapse is one
 small Rust codebase rather than a framework, the routing, fallback, guardrails, ledger and
 observability code is yours to read, run and embed.
+
+The second reason is newer, and it is why this page no longer calls Synapse an LLM gateway.
+An agent needs more than a model: it needs tool servers, it needs *different* tool servers
+per customer, and whatever it reaches has to know who is asking. Those are usually three
+systems — a model proxy, a tool registry, and something that mints identity — each with its
+own config, its own auth and its own idea of what a tenant is.
+
+Synapse serves them from one binary, on one listener, behind one `GatewayAuth`, with one
+scope model. A tenant registering its own MCP server and a request routed to Vertex resolve
+the *same* tenant, from the same verified identity, recorded in the same ledger. That is the
+claim worth checking, and the rest of this documentation is where to check it:
+[MCP registration](../synapse-family/mcp/registration.md) for the scope model,
+[MCP security](../synapse-family/mcp/security.md) for what the boundary is actually worth
+in each auth mode.
+
+:::warning[One qualifier, stated here rather than discovered later]
+
+Tenant scoping is an **isolation** boundary only under `SYNAPSE_AUTH_MODE=strict`, where
+the tenant comes from a verified token. Under the default, `disabled`, it is read from an
+`x-synapse-tenant` header and is caller-asserted — useful as attribution, not as isolation.
+See [Scopes and resolution](../synapse-family/mcp/registration.md#scopes-and-resolution).
+
+:::
 
 ## When to use Synapse
 
