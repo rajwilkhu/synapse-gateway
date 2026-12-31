@@ -581,7 +581,7 @@ and shared through it:
 | `SYNAPSE_REGISTRY_DSN` | — | Connection string for the registration store, its own pool. Required once `SYNAPSE_REGISTRY_BACKEND` is set; naming a backend without one fails startup. |
 | `SYNAPSE_REGISTRY_EXPIRY_SWEEP_SECS` | `60` | How often, in seconds, the background sweep deletes expired rows from the store. Records `synapse_registry_expiry_sweep_total{outcome}`. |
 | `SYNAPSE_REGISTRY_RESYNC_SECS` | — (off) | How often, in seconds, a running replica re-reads the store, so a registration, pause, or deregistration made on another replica reaches this one without restarting it. Unset or `0` leaves it off, **and that is the default** — see the [MCP roadmap](roadmap.md). Records `synapse_registry_resync_total{outcome}`. |
-| `SYNAPSE_REGISTRY_ENCRYPTION_KEY` | — (off) | 32 raw bytes as standard base64 with canonical padding (`openssl rand -base64 32`). Set it to encrypt outbound `headers` at rest. **Unset or empty means the column is written in cleartext, and that is the default** — see [Credentials at rest](#credentials-at-rest). A value this build cannot use stops the gateway at startup. |
+| `SYNAPSE_REGISTRY_ENCRYPTION_KEY` | — (off) | 32 raw bytes as standard base64 with canonical padding (`openssl rand -base64 32`) — see [Generating and setting the key](#setting-the-encryption-key) for the Kubernetes recipe. Set it to encrypt outbound `headers` at rest. **Unset or empty means the column is written in cleartext, and that is the default** — see [Credentials at rest](#credentials-at-rest). A value this build cannot use stops the gateway at startup. |
 
 `registrations-sqlite` is a **default** Cargo feature, so a stock build — the published image
 included — serves `SYNAPSE_REGISTRY_BACKEND=sqlite` out of the box. Naming a backend this binary was
@@ -683,6 +683,120 @@ the gateway deliver the header itself. For the same reason nothing binds a ciphe
 sits in — that is a deliberate non-goal, not an oversight.
 
 :::
+
+### Generating and setting the key {#setting-the-encryption-key}
+
+#### Generate it
+
+```bash
+openssl rand -base64 32
+```
+
+That form is exact, not a suggestion: the gateway decodes the value as **standard base64 with
+canonical padding** and requires **32 bytes once decoded**. URL-safe base64 (`-`/`_` instead of
+`+`/`/`), unpadded base64, a hex string, or a passphrase are all rejected. `openssl rand -base64 32`
+emits a single line with no trailing newline issues; if you generate it another way, check it:
+
+```bash
+# Must print 32. Anything else will stop the gateway at startup.
+printf %s "$KEY" | base64 -d | wc -c
+```
+
+A value this build cannot use **stops the gateway at startup** rather than surfacing on whichever
+request first writes a registration — so a malformed key fails loudly, immediately, and in whichever
+environment you rolled it to first.
+
+#### Set it outside Kubernetes
+
+The variable is read from the process environment:
+
+```bash
+SYNAPSE_REGISTRY_ENCRYPTION_KEY="$(openssl rand -base64 32)" synapse-gateway
+```
+
+Keep it out of shell history and out of any file that reaches version control. For local
+development against a throwaway SQLite file none of this matters much; for anything holding a real
+tenant credential, all of it does.
+
+#### Set it in Kubernetes
+
+Put it in a `Secret` and reference it with `secretKeyRef`. **Never a ConfigMap** — those are
+readable by anything with `get configmap` in the namespace and are routinely dumped into diffs,
+dashboards and support bundles.
+
+```bash
+kubectl create secret generic synapse-registry-encryption \
+  --namespace infrastructure \
+  --from-literal=key="$(openssl rand -base64 32)"
+```
+
+```yaml title="deployment.yaml"
+env:
+  - name: SYNAPSE_REGISTRY_ENCRYPTION_KEY
+    valueFrom:
+      secretKeyRef:
+        name: synapse-registry-encryption
+        key: key
+        # Deliberately NOT `optional: true` — see below.
+```
+
+:::danger[Do not set `optional: true` on this `secretKeyRef`]
+
+It is a common default, and copying it from a neighbouring env var is the likely way this goes
+wrong. With `optional: true`, a `Secret` that is missing, misnamed, or in the wrong namespace
+yields **no variable, no boot failure, and no warning that anything was expected** — because unset
+is a legitimate configuration meaning "write cleartext", and the gateway cannot tell an
+intentionally unset key from a `secretKeyRef` that silently resolved to nothing.
+
+The result is a gateway that starts cleanly and writes every tenant credential to the database in
+plaintext. With `optional` omitted (the default, and what you want), the pod fails to start and you
+find out in seconds instead of at the next audit.
+
+:::
+
+If you are writing the `Secret` as YAML rather than with `kubectl create`, use **`stringData`, not
+`data`**:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: synapse-registry-encryption
+  namespace: infrastructure
+stringData:
+  key: "<output of openssl rand -base64 32>"
+```
+
+`data` values must themselves be base64-encoded, so putting an already-base64 key there means
+base64-encoding it **twice**. The gateway then decodes one layer, finds 44-ish bytes of base64 text
+rather than 32 raw bytes, and refuses to start. `stringData` takes the value verbatim and lets
+Kubernetes do the one encoding. (A startup failure is the good outcome here — it is the same
+validation that catches a truncated paste.)
+
+#### Changing it later needs a pod restart
+
+The variable is read from the environment **twice, both times early**: once at boot to validate it
+(this is what stops the gateway on a malformed value, and what logs the cleartext warning when it is
+absent), and once more on first use, where the parsed key is cached for the rest of the process
+lifetime. Kubernetes also does not update `secretKeyRef` environment variables in a running
+container. So editing the `Secret` changes nothing until the pods restart — and a rollout is
+precisely when you find out whether the new value parses.
+
+Before you do that, read
+[Rotating the key destroys credentials](#credentials-at-rest) above. Rotation is not a routine
+operation here: a *different* key destroys the plaintext of every row written under the old one, and
+any write to a row whose headers cannot be decoded re-encodes the column from a substituted empty
+map and destroys the ciphertext too. Restoring the *same* key recovers everything; restoring a
+different one recovers nothing.
+
+#### Set it before the first write, not after
+
+There is **no backfill**. Only rows written after the key is set are encrypted, so a table that has
+already accepted registrations keeps its cleartext — tombstones included, which retain a real
+credential with no expiry and are never swept. In a deployment where the store and the key are
+introduced together, configure the key in the **same change** as
+`SYNAPSE_REGISTRY_BACKEND`, or earlier; "we will turn encryption on afterwards" leaves rows that
+nothing will rewrite.
 
 How the store and memory relate:
 
