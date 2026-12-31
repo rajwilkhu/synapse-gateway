@@ -89,7 +89,7 @@ error code `all_legs_failed`.
 
 A request can carry a `vertex` block together with the `jev` block. It has no effect on
 Jev, but if the request falls back and the `vertex` block has native features, the native
-Vertex lane serves it from the route's `vertex` legs. See [Native Vertex features](native-vertex.md).
+Gemini lane serves it from the route's `vertex` legs. See [Native Gemini features](native-vertex.md).
 
 ## Hybrid extraction
 
@@ -130,8 +130,8 @@ candidates that pass. Add an `extract` spec to the `jev` block:
 
 Synapse asks Jev the questions, then runs one extraction per surviving candidate on the
 route's non-`typesafe` legs, with the prompt as a system message. The schema is sent as
-`response_format` on the standard lane, or as `vertex.response_schema` on the native Vertex
-lane when the request has native Vertex features. The route needs at least one chat leg.
+`response_format` on the standard lane, or as `vertex.response_schema` on the native Gemini
+lane when the request has native Gemini features. The route needs at least one chat leg.
 
 The response adds a `jev` block beside the usual fields:
 
@@ -162,7 +162,7 @@ The response adds a `jev` block beside the usual fields:
   either way.
 
 Synapse returns `400` when the request has `stream: true`, the route has no chat legs, the
-request has native Vertex features but the route has no `vertex` leg, `floor` is out of
+request has native Gemini features but the route has no `vertex` leg, `floor` is out of
 range, `prompt` lacks `{{text}}`, `response_schema` is not an object, or a candidate's
 `question` is missing or not a `noul` question.
 

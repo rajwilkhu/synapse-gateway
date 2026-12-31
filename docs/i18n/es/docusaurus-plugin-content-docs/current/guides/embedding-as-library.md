@@ -130,7 +130,7 @@ Lo que conviene saber sobre cada pieza:
   actual. `NoopLedger` descarta el uso; pasa un almacén como
   `synapse::ledger::sqlite::SqliteLedger` (feature `ledger-sqlite`) o un `FanoutLedger` de
   varios almacenes para conservarlo. El segundo argumento es el tamaño de la cola.
-- **`vertex_native`** activa el carril Vertex nativo. El último argumento de
+- **`vertex_native`** activa el carril Gemini nativo. El último argumento de
   `VertexNativeProvider::new` sustituye el host de la API, para pruebas; `None` lo deriva de la
   región de cada tramo.
 
@@ -245,7 +245,7 @@ builder solo tiene si las añades:
 
 | Parte | Por defecto | Cómo añadirla |
 |---|---|---|
-| Carril Vertex nativo | Desactivado: las peticiones nativas fallan con `400`. | `.vertex_native(Some(VertexNativeProvider::new(...)))` |
+| Carril Gemini nativo | Desactivado: las peticiones nativas fallan con `400`. | `.vertex_native(Some(VertexNativeProvider::new(...)))` |
 | Carril Jev y router Jev | Desactivados: las peticiones del carril Jev fallan con `400`, y las rutas `jev` omiten la decisión y empiezan en `default_tier`, informando de `jev_unavailable`. | `.jev_native(Some(JevNativeProvider::new(api_key, None, timeout)))` |
 | Guardrails | Desactivados. | `.guard(GuardEngine::from_config(&GuardrailsConfig::from_toml_str(..)?)?)` |
 | Métricas | No se registran en ningún sitio. | `.metrics(Arc::new(GatewayMetrics::new(&meter)))` con un meter de tu `MeterProvider` de OpenTelemetry |

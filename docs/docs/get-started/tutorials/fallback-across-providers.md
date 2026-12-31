@@ -65,7 +65,7 @@ curl -s http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-This time the response comes back with `"model": "gpt-4o-mini"`. Vertex AI rejected the
+This time the response comes back with `"model": "gpt-4o-mini"`. Gemini rejected the
 first leg, so Synapse moved on to the next leg in the route and returned OpenAI's answer.
 The client sent the same request and got one successful response; it never saw the failed
 attempt.
@@ -136,7 +136,7 @@ kinds of client is what has already been sent when a leg fails:
   `data: {"error": {"type": "upstream_error", ...}}` event followed by `data: [DONE]`.
 
 These rules apply to the standard lane, which served every request in this tutorial. A
-native Vertex request uses only the route's `vertex` legs, so on `chat` the OpenAI leg
+native Gemini request uses only the route's `vertex` legs, so on `chat` the OpenAI leg
 cannot rescue it. Between `vertex` legs, the native lane moves on only after a `5xx`, `429`
 or `408` response, a connection error or a timeout; see
 [Request flow](../../overview/architecture.md#request-flow).

@@ -1,12 +1,12 @@
 ---
 sidebar_position: 1
 title: Cache a video and get structured answers
-description: Create a Vertex AI context cache, query it through Synapse's native Vertex lane with a response schema, and see the requests in the cost ledger and metrics.
+description: Create a Gemini context cache, query it through Synapse's native Gemini lane with a response schema, and see the requests in the cost ledger and metrics.
 ---
 
-In this tutorial you cache a video in Vertex AI once, ask Gemini questions about it through
+In this tutorial you cache a video in Gemini once, ask Gemini questions about it through
 Synapse without sending the video again, and constrain the answers to a JSON schema. Both
-features only exist on Vertex AI, so Synapse serves these requests on its native Vertex
+features only exist on Gemini, so Synapse serves these requests on its native Gemini
 lane. At the end you look up the requests in the cost ledger and the metrics.
 
 ## Before you begin
@@ -14,19 +14,19 @@ lane. At the end you look up the requests in the cost ledger and the metrics.
 - Complete the [Quickstart](../quickstart.md) and keep the gateway running with its
   `gemini-flash` route. This tutorial runs from the same `synapse-quickstart` directory.
 - Install the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) and sign in
-  with an account that can use Vertex AI in your project (`gcloud auth login`).
+  with an account that can use Gemini in your project (`gcloud auth login`).
 
 The examples use the project `my-gcp-project`; replace it with yours.
 
 ## Create a context cache
 
-A context cache stores content, here a 98-second public sample video, in Vertex AI so
-later requests can refer to it by name instead of sending it again. Vertex AI bills cached
+A context cache stores content, here a 98-second public sample video, in Gemini so
+later requests can refer to it by name instead of sending it again. Gemini bills cached
 tokens at a discount and charges for storage until the cache expires. See Google's guide to
 [creating a context cache](https://cloud.google.com/vertex-ai/generative-ai/docs/context-cache/context-cache-create)
 for all the options.
 
-The cache must be for the same model and location as the route's Vertex leg. The
+The cache must be for the same model and location as the route's Gemini leg. The
 `gemini-flash` route uses `gemini-3.5-flash-lite` in the `us` multi-region, so create the
 cache there:
 
@@ -70,7 +70,7 @@ export CACHE="projects/123456789012/locations/us/cachedContents/1234567890123456
 ```
 
 :::note
-Vertex AI only caches content above a minimum number of tokens, which depends on the model.
+Gemini only caches content above a minimum number of tokens, which depends on the model.
 If you cache your own content and the create call fails, check the limits in Google's
 [context caching overview](https://cloud.google.com/vertex-ai/generative-ai/docs/context-cache/context-cache-overview).
 :::
@@ -94,12 +94,12 @@ EOF
 ```
 
 The response is a standard `chat.completion` whose message lists the animals. Because the
-request has a `vertex` block with `cached_content`, Synapse sends it to the native Vertex
-lane, which passes the name to Vertex AI as `cachedContent`. The standard lane would have
+request has a `vertex` block with `cached_content`, Synapse sends it to the native Gemini
+lane, which passes the name to Gemini as `cachedContent`. The standard lane would have
 to drop that field.
 
 If the cache does not exist, has expired, or was created for another model or location,
-Vertex AI rejects the request and Synapse returns `400` with Vertex's error message.
+Gemini rejects the request and Synapse returns `400` with Gemini's error message.
 
 ## Get a structured answer
 
@@ -130,7 +130,7 @@ EOF
 ```
 
 Synapse sends the schema as `generationConfig.responseSchema` with `responseMimeType` set to
-`application/json`, so Vertex AI constrains decoding to the schema. The message content is
+`application/json`, so Gemini constrains decoding to the schema. The message content is
 a JSON string you can parse directly:
 
 ```json
@@ -151,12 +151,12 @@ sqlite3 data/synapse.db \
 ```
 
 Both rows show route `gemini-flash`, lane `native` and model `gemini-3.5-flash-lite`,
-attributed to `my-team`. `input_tokens` is Vertex AI's `promptTokenCount`, which includes
+attributed to `my-team`. `input_tokens` is Gemini's `promptTokenCount`, which includes
 the cached video tokens, so it is much larger than your short prompt.
 
 :::warning
 Synapse prices every input token at the `input` price in `pricing.toml`, cached or not.
-Vertex AI bills cached tokens at a discount (90% on Gemini 2.5 and later) and charges
+Gemini bills cached tokens at a discount (90% on Gemini 2.5 and later) and charges
 separately for cache storage, so the ledger overstates the cost of cached requests.
 :::
 
@@ -186,7 +186,7 @@ curl -s -X DELETE \
 
 - [Route requests by difficulty with Jev](jev-tiers.md) to pick a model and reasoning
   effort per request.
-- Read about the [native Vertex lane](../../overview/architecture.md#native-vertex-lane),
+- Read about the [native Gemini lane](../../overview/architecture.md#native-vertex-lane),
   including `media_uris` and `thinking_config`.
-- Use every native Vertex feature, from structured output to tool calling, with the
-  [native Vertex guide](../../guides/native-vertex.md).
+- Use every native Gemini feature, from structured output to tool calling, with the
+  [native Gemini guide](../../guides/native-vertex.md).

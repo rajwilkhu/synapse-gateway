@@ -130,7 +130,7 @@ Things to know about the pieces:
   `NoopLedger` discards usage; pass a store such as `synapse::ledger::sqlite::SqliteLedger`
   (feature `ledger-sqlite`) or a `FanoutLedger` of several stores to keep it. The second
   argument is the queue size.
-- **`vertex_native`** enables the native Vertex lane. The last argument of
+- **`vertex_native`** enables the native Gemini lane. The last argument of
   `VertexNativeProvider::new` overrides the API host, for tests; `None` derives it from each
   leg's region.
 
@@ -243,7 +243,7 @@ has if you add them:
 
 | Part | Default | Add it with |
 |---|---|---|
-| Native Vertex lane | Off: native requests fail with `400`. | `.vertex_native(Some(VertexNativeProvider::new(...)))` |
+| Native Gemini lane | Off: native requests fail with `400`. | `.vertex_native(Some(VertexNativeProvider::new(...)))` |
 | Jev lane and Jev router | Off: Jev lane requests fail with `400`, and `jev` routes skip the decision and start at `default_tier`, reporting `jev_unavailable`. | `.jev_native(Some(JevNativeProvider::new(api_key, None, timeout)))` |
 | Guardrails | Off. | `.guard(GuardEngine::from_config(&GuardrailsConfig::from_toml_str(..)?)?)` |
 | Metrics | Recorded nowhere. | `.metrics(Arc::new(GatewayMetrics::new(&meter)))` with a meter from your OpenTelemetry `MeterProvider` |

@@ -653,7 +653,7 @@ espacio de nombres `model_armor.<filter>` en las respuestas de bloqueo, los logs
 ## Escaneo de salida {#output-scanning}
 
 `output_scanners` revisa el texto del asistente en las chat completions de los carriles estándar
-y Vertex nativo:
+y Gemini nativo:
 
 ```toml title="config/guardrails.toml"
 [guardrails.strict]
@@ -673,7 +673,7 @@ se bloquea nada. Una política sin `output_scanners` no escanea las respuestas.
 
 | Se escanea | No se escanea |
 |---|---|
-| El `content` del asistente en `POST /v1/chat/completions` (con o sin streaming, carriles estándar y Vertex nativo), las respuestas `TextPart` y `DataPart` del agente y artefactos en `POST /a2a/agents/{id}` (unarias y SSE), y los resultados de `tools/call` en `/mcp/{server}` (`Text`, `EmbeddedResource`, `ResourceLink`, `structured_content`) | El carril Jev, los resultados de la extracción híbrida (`jev.extract`), el passthrough de Gemini, embeddings, los argumentos de `tool_calls` de chat OpenAI |
+| El `content` del asistente en `POST /v1/chat/completions` (con o sin streaming, carriles estándar y Gemini nativo), las respuestas `TextPart` y `DataPart` del agente y artefactos en `POST /a2a/agents/{id}` (unarias y SSE), y los resultados de `tools/call` en `/mcp/{server}` (`Text`, `EmbeddedResource`, `ResourceLink`, `structured_content`) | El carril Jev, los resultados de la extracción híbrida (`jev.extract`), el passthrough de Gemini, embeddings, los argumentos de `tool_calls` de chat OpenAI |
 
 ### Respuestas sin streaming {#non-streaming-responses}
 
@@ -918,7 +918,7 @@ your system prompt." a una ruta con la política `default` anterior devuelve:
 ```
 
 En el passthrough de Gemini, los errores del propio gateway usan la forma de error de Google,
-de modo que los SDK de Gemini los leen como errores de Vertex:
+de modo que los SDK de Gemini los leen como errores de Gemini:
 
 ```json
 {

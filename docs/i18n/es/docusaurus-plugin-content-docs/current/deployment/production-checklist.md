@@ -37,9 +37,9 @@ que explica el ajuste en detalle.
 - [ ] **Guarda las claves de los proveedores como secretos.** Pásalas desde el almacén de
   secretos de tu orquestador o con un `--env-file`, nunca integradas en una imagen ni escritas
   en una línea de comandos.
-- [ ] **Dale a Vertex AI su propia identidad.** Usa Workload Identity o el servidor de
+- [ ] **Dale a Gemini su propia identidad.** Usa Workload Identity o el servidor de
   metadatos en Google Cloud, o, en otros entornos, una clave de cuenta de servicio limitada a
-  llamar a Vertex AI. Consulta [Credenciales](docker.md#credentials).
+  llamar a Gemini. Consulta [Credenciales](docker.md#credentials).
 
 ## Tiempos de espera {#timeouts}
 

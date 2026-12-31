@@ -11,7 +11,7 @@
 one binary between your agents and the things they call — models, tools, and the identity
 that travels with each request:
 
-- an **OpenAI-compatible LLM gateway** with native Vertex AI and Jev routing lanes, so
+- an **OpenAI-compatible LLM gateway** with native Gemini and Jev routing lanes, so
   provider-specific features survive the trip;
 - an **MCP gateway and multi-tenant registry** — route tool calls to registered servers, and
   let each tenant register its own, scoped per fleet, tenant and workspace;
@@ -31,7 +31,7 @@ that travels with each request:
 
 | Crate | Description |
 |-------|-------------|
-| [`synapse-gateway`](crates/synapse-gateway) | OpenAI-compatible LLM gateway: fallback chains across providers, a native Vertex AI lane, Jev routing, streaming, tool calling, per-tenant cost ledger, input guardrails. |
+| [`synapse-gateway`](crates/synapse-gateway) | OpenAI-compatible LLM gateway: fallback chains across providers, a native Gemini lane, Jev routing, streaming, tool calling, per-tenant cost ledger, input guardrails. |
 | [`synapse-proxy`](crates/synapse-proxy) | Config-driven reverse-proxy sidecar: path-prefix routing, context injection, request/response transforms, streaming passthrough. |
 | [`synapse-a2a`](crates/synapse-a2a) | In-memory agent-to-agent (A2A) registry with admin registration and public discovery, served by the gateway. |
 | [`synapse-mcp`](crates/synapse-mcp) | On-demand MCP gateway library: per-server routing over Streamable HTTP with tenant identity injected from a shared context store. |
@@ -60,7 +60,7 @@ legs = [
 scanners = ["prompt_injection", "secrets"]
 ```
 
-Start the gateway with a Google Cloud service-account key (`sa.json`) that can call Vertex AI,
+Start the gateway with a Google Cloud service-account key (`sa.json`) that can call Gemini,
 then send it a standard OpenAI request:
 
 ```bash
@@ -79,7 +79,7 @@ curl -s http://localhost:8080/v1/chat/completions \
 ```
 
 The [quickstart](https://synapse-gateway.readthedocs.io/en/latest/docs/get-started/quickstart/)
-walks through streaming, fallback to OpenAI, native Vertex requests and the cost ledger.
+walks through streaming, fallback to OpenAI, native Gemini requests and the cost ledger.
 
 ## Documentation
 

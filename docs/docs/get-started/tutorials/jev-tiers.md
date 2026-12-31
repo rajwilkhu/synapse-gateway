@@ -206,7 +206,7 @@ sqlite3 data/synapse.db \
 
 For each Jev-routed request there are two rows with the same `request_id`: the decision,
 with provider `typesafe`, model `jev-latest` and lane `jev`, and the chat completion, with
-the serving tier's Vertex model and lane `standard`. The `static-override` request has only
+the serving tier's Gemini model and lane `standard`. The `static-override` request has only
 the chat row, because Jev was not called.
 
 ## See the decisions in the metrics

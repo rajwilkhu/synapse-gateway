@@ -40,7 +40,7 @@ nombre de la tabla cuando contenga caracteres distintos de letras, dígitos, `-`
 |---|---|---|
 | `provider` | Sí | `vertex`, `openai`, `qwen`, `oai_compat` o `typesafe`. Consulta [Proveedores](providers.md). |
 | `model` | Sí | El nombre del modelo en el proveedor, enviado tal cual. También es la parte de modelo de la clave `provider:model` en `pricing.toml`. |
-| `region` | No | Ubicación de Vertex para este tramo en el carril Vertex nativo, como `global`, `us` o `us-central1`. Se ignora en los demás carriles. |
+| `region` | No | Ubicación de Gemini para este tramo en el carril Gemini nativo, como `global`, `us` o `us-central1`. Se ignora en los demás carriles. |
 
 ## Fallback {#fallback}
 
@@ -50,7 +50,7 @@ cliente nunca ve los intentos fallidos. Lo que cuenta como fallo depende del car
 - En el **carril estándar**, cualquier fallo pasa al siguiente tramo: una respuesta de error,
   que no llegue el primer fragmento dentro de `SYNAPSE_REQUEST_TIMEOUT_SECS`, o un stream que
   se detiene o se corta.
-- En el **carril Vertex nativo**, solo participan los tramos `vertex` de la ruta, y solo una
+- En el **carril Gemini nativo**, solo participan los tramos `vertex` de la ruta, y solo una
   respuesta `5xx`, `429` o `408`, un error de conexión o un tiempo de espera agotado hacen
   avanzar la cadena. Cualquier otro `4xx` la detiene.
 - Una respuesta en **streaming** solo puede hacer fallback hasta que su primer fragmento llega
@@ -64,13 +64,13 @@ una cadena.
 
 ## Regiones {#regions}
 
-La `region` de un tramo solo se aplica en el carril Vertex nativo. Un tramo Vertex nativo sin
+La `region` de un tramo solo se aplica en el carril Gemini nativo. Un tramo Gemini nativo sin
 `region` usa `VERTEX_LOCATION` (por defecto `global`). Úsala para fijar un modelo a la
 ubicación que lo sirve, por ejemplo `global` para los modelos preview de Gemini, sin cambiar el
-valor por defecto de todo el proceso. Las llamadas a Vertex del carril estándar siempre usan el
+valor por defecto de todo el proceso. Las llamadas a Gemini del carril estándar siempre usan el
 endpoint `global`.
 
-Una caché de contexto de Vertex debe estar en la misma ubicación que el tramo que la usa.
+Una caché de contexto de Gemini debe estar en la misma ubicación que el tramo que la usa.
 
 ## Rutas Jev {#jev-routes}
 
@@ -131,7 +131,7 @@ difícil.
 ### Esfuerzo {#effort}
 
 En el carril estándar, Synapse pasa el esfuerzo de un nivel al crate `genai` como su opción
-`ReasoningEffort`, y genai lo traduce para cada proveedor. En el carril Vertex nativo, Synapse
+`ReasoningEffort`, y genai lo traduce para cada proveedor. En el carril Gemini nativo, Synapse
 establece `thinkingBudget` por sí mismo:
 
 | Esfuerzo | `openai`, `qwen`, `oai_compat`: `reasoning_effort` | `vertex`, carril estándar, Gemini 3: `thinkingLevel` | `vertex`, carril nativo: `thinkingBudget` |
@@ -144,14 +144,14 @@ establece `thinkingBudget` por sí mismo:
 | `xhigh` | `xhigh` | `HIGH` | 16384 |
 | `max` | `xhigh` | `HIGH` | 24576 |
 
-En el carril estándar, los modelos de Vertex cuyo nombre no contiene `gemini-3` reciben en su
+En el carril estándar, los modelos de Gemini cuyo nombre no contiene `gemini-3` reciben en su
 lugar un `thinkingBudget` de genai: 1000 tokens para `minimal` y `low`, 8000 para `medium`, y
 24000 para `high`, `xhigh` y `max`.
 
 Con `none`, se aplica el valor por defecto del modelo; en algunos modelos Gemini ese valor por
 defecto es el razonamiento dinámico, que puede costar más que `minimal`. El esfuerzo del propio
 cliente siempre gana en su carril: `reasoning_effort` en el carril estándar, traducido de la
-misma forma, y `vertex.thinking_config` en el carril Vertex nativo.
+misma forma, y `vertex.thinking_config` en el carril Gemini nativo.
 
 La [guía del router Jev](../guides/jev-router.md#effort) explica cómo elegir un esfuerzo para
 cada nivel.
@@ -159,7 +159,7 @@ cada nivel.
 ### Fallback entre niveles {#tier-fallback}
 
 Primero se ejecutan los tramos del nivel elegido, luego los de cada nivel más difícil y después
-los de cada nivel más fácil. Una petición con funcionalidades de Vertex nativo solo usa tramos
+los de cada nivel más fácil. Una petición con funcionalidades de Gemini nativo solo usa tramos
 `vertex`; si el nivel elegido no tiene ninguno, la sirve el nivel más cercano que sí los tenga,
 empezando por los más difíciles. Los clientes pueden enviar `"routing_strategy": "static"` para
 omitir la decisión y empezar en `default_tier`.
@@ -271,6 +271,6 @@ La política nombrada debe estar definida en `guardrails.toml`; con el valor por
 ## Passthrough de Gemini por alias {#gemini-passthrough-by-alias}
 
 Un cliente del SDK de Gemini puede nombrar un alias de ruta como su modelo. El gateway recorre
-los tramos `vertex` iniciales de esa ruta, envía a Vertex el modelo propio de cada tramo y
+los tramos `vertex` iniciales de esa ruta, envía a Gemini el modelo propio de cada tramo y
 escanea con la política de la ruta. Las rutas con `strategy = "jev"` no están disponibles en el
 passthrough. Un alias cuya ruta no tiene tramos `vertex` iniciales recibe `400`.

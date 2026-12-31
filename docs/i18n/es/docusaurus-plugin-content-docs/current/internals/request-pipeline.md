@@ -22,10 +22,10 @@ route_planner.rs     busca el alias → routing_strategy → guardrails → tram
   │
 gateway.rs           comprobaciones del bloque jev y de la especificación extract, rama híbrida
   │
-routing/classify.rs  carril estándar, Vertex nativo o Jev
+routing/classify.rs  carril estándar, Gemini nativo o Jev
   │
   ├── routing/executor.rs   carril estándar: recorre los tramos a través de genai
-  ├── vertex_native.rs      carril Vertex nativo: recorre los tramos vertex
+  ├── vertex_native.rs      carril Gemini nativo: recorre los tramos vertex
   └── jev_native.rs         carril Jev: recorre los tramos typesafe y luego recurre a los de chat
   │
 server.rs            genera JSON o server-sent events, añade los encabezados de enrutamiento
@@ -90,7 +90,7 @@ convierte la petición en un `RoutePlan`, una lista ordenada de tramos, en `plan
 4. **Elige los tramos.** Una ruta estática usa sus tramos en orden. Una ruta
    `strategy = "jev"` pasa por `plan_tiered`:
    - una petición con un bloque `jev` falla con `400`;
-   - en una petición Vertex nativa, solo se conservan los tramos `vertex`, y se omiten los
+   - en una petición Gemini nativa, solo se conservan los tramos `vertex`, y se omiten los
      niveles que se quedan sin tramos;
    - `decide` llama a Jev con el `timeout_ms` de la ruta, u omite la llamada con
      `"routing_strategy": "static"`. Una decisión interpretada escribe su propia fila en el
@@ -123,7 +123,7 @@ De vuelta en `gateway.rs`:
 [`routing/classify.rs`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/src/routing/classify.rs)
 elige el carril solo a partir del cuerpo: un bloque `jev` con preguntas significa el carril Jev;
 un bloque `vertex` con `cached_content`, `response_schema`, `thinking_config` o una URI de medios
-`gs://` significa el carril Vertex nativo; cualquier otra cosa, el carril estándar. Consulta
+`gs://` significa el carril Gemini nativo; cualquier otra cosa, el carril estándar. Consulta
 [Detección de carril](../overview/architecture.md#lane-detection).
 
 ## 6. Ejecución {#6-execution}
@@ -150,11 +150,11 @@ se descartan.
 - Ambos devuelven `502 all_legs_failed` con el fallo de cada tramo cuando se agota la cadena, o
   `503 all_circuits_open` cuando el circuit breaker de todos los tramos está abierto.
 
-**Carril Vertex nativo.** `Gateway::native_committed` recorre los tramos `vertex` de la cadena,
+**Carril Gemini nativo.** `Gateway::native_committed` recorre los tramos `vertex` de la cadena,
 convierte el esfuerzo de cada tramo en un presupuesto de razonamiento con `with_leg_thinking` y
 llama a `stream_generate` en
 [`vertex_native.rs`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/src/vertex_native.rs),
-que traduce la petición al formato de Vertex y llama a la región del tramo. Un `5xx`, un `429`,
+que traduce la petición al formato de Gemini y llama a la región del tramo. Un `5xx`, un `429`,
 un `408` o un error de conexión pasa al siguiente tramo; cualquier otro `4xx` detiene la cadena.
 En una petición con búfer, `collect_committed` vacía el stream fijado en una única
 respuesta completa. Las credenciales de Google vienen de
@@ -163,7 +163,7 @@ respuesta completa. Las credenciales de Google vienen de
 **Carril Jev.** `Gateway::jev_attempt` envía las preguntas a cada tramo `typesafe` a través de
 [`jev_native.rs`](https://github.com/sustentabilitas/synapse-gateway/blob/main/crates/synapse-gateway/src/jev_native.rs).
 Cuando todos los tramos fallan con un error reintentable, los tramos restantes responden como un
-chat completion en el carril Vertex nativo o en el estándar.
+chat completion en el carril Gemini nativo o en el estándar.
 
 El tiempo de espera HTTP de los proveedores, `SYNAPSE_REQUEST_TIMEOUT_SECS`, se fija en el
 cliente de cada proveedor cuando se construye el gateway en

@@ -34,7 +34,7 @@ The gateway has no API keys, no inbound authentication and no rate limiting. Any
 reach the listener can:
 
 - call any route, and spend your provider quota and money;
-- call the [Gemini passthrough](../guides/native-vertex.md#gemini-sdk-clients) with any Vertex
+- call the [Gemini passthrough](../guides/native-vertex.md#gemini-sdk-clients) with any Gemini
   AI model name, including models that no route lists. A model the route table doesn't know is
   forwarded as-is, with the gateway's Google credentials;
 - call the Jev passthrough, `POST /typesafe/v1/systemone`, when `TYPESAFE_API_KEY` is set;
@@ -87,10 +87,10 @@ file that `GOOGLE_APPLICATION_CREDENTIALS` points to.
 
 - Inject them from a secret store, not from files baked into an image or committed to a
   repository.
-- Prefer a workload identity for Vertex AI over a service-account key file: Application Default
+- Prefer a workload identity for Gemini over a service-account key file: Application Default
   Credentials picks it up with no key to leak.
 - Give each credential only the access the gateway needs. The Gemini passthrough can reach any
-  Vertex AI model the Google identity may call, so the identity's permissions are the real
+  Gemini model the Google identity may call, so the identity's permissions are the real
   limit on what callers can use.
 - The ledger DSNs contain database passwords. Keep them in the secret store as well.
 
@@ -128,5 +128,5 @@ pattern-matching first line of defence, not a complete filter:
 
 Request bodies are parsed as JSON, with axum's default limit of 2 MB. Larger bodies are
 rejected before they reach a provider. The limit isn't configurable, so send large media to
-Vertex AI by reference (for example with `vertex.media_uris` on the native lane) rather than
+Gemini by reference (for example with `vertex.media_uris` on the native lane) rather than
 inline.

@@ -10,9 +10,9 @@ para separarlos: véase [El camino de una petición MCP](#the-mcp-request-path) 
 [Registración MCP](../synapse-family/mcp/registration.md) para el detalle.
 
 Synapse acepta peticiones de chat completion compatibles con OpenAI y sirve cada una a
-través de uno de tres carriles de backend: el carril **estándar**, el carril **Vertex
+través de uno de tres carriles de backend: el carril **estándar**, el carril **Gemini
 nativo** o el carril **Jev**. Solo el cuerpo de la petición decide el carril, así que un
-cliente activa las funcionalidades exclusivas de Vertex o las decisiones de Jev añadiendo
+cliente activa las funcionalidades exclusivas de Gemini o las decisiones de Jev añadiendo
 un bloque de extensión, sin un endpoint aparte.
 
 ## Flujo de una petición {#request-flow}
@@ -33,8 +33,8 @@ route planning             static route: its legs
   │                        strategy = "jev": the Jev router scores difficulty + reasoning
   ▼
 lane detection
-  ├─► standard lane        (genai: OpenAI, Qwen, oai_compat, Vertex; per-leg retries & breaker)
-  ├─► native Vertex lane   (Vertex REST: :streamGenerateContent)
+  ├─► standard lane        (genai: OpenAI, Qwen, oai_compat, Gemini; per-leg retries & breaker)
+  ├─► native Gemini lane   (Gemini REST: :streamGenerateContent)
   └─► Jev lane             (TypeSafe System One questions or `jev.extract` hybrid extraction)
   │
   ▼
@@ -53,7 +53,7 @@ response to the client (JSON or server-sent events)
 Cada alias de ruta en `routes.toml` corresponde a una lista ordenada de tramos (proveedor
 más modelo). Synapse prueba los tramos en orden hasta que uno tiene éxito. En el carril
 estándar, cualquier fallo pasa al siguiente tramo: una respuesta de error, un tiempo de
-espera agotado antes del primer fragmento o un stream interrumpido. En el carril Vertex
+espera agotado antes del primer fragmento o un stream interrumpido. En el carril Gemini
 nativo, solo una respuesta `5xx`, `429` o `408`, un error de conexión o un tiempo de espera
 agotado hacen pasar al siguiente; cualquier otro `4xx` detiene la cadena. Una respuesta en
 streaming solo puede hacer fallback hasta que su primer fragmento llega al cliente.
@@ -73,15 +73,15 @@ Las peticiones sin activadores de carril usan el carril estándar, que llama a l
 proveedores a través del crate [`genai`](https://crates.io/crates/genai). Cualquier
 proveedor con una API compatible con OpenAI puede aparecer en la cadena: OpenAI, Qwen
 (DashScope) y vLLM, Ollama o TGI autoalojados a través del proveedor `oai_compat`. Los
-tramos de Vertex también funcionan aquí, sin las funcionalidades exclusivas del carril
+tramos de Gemini también funcionan aquí, sin las funcionalidades exclusivas del carril
 nativo. Consulta [Proveedores](../configuration/providers.md).
 
-### Carril Vertex nativo {#native-vertex-lane}
+### Carril Gemini nativo {#native-vertex-lane}
 
-Las peticiones que usan funcionalidades exclusivas de Vertex van al carril Vertex nativo,
-que llama directamente al endpoint REST `:streamGenerateContent` de Vertex AI, tanto para
+Las peticiones que usan funcionalidades exclusivas de Gemini van al carril Gemini nativo,
+que llama directamente al endpoint REST `:streamGenerateContent` de Gemini, tanto para
 clientes con streaming como sin él; para un cliente sin streaming, Synapse consolida el
-stream en una única respuesta. El formato de mensajes de OpenAI se traduce al de Vertex, y
+stream en una única respuesta. El formato de mensajes de OpenAI se traduce al de Gemini, y
 se conservan estos campos del bloque `vertex` de la petición:
 
 - **`cached_content`**: el nombre de un recurso `cachedContents`, para la caché de
@@ -96,7 +96,7 @@ Solo participan los tramos `vertex` de la ruta; los demás proveedores no pueden
 estas funcionalidades. Si la ruta no tiene ningún tramo `vertex`, Synapse devuelve
 `400 Bad Request` con el código de error `native_feature_unsupported` en lugar de descartar
 las funcionalidades en silencio. Consulta la
-[guía de Vertex nativo](../guides/native-vertex.md).
+[guía de Gemini nativo](../guides/native-vertex.md).
 
 ### Carril Jev {#jev-lane}
 
@@ -115,13 +115,13 @@ Synapse examina el cuerpo de la petición en este orden:
 
 1. Un bloque `jev` con un mapa `questions` no vacío selecciona el carril **Jev**. Un bloque
    `vertex` en la misma petición se sigue aplicando si la cadena hace fallback a un tramo
-   Vertex nativo.
+   Gemini nativo.
 2. Un bloque `vertex` con cualquiera de `cached_content`, `response_schema`,
    `thinking_config` o una entrada de `media_uris` que empiece por `gs://` selecciona el
-   carril **Vertex nativo**.
+   carril **Gemini nativo**.
 3. Todo lo demás usa el carril **estándar**.
 
-Por ejemplo, esta petición usa el carril Vertex nativo:
+Por ejemplo, esta petición usa el carril Gemini nativo:
 
 ```json
 {
@@ -137,7 +137,7 @@ Por ejemplo, esta petición usa el carril Vertex nativo:
 
 La detección de carril y la estrategia de enrutamiento son independientes. En una ruta
 `strategy = "jev"`, el router Jev elige de qué nivel salen los tramos de la cadena, y el
-carril sigue dependiendo del cuerpo de la petición: una petición Vertex nativa la sirve el
+carril sigue dependiendo del cuerpo de la petición: una petición Gemini nativa la sirve el
 nivel más cercano que tenga un tramo `vertex`. Consulta la
 [guía del router Jev](../guides/jev-router.md).
 

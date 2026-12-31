@@ -646,7 +646,7 @@ Model Armor evaluates `sanitizationResult.filterResults` and reports matched cat
 ## Output scanning
 
 `output_scanners` screens the assistant reply text of `POST /v1/chat/completions` on both the
-standard and native Vertex lanes:
+standard and native Gemini lanes:
 
 ```toml title="config/guardrails.toml"
 [guardrails.strict]
@@ -667,7 +667,7 @@ reply.
 
 | Scanned | Not scanned |
 |---|---|
-| `POST /v1/chat/completions` assistant `content` (buffered and streaming, standard and native Vertex lanes), `POST /a2a/agents/{id}` agent/artifact `TextPart` & `DataPart` replies (unary and SSE), and `/mcp/{server}` `tools/call` results (`Text`, `EmbeddedResource`, `ResourceLink`, `structured_content`) | The Jev lane, hybrid extraction (`jev.extract`) results, the Gemini passthrough, embeddings, OpenAI chat `tool_calls` arguments |
+| `POST /v1/chat/completions` assistant `content` (buffered and streaming, standard and native Gemini lanes), `POST /a2a/agents/{id}` agent/artifact `TextPart` & `DataPart` replies (unary and SSE), and `/mcp/{server}` `tools/call` results (`Text`, `EmbeddedResource`, `ResourceLink`, `structured_content`) | The Jev lane, hybrid extraction (`jev.extract`) results, the Gemini passthrough, embeddings, OpenAI chat `tool_calls` arguments |
 
 ### Non-streaming responses
 
@@ -938,7 +938,7 @@ system prompt." to a route under the `default` policy above returns:
 ```
 
 On the Gemini passthrough, the gateway's own errors use Google's error shape, so Gemini SDKs
-read them like Vertex errors:
+read them like Gemini errors:
 
 ```json
 {

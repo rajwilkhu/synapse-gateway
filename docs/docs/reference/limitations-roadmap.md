@@ -16,26 +16,26 @@ without an error:
   other field not listed in [`POST /v1/chat/completions`](./http-api.md#post-v1chatcompletions)
   are dropped. A response can therefore be longer than the `max_tokens` you sent. See
   [Tool calling](../guides/streaming-and-tools.md#tool-calling) for `tool_choice`.
-- On the **native Vertex lane**, only `temperature`, `max_tokens`, `tools`, `tool_choice` and
+- On the **native Gemini lane**, only `temperature`, `max_tokens`, `tools`, `tool_choice` and
   the `vertex` block are forwarded. `response_format` is ignored (use
   `vertex.response_schema`), and `system` messages are sent as user turns. See
   [Other request fields](../guides/native-vertex.md#other-request-fields).
 - Streamed chunks carry no `usage`. Token counts go to the ledger and the metrics instead.
 - Chat request bodies are limited to 2 MB (`POST /a2a/agents/{id}` and `/mcp/{server}` allow up
-  to 16 MiB). Send large media to Vertex AI by Cloud Storage URI.
+  to 16 MiB). Send large media to Gemini by Cloud Storage URI.
 
 ## Resilience {#resilience}
 
 - **Retries and circuit breakers are standard-lane only.** Each `(provider, model)` leg on the
   standard lane has its own retry policy and circuit breaker, and records
-  `synapse_resilience_*` metrics and `synapse::resilience` logs. On the native Vertex, Jev and
+  `synapse_resilience_*` metrics and `synapse::resilience` logs. On the native Gemini, Jev and
   embedding lanes, each leg gets one attempt per request with no circuit breaker, and the next
   leg in the chain provides failover. See
   [Fallback chains](../guides/fallback-chains.md#the-order-of-legs).
 
 ## Timeouts {#timeouts}
 
-- **The native Vertex lane has no first-chunk or idle timeout.** Only
+- **The native Gemini lane has no first-chunk or idle timeout.** Only
   `SYNAPSE_REQUEST_TIMEOUT_SECS` bounds a call, and it covers the whole response, so a slow
   first token waits the full timeout before the next `vertex` leg is tried. See
   [Timeouts](../guides/native-vertex.md#timeouts).
@@ -61,7 +61,7 @@ without an error:
 ## Cost ledger accuracy {#cost-ledger-accuracy}
 
 The ledger's costs are estimates built from provider token counts and your `pricing.toml`.
-Cached native Vertex input is priced at the full rate, native Vertex thinking tokens are not
+Cached native Gemini input is priced at the full rate, native Gemini thinking tokens are not
 counted, failed attempts and abandoned streams record no tokens, unpriced chat models cost 0,
 and rows can be dropped when the queue is full. [Accuracy](../guides/cost-ledger.md#accuracy)
 explains each gap.

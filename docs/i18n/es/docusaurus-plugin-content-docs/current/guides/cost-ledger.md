@@ -17,7 +17,7 @@ como una factura exacta: lee [Precisión](#accuracy) antes de facturar a cliente
 | Evento | `lane` | `provider` y `model` |
 |---|---|---|
 | Un chat completion servido en el carril estándar | `standard` | El tramo que lo sirvió. |
-| Un chat completion servido en el carril Vertex nativo | `native` | El tramo `vertex` que lo sirvió. |
+| Un chat completion servido en el carril Gemini nativo | `native` | El tramo `vertex` que lo sirvió. |
 | Una respuesta del carril Jev, o la respuesta de Jev de una extracción híbrida | `jev` | `typesafe` y la build de Jev. |
 | Una decisión del router Jev | `jev` | `typesafe` y `jev_router.model`. |
 | Cada extracción híbrida | `standard` o `native` | El tramo que la sirvió. |
@@ -140,13 +140,13 @@ mensajes de Pub/Sub usan `requestId` como clave de ordenación.
 El registro solo es tan preciso como los recuentos de tokens y los precios en que se basa.
 Carencias conocidas:
 
-- **La entrada en caché en el carril Vertex nativo se valora a precio completo.**
-  `input_tokens` es el `promptTokenCount` de Vertex AI, que incluye los tokens leídos de una
-  caché de contexto, y Synapse los valora todos al precio `input`. Vertex AI factura los tokens
+- **La entrada en caché en el carril Gemini nativo se valora a precio completo.**
+  `input_tokens` es el `promptTokenCount` de Gemini, que incluye los tokens leídos de una
+  caché de contexto, y Synapse los valora todos al precio `input`. Gemini factura los tokens
   en caché con descuento y cobra aparte el almacenamiento de la caché, así que las peticiones
   con caché aparecen sobrestimadas.
-- **Los tokens de razonamiento en el carril Vertex nativo no se cuentan.** `output_tokens` es
-  el `candidatesTokenCount` de Vertex AI, que excluye los tokens de razonamiento, y Vertex AI
+- **Los tokens de razonamiento en el carril Gemini nativo no se cuentan.** `output_tokens` es
+  el `candidatesTokenCount` de Gemini, que excluye los tokens de razonamiento, y Gemini
   factura el razonamiento como salida. Las peticiones que razonan aparecen subestimadas. En
   el carril estándar, los tokens de razonamiento de Gemini sí se incluyen en `output_tokens`.
 - **Los intentos fallidos no se registran.** No aparecen los tokens que un proveedor consumió
