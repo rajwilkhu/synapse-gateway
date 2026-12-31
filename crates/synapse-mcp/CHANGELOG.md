@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.0.0
+
 - **Added — `RegisteredUpstream.read_only`, carried through every mapping between the store and
   in-memory resolution (`registry`)**: forward through `entry_from`, back through
   `registration_at_scope`, into `deregister_scoped`'s tombstone, and stamped `false` by
