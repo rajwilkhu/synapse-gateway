@@ -20,17 +20,17 @@ its name, the **alias**, as the `model` field of a chat completion request, and
 One provider and model in a route, for example
 `{ provider = "vertex", model = "gemini-3.5-flash-lite", region = "us" }`. The provider
 is one of `vertex`, `openai`, `qwen`, `oai_compat` or `typesafe`. The optional `region` pins
-the leg to a Vertex location on the native Vertex lane. See
+the leg to a Gemini location on the native Gemini lane. See
 [Leg keys](../configuration/routes.md#leg-keys), [Regions](../configuration/routes.md#regions)
 and [Providers](../configuration/providers.md).
 
 ## Lane
 
 The backend path that serves a request: **standard** (OpenAI-compatible providers through
-the `genai` crate), **native Vertex** (the Vertex REST API) or **Jev** (TypeSafe System One).
+the `genai` crate), **native Gemini** (the Gemini REST API) or **Jev** (TypeSafe System One).
 The request body selects the lane. See [Lanes](architecture.md#lanes) and
 [Lane detection](architecture.md#lane-detection), and the
-[native Vertex](../guides/native-vertex.md) and [Jev lane](../guides/jev-lane.md) guides.
+[native Gemini](../guides/native-vertex.md) and [Jev lane](../guides/jev-lane.md) guides.
 
 ## Strategy
 

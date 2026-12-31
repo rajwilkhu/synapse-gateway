@@ -37,7 +37,7 @@ que pueda alcanzar el listener puede:
 
 - llamar a cualquier ruta, y gastar tu cuota y tu dinero con los proveedores;
 - llamar al [passthrough de Gemini](../guides/native-vertex.md#gemini-sdk-clients) con cualquier
-  nombre de modelo de Vertex AI, incluidos modelos que ninguna ruta lista. Un modelo que la tabla
+  nombre de modelo de Gemini, incluidos modelos que ninguna ruta lista. Un modelo que la tabla
   de rutas no conoce se reenvía tal cual, con las credenciales de Google del gateway;
 - llamar al passthrough de Jev, `POST /typesafe/v1/systemone`, cuando `TYPESAFE_API_KEY` está
   definida;
@@ -91,10 +91,10 @@ cuenta de servicio al que apunta `GOOGLE_APPLICATION_CREDENTIALS`.
 
 - Inyéctalas desde un almacén de secretos, no desde archivos incluidos en una imagen o
   subidos a un repositorio.
-- Para Vertex AI, prefiere una workload identity a un archivo de clave de cuenta de servicio:
+- Para Gemini, prefiere una workload identity a un archivo de clave de cuenta de servicio:
   Application Default Credentials la detecta sin ninguna clave que se pueda filtrar.
 - Da a cada credencial solo el acceso que necesita el gateway. El passthrough de Gemini puede
-  llegar a cualquier modelo de Vertex AI que la identidad de Google pueda llamar, así que los
+  llegar a cualquier modelo de Gemini que la identidad de Google pueda llamar, así que los
   permisos de esa identidad son el límite real de lo que pueden usar los clientes.
 - Los DSN del registro de costes contienen contraseñas de bases de datos. Guárdalos también en
   el almacén de secretos.
@@ -136,5 +136,5 @@ línea de defensa basada en patrones, no un filtro completo:
 
 Los cuerpos de las peticiones se analizan como JSON, con el límite por defecto de axum de 2 MB.
 Los cuerpos más grandes se rechazan antes de llegar a un proveedor. El límite no es
-configurable, así que envía los medios grandes a Vertex AI por referencia (por ejemplo, con
+configurable, así que envía los medios grandes a Gemini por referencia (por ejemplo, con
 `vertex.media_uris` en el carril nativo) en lugar de incrustarlos.

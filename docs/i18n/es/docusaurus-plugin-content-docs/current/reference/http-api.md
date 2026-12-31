@@ -30,9 +30,9 @@ de gasto en USD se controlan con
 | `GET` | `/v1/models` | Lista los alias de las rutas de chat. |
 | `POST` | `/v1/chat/completions` | Chat completions compatibles con OpenAI, con o sin streaming. |
 | `POST` | `/v1/embeddings` | Embeddings compatibles con OpenAI. |
-| `POST` | `/v1beta/models/{model}:{action}` | Passthrough nativo de Gemini a Vertex AI. |
-| `POST` | `/v1/models/{model}:{action}` | Passthrough nativo de Gemini a Vertex AI. |
-| `POST` | `/google/models/{model}:{action}` | Passthrough nativo de Gemini a Vertex AI. |
+| `POST` | `/v1beta/models/{model}:{action}` | Passthrough nativo de Gemini a Gemini. |
+| `POST` | `/v1/models/{model}:{action}` | Passthrough nativo de Gemini a Gemini. |
+| `POST` | `/google/models/{model}:{action}` | Passthrough nativo de Gemini a Gemini. |
 | `POST` | `/typesafe/v1/systemone` | Passthrough de Jev a TypeSafe System One. |
 | `POST` | `/internal/a2a/agents` | Registra un agente A2A (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
 | `DELETE` | `/internal/a2a/agents/{id}` | Elimina un agente A2A (listener de administración, `SYNAPSE_ADMIN_ADDR`). |
@@ -107,15 +107,15 @@ Los errores del gateway son JSON con la forma de OpenAI:
 
 | Estado | `code` | Cuándo |
 |---|---|---|
-| `400` | `invalid_request_error` | La petición no es válida para su ruta, por ejemplo un `routing_strategy` desconocido, un bloque `jev` en el tipo de ruta equivocado, un `dimensions` de embeddings que no coincide, o un `4xx` de Vertex nativo que detiene la cadena. También lo devuelve un passthrough cuyo proveedor no está configurado. |
-| `400` | `native_feature_unsupported` | La petición usa funcionalidades de Vertex nativo y la ruta no tiene ningún tramo `vertex`. |
+| `400` | `invalid_request_error` | La petición no es válida para su ruta, por ejemplo un `routing_strategy` desconocido, un bloque `jev` en el tipo de ruta equivocado, un `dimensions` de embeddings que no coincide, o un `4xx` de Gemini nativo que detiene la cadena. También lo devuelve un passthrough cuyo proveedor no está configurado. |
+| `400` | `native_feature_unsupported` | La petición usa funcionalidades de Gemini nativo y la ruta no tiene ningún tramo `vertex`. |
 | `400` | `content_blocked` | Una política de guardrails bloqueó la petición. `type` es `content_policy_violation` y un array `scanners` nombra los escáneres (incluidos `model_armor.<filter>`). Consulta [Respuesta de bloqueo](../configuration/guardrails-policy.md#block-response). |
 | `403` | `forbidden` | Falló la vinculación de carga de trabajo de entrada, o una [Extensión de Servicio](../configuration/service-extensions.md) denegó la petición de modelo (`PERMISSION_DENIED` en el passthrough de Gemini). |
 | `404` | `model_not_found` | El `model` no es un alias de ruta de chat (chat) ni un alias de embeddings (embeddings). |
 | `429` | `rate_limit_exceeded` | Se superó la tasa de peticiones (`requests_per_minute`), la tasa de tokens (`tokens_per_minute`) o la concurrencia activa (`max_concurrent`) en una [regla de cuota](../configuration/quotas-and-rate-limiting.md) (`RESOURCE_EXHAUSTED` con `reason = "RATE_LIMIT_EXCEEDED"` en el passthrough de Gemini). Incluye `Retry-After` y `x-synapse-quota-policy`. |
 | `429` | `insufficient_quota` | Se agotó el presupuesto móvil en USD (`hourly_usd`, `daily_usd` o `monthly_usd`) en una [regla de cuota](../configuration/quotas-and-rate-limiting.md) (`RESOURCE_EXHAUSTED` con `reason = "INSUFFICIENT_QUOTA"` en el passthrough de Gemini). Incluye `Retry-After` y `x-synapse-quota-policy`. |
 | `502` | `all_legs_failed` | Fallaron todos los tramos. Un array `failures` lista el `provider`, el `model` y el `message` de cada tramo. Consulta [Cuando fallan todos los tramos](../guides/fallback-chains.md#when-every-leg-fails). |
-| `502` | `upstream_error` | Un proveedor falló donde no era posible ningún fallback más, como el último tramo de Vertex nativo o un tramo de embeddings. |
+| `502` | `upstream_error` | Un proveedor falló donde no era posible ningún fallback más, como el último tramo de Gemini nativo o un tramo de embeddings. |
 | `503` | `guard_unavailable` | Un clasificador Jev o una comprobación de Google Cloud Model Armor falló con `on_error = "block"` en modo `block`. Consulta [Clasificador](../configuration/guardrails-policy.md#classifier) y [Google Cloud Model Armor](../configuration/guardrails-policy.md#google-cloud-model-armor). |
 | `503` | `extension_unavailable` | Una [Extensión de Servicio](../configuration/service-extensions.md) agotó su timeout, falló en transporte o devolvió una respuesta no válida con `on_error = "deny"`. |
 
@@ -164,12 +164,12 @@ proveedores y modelos la sirven.
 | `messages` | array | Obligatorio. Mensajes de OpenAI: `role`, `content` (una cadena, un array de partes de contenido, o `null` en un turno del asistente con llamadas a herramientas) y, opcionalmente, `tool_calls`, `tool_call_id` y `name`. |
 | `stream` | boolean | `true` para server-sent events. Consulta [Streaming](../guides/streaming-and-tools.md#streaming). |
 | `temperature` | number | Temperatura de muestreo. |
-| `max_tokens` | integer | Límite de tokens de salida. Solo se respeta en el carril Vertex nativo. |
-| `response_format` | object | `{"type": "text" \| "json_object" \| "json_schema", "json_schema": {...}}`. Solo en el carril estándar; en el carril Vertex nativo usa `vertex.response_schema`. |
+| `max_tokens` | integer | Límite de tokens de salida. Solo se respeta en el carril Gemini nativo. |
+| `response_format` | object | `{"type": "text" \| "json_object" \| "json_schema", "json_schema": {...}}`. Solo en el carril estándar; en el carril Gemini nativo usa `vertex.response_schema`. |
 | `tools` | array | Herramientas de función de OpenAI. Consulta [Llamadas a herramientas](../guides/streaming-and-tools.md#tool-calling). |
-| `tool_choice` | string or object | Solo se respeta en el carril Vertex nativo. |
+| `tool_choice` | string or object | Solo se respeta en el carril Gemini nativo. |
 | `routing_strategy` | string | `static` o `jev`. Consulta [Anular la decisión por petición](../guides/jev-router.md#override-the-decision-per-request). |
-| `vertex` | object | Funcionalidades de Vertex nativo: `cached_content`, `media_uris`, `response_schema`, `thinking_config`. Selecciona el carril Vertex nativo; consulta [Detección de carril](../overview/architecture.md#lane-detection) y la [guía de Vertex nativo](../guides/native-vertex.md). |
+| `vertex` | object | Funcionalidades de Gemini nativo: `cached_content`, `media_uris`, `response_schema`, `thinking_config`. Selecciona el carril Gemini nativo; consulta [Detección de carril](../overview/architecture.md#lane-detection) y la [guía de Gemini nativo](../guides/native-vertex.md). |
 | `jev` | object | Preguntas tipadas para el carril Jev: `questions`, `state` opcional, `extract` opcional. Consulta la [guía del carril Jev](../guides/jev-lane.md). |
 
 El gateway acepta cualquier otro campo sin error, pero reenvía muy pocos:
@@ -177,7 +177,7 @@ El gateway acepta cualquier otro campo sin error, pero reenvía muy pocos:
 - El **carril estándar** envía al proveedor `messages`, `tools`, `temperature`,
   `response_format` y un `reasoning_effort` de OpenAI. Descarta `max_tokens`, `tool_choice` y
   cualquier otro campo, como `top_p`, `stop` o `seed`.
-- El **carril Vertex nativo** envía `messages`, `tools`, `tool_choice`, `temperature`,
+- El **carril Gemini nativo** envía `messages`, `tools`, `tool_choice`, `temperature`,
   `max_tokens` y el bloque `vertex`. Consulta
   [Otros campos de la petición](../guides/native-vertex.md#other-request-fields).
 
@@ -253,9 +253,9 @@ La respuesta es una `list` de OpenAI de objetos `embedding`, en el orden de la e
 `POST /v1beta/models/{model}:{action}`, `POST /v1/models/{model}:{action}` y
 `POST /google/models/{model}:{action}` se comportan igual; los tres prefijos corresponden a las
 versiones de la API que usan los SDK de Gemini de Google. El cuerpo es una petición de Gemini,
-que se reenvía tal cual a Vertex AI con las credenciales del gateway.
+que se reenvía tal cual a Gemini con las credenciales del gateway.
 
-- `{model}` es un alias de ruta o un nombre de modelo de Vertex AI, y `{action}` es la parte
+- `{model}` es un alias de ruta o un nombre de modelo de Gemini, y `{action}` es la parte
   que va tras los últimos dos puntos, como `generateContent`, `streamGenerateContent` o
   `countTokens`.
 - `streamGenerateContent` con `?alt=sse` transmite la respuesta en streaming.
@@ -268,9 +268,9 @@ que se reenvía tal cual a Vertex AI con las credenciales del gateway.
   `SYNAPSE_PASSTHROUGH_MODELS=any`; por defecto recibe `404`.
 - Las llamadas con streaming (`?alt=sse`) pueden durar hasta una hora. Todas las demás están
   acotadas por `SYNAPSE_REQUEST_TIMEOUT_SECS`.
-- El estado y el cuerpo de Vertex AI se devuelven sin cambios. Un error de conexión en el último
+- El estado y el cuerpo de Gemini se devuelven sin cambios. Un error de conexión en el último
   intento devuelve `502` con el código `upstream_error`. Si el gateway no tiene ningún proyecto
-  de Vertex AI configurado, el endpoint devuelve `400`.
+  de Gemini configurado, el endpoint devuelve `400`.
 
 Todas las acciones salvo `countTokens` y `computeTokens` se escanean con la política de la
 ruta o, si no, `default`, y un id de modelo con la política de cada ruta que lo incluye (consulta

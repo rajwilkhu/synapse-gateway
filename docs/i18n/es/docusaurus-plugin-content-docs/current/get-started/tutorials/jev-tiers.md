@@ -210,7 +210,7 @@ sqlite3 data/synapse.db \
 
 Por cada petición enrutada por Jev hay dos filas con el mismo `request_id`: la decisión,
 con el proveedor `typesafe`, el modelo `jev-latest` y el carril `jev`, y el chat
-completion, con el modelo de Vertex del nivel que la sirvió y el carril `standard`. La
+completion, con el modelo de Gemini del nivel que la sirvió y el carril `standard`. La
 petición `static-override` solo tiene la fila del chat, porque no se llamó a Jev.
 
 ## Ver las decisiones en las métricas {#see-the-decisions-in-the-metrics}

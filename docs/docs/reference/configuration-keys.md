@@ -68,7 +68,7 @@ Used in `legs`, in each tier's `legs`, and in embedding aliases.
 |---|---|---|---|---|
 | `provider` | string | Yes | — | `vertex`, `openai`, `qwen`, `oai_compat` or `typesafe`. Embedding legs support `vertex` and `openai`. See [Providers](../configuration/providers.md). |
 | `model` | string | Yes | — | The provider's model name, sent as is. |
-| `region` | string | No | `VERTEX_LOCATION` | Vertex location for this leg on the native Vertex lane. Ignored elsewhere. |
+| `region` | string | No | `VERTEX_LOCATION` | Gemini location for this leg on the native Gemini lane. Ignored elsewhere. |
 
 ### `[routes."<alias>".jev_router]`
 

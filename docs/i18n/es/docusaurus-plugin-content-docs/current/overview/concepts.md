@@ -21,7 +21,7 @@ con el código de error `model_not_found`. Consulta
 Un proveedor y un modelo dentro de una ruta, por ejemplo
 `{ provider = "vertex", model = "gemini-3.5-flash-lite", region = "us" }`. El proveedor es
 uno de `vertex`, `openai`, `qwen`, `oai_compat` o `typesafe`. El campo opcional `region`
-fija el tramo a una ubicación de Vertex en el carril Vertex nativo. Consulta
+fija el tramo a una ubicación de Gemini en el carril Gemini nativo. Consulta
 [Claves de los tramos](../configuration/routes.md#leg-keys),
 [Regiones](../configuration/routes.md#regions) y
 [Proveedores](../configuration/providers.md).
@@ -29,10 +29,10 @@ fija el tramo a una ubicación de Vertex en el carril Vertex nativo. Consulta
 ## Carril {#lane}
 
 La ruta de backend que sirve una petición: **estándar** (proveedores compatibles con OpenAI
-a través del crate `genai`), **Vertex nativo** (la API REST de Vertex) o **Jev** (TypeSafe
+a través del crate `genai`), **Gemini nativo** (la API REST de Gemini) o **Jev** (TypeSafe
 System One). El cuerpo de la petición determina el carril. Consulta
 [Carriles](architecture.md#lanes) y [Detección de carril](architecture.md#lane-detection), y
-las guías de [Vertex nativo](../guides/native-vertex.md) y del
+las guías de [Gemini nativo](../guides/native-vertex.md) y del
 [carril Jev](../guides/jev-lane.md).
 
 ## Estrategia {#strategy}

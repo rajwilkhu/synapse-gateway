@@ -92,8 +92,8 @@ tramos, la petición falla con `502` y el código de error `all_legs_failed`.
 
 Una petición puede llevar un bloque `vertex` junto con el bloque `jev`. No tiene efecto sobre
 Jev, pero si la petición hace fallback y el bloque `vertex` tiene funcionalidades nativas, el
-carril Vertex nativo la sirve desde los tramos `vertex` de la ruta. Consulta
-[Funcionalidades nativas de Vertex](native-vertex.md).
+carril Gemini nativo la sirve desde los tramos `vertex` de la ruta. Consulta
+[Funcionalidades nativas de Gemini](native-vertex.md).
 
 ## Extracción híbrida {#hybrid-extraction}
 
@@ -135,8 +135,8 @@ los candidatos que superan la evaluación. Añade una especificación `extract` 
 Synapse hace las preguntas a Jev y después ejecuta una extracción por cada candidato
 superviviente en los tramos de la ruta que no son `typesafe`, con el prompt como mensaje de
 sistema. El esquema se envía como `response_format` en el carril estándar, o como
-`vertex.response_schema` en el carril Vertex nativo cuando la petición tiene funcionalidades
-nativas de Vertex. La ruta necesita al menos un tramo de chat.
+`vertex.response_schema` en el carril Gemini nativo cuando la petición tiene funcionalidades
+nativas de Gemini. La ruta necesita al menos un tramo de chat.
 
 La respuesta añade un bloque `jev` junto a los campos habituales:
 
@@ -167,7 +167,7 @@ La respuesta añade un bloque `jev` junto a los campos habituales:
   mantiene la misma forma en ambos casos.
 
 Synapse devuelve `400` cuando la petición tiene `stream: true`, la ruta no tiene tramos de
-chat, la petición tiene funcionalidades nativas de Vertex pero la ruta no tiene ningún tramo
+chat, la petición tiene funcionalidades nativas de Gemini pero la ruta no tiene ningún tramo
 `vertex`, `floor` está fuera de rango, `prompt` no contiene `{{text}}`, `response_schema` no es
 un objeto, o la `question` de un candidato falta o no es una pregunta `noul`.
 

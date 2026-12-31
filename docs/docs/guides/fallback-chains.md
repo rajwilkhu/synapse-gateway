@@ -12,7 +12,7 @@ first and keep a stronger one in reserve.
 
 The keys are described in [Routes](../configuration/routes.md), and the
 [fallback tutorial](../get-started/tutorials/fallback-across-providers.md) shows a chain
-failing over from Vertex AI to OpenAI.
+failing over from Gemini to OpenAI.
 
 ## The order of legs
 
@@ -27,7 +27,7 @@ Only one leg serves each request. Synapse never sends the same request to two le
 On the **standard lane**, each `(provider, model)` leg has its own circuit breaker and
 retry policy (up to 3 total attempts with exponential backoff for transient errors before
 failing over to the next leg, and skipping legs whose circuit breaker is open). On the
-native Vertex, Jev and embedding lanes, each leg gets one attempt per request. See
+native Gemini, Jev and embedding lanes, each leg gets one attempt per request. See
 [Limitations and roadmap](../reference/limitations-roadmap.md#resilience).
 
 ## What moves to the next leg
@@ -53,16 +53,16 @@ chunk arrives. Synapse then commits to that leg and forwards chunks as they come
 failure ends the stream with an `error` event. See
 [Streaming and tool calling](streaming-and-tools.md#fallback-while-streaming).
 
-### Native Vertex lane
+### Native Gemini lane {#native-vertex-lane}
 
-Requests with [native Vertex features](native-vertex.md) use only the route's `vertex`
+Requests with [native Gemini features](native-vertex.md) use only the route's `vertex`
 legs, and are stricter about what they retry:
 
 - A `5xx`, `429` or `408` response, a connection error or a timeout while opening the
   stream moves to the next `vertex` leg.
-- Any other `4xx` stops the chain and returns `400` with Vertex's message. These errors,
+- Any other `4xx` stops the chain and returns `400` with Gemini's message. These errors,
   such as an invalid schema or an expired cache, would fail on every leg.
-- Once Vertex AI accepts the request, Synapse is committed to that leg, for streaming and
+- Once Gemini accepts the request, Synapse is committed to that leg, for streaming and
   non-streaming clients alike. A failure after that point fails the request with `502` and
   error code `upstream_error`.
 
@@ -83,7 +83,7 @@ provider is not configured is skipped. See [Embeddings](embeddings.md#fallback).
 | Lane | Response |
 |---|---|
 | Standard | `502` with error code `all_legs_failed` and a `failures` array naming each leg's provider, model and error message, or `503` with `all_circuits_open` when every leg's circuit breaker is open. |
-| Native Vertex | `502` with error code `upstream_error` and the last leg's error. |
+| Native Gemini | `502` with error code `upstream_error` and the last leg's error. |
 | Jev, no other legs | `502` with error code `all_legs_failed`. |
 
 ```json
@@ -114,7 +114,7 @@ ledger. See [Cost ledger](cost-ledger.md#accuracy).
   first leg.
 - **Put the leg you want to pay for first.** Later legs only run when earlier ones fail, so
   order by preference, not by strength.
-- **Keep native requests in mind.** A native Vertex request can only use `vertex` legs, so a
+- **Keep native requests in mind.** A native Gemini request can only use `vertex` legs, so a
   route that serves them needs more than one `vertex` leg to fail over at all.
 - **Test every leg on its own.** On the standard lane a misconfigured leg, such as a
   misspelled model name, fails over silently on every request, adding latency and hiding the

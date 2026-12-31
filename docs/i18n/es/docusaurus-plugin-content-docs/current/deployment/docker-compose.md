@@ -11,7 +11,7 @@ métricas sin una cuenta en la nube para nada más que los proveedores de modelo
 
 :::note
 Esto es un ejemplo, no el `docker-compose.e2e.yml` del repositorio. Ese archivo ejecuta las
-pruebas de integración en vivo de Synapse con Vertex AI y no está pensado para despliegues.
+pruebas de integración en vivo de Synapse con Gemini y no está pensado para despliegues.
 :::
 
 ## Archivos {#files}
@@ -31,7 +31,7 @@ synapse-compose/
 
 Copia `config/routes.toml`, `config/pricing.toml` y `config/guardrails.toml` del
 [inicio rápido](../get-started/quickstart.md#create-the-configuration). Definen las rutas
-`gemini-flash` y `chat`, servidas por Vertex AI con fallback a OpenAI, y la política de
+`gemini-flash` y `chat`, servidas por Gemini con fallback a OpenAI, y la política de
 guardrails `default` que las escanea. El gateway no arranca sin `guardrails.toml`.
 
 Guarda el stack como `compose.yaml` y sustituye `my-gcp-project` por tu proyecto de Google

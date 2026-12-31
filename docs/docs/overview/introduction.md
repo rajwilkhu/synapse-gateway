@@ -10,7 +10,7 @@ with each request.
 
 - **Models.** Clients send standard OpenAI `POST /v1/chat/completions` requests; Synapse
   routes each through a config-driven fallback chain of providers and records what it cost.
-  Unlike generic OpenAI-compatible proxies it keeps a native Vertex AI lane, so Vertex-only
+  Unlike generic OpenAI-compatible proxies it keeps a native Gemini lane, so Gemini-only
   features survive the trip, plus a lane for TypeSafe System One (Jev).
 - **Tools.** An MCP gateway routes Streamable HTTP tool traffic per server, and an MCP
   **registry** decides which servers a given caller may reach — including servers a tenant
@@ -55,8 +55,8 @@ Synapse was built after evaluating
 OpenAI-compatible proxy in front of everything" approach. That approach reaches Gemini
 through a generic OpenAI-shaped adapter, which throws away context caching, Cloud Storage
 (`gs://`) media and strict response schemas. Synapse keeps those by sending such requests
-down a dedicated native Vertex lane, while every other request rides the standard
-OpenAI-compatible lane. You get multi-provider routing and Vertex's native features, not
+down a dedicated native Gemini lane, while every other request rides the standard
+OpenAI-compatible lane. You get multi-provider routing and Gemini's native features, not
 one or the other.
 
 It also uses TypeSafe System One (**Jev**) across the request lifecycle: a guardrail policy
@@ -73,7 +73,7 @@ systems — a model proxy, a tool registry, and something that mints identity �
 own config, its own auth and its own idea of what a tenant is.
 
 Synapse serves them from one binary, on one listener, behind one `GatewayAuth`, with one
-scope model. A tenant registering its own MCP server and a request routed to Vertex resolve
+scope model. A tenant registering its own MCP server and a request routed to Gemini resolve
 the *same* tenant, from the same verified identity, recorded in the same ledger. That is the
 claim worth checking, and the rest of this documentation is where to check it:
 [MCP registration](../synapse-family/mcp/registration.md) for the scope model,
@@ -93,7 +93,7 @@ See [Scopes and resolution](../synapse-family/mcp/registration.md#scopes-and-res
 
 Use Synapse when:
 
-- You depend on Vertex-only features such as context caching, `gs://` media URIs or strict
+- You depend on Gemini-only features such as context caching, `gs://` media URIs or strict
   `responseSchema`, and still want an OpenAI-compatible API with fallback to other providers.
 - You want each request routed to the right model and reasoning effort for its difficulty,
   instead of hard-coding one model per use case.
@@ -113,18 +113,18 @@ Synapse is not a good fit when:
 
 Native capabilities:
 
-- **Native Vertex lane**: `cachedContent`, `gs://` media URIs, strict `responseSchema` and
-  `thinking_config`, sent directly to Vertex AI's `:streamGenerateContent` endpoint. See
-  [Native Vertex lane](architecture.md#native-vertex-lane) and the
-  [native Vertex guide](../guides/native-vertex.md).
-- **Native tool calling**: tools work on the standard and native Vertex lanes; on the native
-  Vertex lane,
-  `tool_choice` is honoured through Vertex `toolConfig`. See
+- **Native Gemini lane**: `cachedContent`, `gs://` media URIs, strict `responseSchema` and
+  `thinking_config`, sent directly to Gemini's `:streamGenerateContent` endpoint. See
+  [Native Gemini lane](architecture.md#native-vertex-lane) and the
+  [native Gemini guide](../guides/native-vertex.md).
+- **Native tool calling**: tools work on the standard and native Gemini lanes; on the native
+  Gemini lane,
+  `tool_choice` is honoured through Gemini `toolConfig`. See
   [Streaming and tool calling](../guides/streaming-and-tools.md#tool-calling).
 - **Jev lane**: typed decisions from Jev, plus hybrid judge-then-extract in one call. See
   [Jev lane](architecture.md#jev-lane) and the [Jev lane guide](../guides/jev-lane.md).
-- **Jev router**: per-request tier and reasoning effort, mapped to Vertex `thinkingBudget`
-  on native Vertex legs and reported in `x-synapse-routing` and `x-synapse-tier` response
+- **Jev router**: per-request tier and reasoning effort, mapped to Gemini `thinkingBudget`
+  on native Gemini legs and reported in `x-synapse-routing` and `x-synapse-tier` response
   headers. See the [Jev router guide](../guides/jev-router.md) and
   [Jev routes](../configuration/routes.md#jev-routes).
 - **Jev 2D harness router (`config/harnesses.toml`)**: routes Universal Harness Protocol
@@ -135,7 +135,7 @@ Native capabilities:
   [Jev 2D harness router guide](../guides/jev-harness-router.md).
 - **Native Gemini & Jev passthrough**: forwards `@google/genai` SDK calls
   (`POST /v1beta/models/{model}:{action}`) and TypeSafe System One calls
-  (`POST /typesafe/v1/systemone`) with Vertex fallback chains, input guardrails and
+  (`POST /typesafe/v1/systemone`) with Gemini fallback chains, input guardrails and
   per-tenant cost metering. See the [HTTP API reference](../reference/http-api.md).
 - **Real streaming**: Synapse always streams from upstream, so `stream: true` clients get
   token-by-token server-sent events; non-streaming clients get the buffered result and, on
@@ -150,7 +150,7 @@ Compatibility and operations:
 - **OpenAI-compatible API**: existing OpenAI SDKs work unchanged, including
   `POST /v1/embeddings`. See the [HTTP API reference](../reference/http-api.md) and the
   [embeddings guide](../guides/embeddings.md).
-- **Multi-provider fallback**: Vertex AI, OpenAI, Qwen (DashScope), and self-hosted vLLM,
+- **Multi-provider fallback**: Gemini, OpenAI, Qwen (DashScope), and self-hosted vLLM,
   Ollama or TGI through the `oai_compat` provider. See
   [Providers](../configuration/providers.md) and
   [Fallback chains](../guides/fallback-chains.md).

@@ -71,7 +71,7 @@ validación.
 |---|---|---|
 | `VERTEX_PROJECT_ID` | — | `vertex` y `[guardrails.<name>.model_armor]`: ID de proyecto de Google Cloud por defecto. |
 | `VERTEX_PROJECT` | — | `vertex` y `[guardrails.<name>.model_armor]`: nombre heredado, que solo se lee cuando `VERTEX_PROJECT_ID` no está definida. |
-| `VERTEX_LOCATION` | `global` | `vertex` y `[guardrails.<name>.model_armor]`: ubicación para los tramos Vertex nativos sin `region`, los embeddings de Vertex y las plantillas regionales de Model Armor (Model Armor requiere una ubicación regional `!= "global"`). |
+| `VERTEX_LOCATION` | `global` | `vertex` y `[guardrails.<name>.model_armor]`: ubicación para los tramos Gemini nativos sin `region`, los embeddings de Gemini y las plantillas regionales de Model Armor (Model Armor requiere una ubicación regional `!= "global"`). |
 | `GOOGLE_APPLICATION_CREDENTIALS` | — | `vertex` y `[guardrails.<name>.model_armor]`: ruta a una clave de cuenta de servicio, leída por Application Default Credentials. |
 | `OPENAI_API_KEY` | — | `openai`: clave de API. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | `openai`: URL base de la API. |
@@ -90,7 +90,7 @@ validación.
 | `SYNAPSE_STREAM_IDLE_TIMEOUT_SECS` | `60` | Intervalo máximo, en segundos, entre dos fragmentos para las peticiones sin streaming en el carril estándar. Un tramo que se detiene durante ese tiempo falla y se prueba el siguiente. Las peticiones con streaming no tienen tiempo de espera de inactividad una vez que llega su primer fragmento. Consulta [Tiempos de espera](../guides/streaming-and-tools.md#timeouts). |
 
 Ambos valores deben ser números enteros; cualquier otra cosa detiene el gateway al arrancar.
-El carril Vertex nativo no tiene tiempo de espera de primer fragmento ni de inactividad: solo
+El carril Gemini nativo no tiene tiempo de espera de primer fragmento ni de inactividad: solo
 lo limita el tiempo de espera HTTP del proveedor.
 
 ## Registro de costes {#ledger}

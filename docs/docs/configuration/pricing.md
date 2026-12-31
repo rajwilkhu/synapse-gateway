@@ -67,13 +67,13 @@ self-hosted models. An embedding model without an entry is priced at
 `SYNAPSE_EMBED_DEFAULT_INPUT_PRICE_PER_MTOK` (default `0.10`) per 1,000,000 input tokens, so
 embedding usage is never silently free.
 
-Token counts come from the provider's response. Keep two native Vertex details in mind:
+Token counts come from the provider's response. Keep two native Gemini details in mind:
 
 - `input_tokens` includes tokens read from a context cache, and Synapse prices them at the
-  full `input` price. Vertex AI bills cached tokens at a discount, so the ledger overstates
+  full `input` price. Gemini bills cached tokens at a discount, so the ledger overstates
   the cost of cached requests.
-- `output_tokens` is Vertex AI's `candidatesTokenCount`, which does not include thinking
-  tokens. Vertex AI bills thinking tokens as output, so the ledger understates the cost of
+- `output_tokens` is Gemini's `candidatesTokenCount`, which does not include thinking
+  tokens. Gemini bills thinking tokens as output, so the ledger understates the cost of
   requests that think.
 
 Prices change; check each provider's price list and update the file when they do.

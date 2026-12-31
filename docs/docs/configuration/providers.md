@@ -10,9 +10,25 @@ checks that every provider your routes reference has what it needs.
 
 ## Provider ids
 
+:::note[Google renamed Vertex AI to Gemini; the identifiers did not change]
+
+These docs call the platform **Gemini**, following
+[Google's own rename](https://docs.cloud.google.com/gemini/platform/name-changes) of Vertex
+AI → Gemini and the Vertex AI API → the Gemini platform API.
+
+**Every identifier keeps its original spelling**, because Google's change is a product-naming
+one and says nothing about endpoints, environment variables, IAM roles or SDKs. So the
+provider id is still `vertex`, the request block is still `"vertex"`, pricing keys are still
+`vertex:<model>`, and the variables are still `VERTEX_PROJECT_ID`, `VERTEX_PROJECT`,
+`VERTEX_LOCATION` and `GOOGLE_VERTEX_BASE_URL`. Prose that reads "Gemini" next to config that
+reads `vertex` is correct, not stale — renaming the identifiers would break every existing
+`routes.toml` and every client sending a `vertex` block, for no functional gain.
+
+:::
+
 | Provider id | Calls | Required | Optional |
 |---|---|---|---|
-| `vertex` | Google Vertex AI (Gemini) | `VERTEX_PROJECT_ID` (or legacy `VERTEX_PROJECT`), plus Application Default Credentials | `VERTEX_LOCATION` (default `global`) |
+| `vertex` | Google Gemini (formerly Vertex AI) | `VERTEX_PROJECT_ID` (or legacy `VERTEX_PROJECT`), plus Application Default Credentials | `VERTEX_LOCATION` (default `global`) |
 | `openai` | OpenAI | `OPENAI_API_KEY` | `OPENAI_BASE_URL` (default `https://api.openai.com/v1`) |
 | `qwen` | Alibaba Cloud DashScope (Qwen) | `DASHSCOPE_API_KEY` | `DASHSCOPE_BASE_URL` (default `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`) |
 | `oai_compat` | Any OpenAI-compatible server, such as vLLM, Ollama or TGI | `OAI_COMPAT_BASE_URL` | `OAI_COMPAT_API_KEY` |
@@ -20,16 +36,16 @@ checks that every provider your routes reference has what it needs.
 
 ## `vertex`
 
-Synapse authenticates to Vertex AI with Application Default Credentials: a service-account
+Synapse authenticates to Gemini with Application Default Credentials: a service-account
 key named by `GOOGLE_APPLICATION_CREDENTIALS`, your `gcloud auth application-default login`
 credentials, or the metadata server on Google Cloud. At startup it only checks that the
 project is set. Missing or invalid credentials surface on the first request.
 
-Vertex legs work on two lanes:
+Gemini legs work on two lanes:
 
-- On the **standard lane**, Synapse calls Vertex AI's `global` endpoint through the `genai`
+- On the **standard lane**, Synapse calls Gemini's `global` endpoint through the `genai`
   crate. The leg's `region` is ignored.
-- On the **native Vertex lane**, Synapse calls the Vertex REST API in the leg's `region`,
+- On the **native Gemini lane**, Synapse calls the Gemini REST API in the leg's `region`,
   or in `VERTEX_LOCATION` when the leg has none. `global` uses
   `aiplatform.googleapis.com`, the multi-regions `us` and `eu` use
   `aiplatform.us.rep.googleapis.com` and `aiplatform.eu.rep.googleapis.com`, and a single

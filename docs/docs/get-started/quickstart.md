@@ -1,18 +1,18 @@
 ---
 sidebar_position: 2
 title: Quickstart
-description: Run the Synapse gateway with a two-route config and send standard, streaming, fallback and native Vertex AI requests to it.
+description: Run the Synapse gateway with a two-route config and send standard, streaming, fallback and native Gemini requests to it.
 ---
 
 In this quickstart you write a two-route configuration, start the gateway, and send it a
 standard request, a streaming request, a request that can fall back to OpenAI and a native
-Vertex AI request. Then you look up what each request cost.
+Gemini request. Then you look up what each request cost.
 
 ## Prerequisites
 
 - Docker, or Synapse installed with Cargo (see [Installation](installation.md)).
-- A Google Cloud project with the Vertex AI API enabled, and credentials that can call it:
-  a service-account key with the Vertex AI User role for Docker, or
+- A Google Cloud project with the Gemini platform API enabled, and credentials that can call it:
+  a service-account key with the Gemini User role for Docker, or
   `gcloud auth application-default login` for a local binary.
 - Optionally, an OpenAI API key for the second leg of the `chat` route. Without one, see the
   tip under [Start the gateway](#start-the-gateway).
@@ -22,8 +22,8 @@ Vertex AI request. Then you look up what each request cost.
 The gateway starts without valid credentials: at startup it only checks that
 `VERTEX_PROJECT_ID` and `OPENAI_API_KEY` are set. Credentials are used on the first request.
 If they are missing or invalid, a standard request fails with `502` and error code
-`all_legs_failed`. A native Vertex request fails with `502` and `upstream_error` when
-credentials are missing, or with `400` when Vertex AI rejects them.
+`all_legs_failed`. A native Gemini request fails with `502` and `upstream_error` when
+credentials are missing, or with `400` when Gemini rejects them.
 
 ## Create the configuration
 
@@ -50,9 +50,9 @@ legs = [
 ```
 
 Each `[routes."<alias>"]` table defines a model name your clients can send. `gemini-flash`
-always uses Gemini 3.5 Flash-Lite on Vertex AI. `chat` tries Gemini first and falls back to
-OpenAI's `gpt-4o-mini` if the Vertex leg fails. `region` pins the Vertex leg to Vertex's
-`us` multi-region on the native Vertex lane.
+always uses Gemini 3.5 Flash-Lite on Gemini. `chat` tries Gemini first and falls back to
+OpenAI's `gpt-4o-mini` if the Gemini leg fails. `region` pins the Gemini leg to Gemini's
+`us` multi-region on the native Gemini lane.
 
 Save the prices as `config/pricing.toml`:
 
@@ -142,7 +142,7 @@ ledger is written to `data/synapse.db`.
 
 :::tip
 No OpenAI key? Set `SYNAPSE_PROVIDER_VALIDATION=lenient` instead of `OPENAI_API_KEY`.
-Synapse then drops the `openai` leg and starts with `chat` served by Vertex alone. The
+Synapse then drops the `openai` leg and starts with `chat` served by Gemini alone. The
 default, `strict`, refuses to start when a route references a provider without credentials.
 :::
 
@@ -217,15 +217,15 @@ curl -s http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-The response's `model` field names the leg that answered. While Vertex AI is healthy it is
+The response's `model` field names the leg that answered. While Gemini is healthy it is
 `gemini-3.5-flash-lite`. To watch the fallback, restart the gateway with
 `VERTEX_PROJECT_ID` set to a project that does not exist and repeat both requests:
 `gemini-flash` now fails with `502` and error code `all_legs_failed`, while `chat` answers
 with `"model": "gpt-4o-mini"`. Your client sees one successful response either way.
 
-## Send a native Vertex request
+## Send a native Gemini request
 
-Add a `vertex` block to use Vertex-only features. This request attaches a public sample
+Add a `vertex` block to use Gemini-only features. This request attaches a public sample
 video from Cloud Storage:
 
 ```bash
@@ -242,14 +242,14 @@ curl -s http://localhost:8080/v1/chat/completions \
 ```
 
 The response is a normal `chat.completion` describing the video. The `vertex` block sends
-the request to the native Vertex lane, which keeps Vertex-only fields that the standard lane
+the request to the native Gemini lane, which keeps Gemini-only fields that the standard lane
 would drop. Only `vertex` legs serve it: on the `chat` route, the OpenAI leg is skipped. A
 route with no `vertex` leg returns `400` with error code `native_feature_unsupported`. See
-[Native Vertex lane](../overview/architecture.md#native-vertex-lane) for how it works.
+[Native Gemini lane](../overview/architecture.md#native-vertex-lane) for how it works.
 
 ### Optional: reuse a context cache
 
-If you have created a Vertex AI context cache, add its resource name as `cached_content`:
+If you have created a Gemini context cache, add its resource name as `cached_content`:
 
 ```json
 "vertex": {
@@ -258,8 +258,8 @@ If you have created a Vertex AI context cache, add its resource name as `cached_
 }
 ```
 
-The cache must exist in your project for the same model and region as the route's Vertex
-leg, here `gemini-3.5-flash-lite` in `us`. Without such a cache, Vertex AI rejects the
+The cache must exist in your project for the same model and region as the route's Gemini
+leg, here `gemini-3.5-flash-lite` in `us`. Without such a cache, Gemini rejects the
 request.
 
 ## See what it cost
@@ -282,7 +282,7 @@ Each request you sent appears as a row attributed to `my-team`, with its lane (`
   [fall back across providers](tutorials/fallback-across-providers.md).
 - Add your own routes, legs and tiers with the [routes reference](../configuration/routes.md),
   and set prices with [Pricing](../configuration/pricing.md).
-- Learn each feature from the guides: the [native Vertex lane](../guides/native-vertex.md),
+- Learn each feature from the guides: the [native Gemini lane](../guides/native-vertex.md),
   the [Jev router](../guides/jev-router.md), [fallback chains](../guides/fallback-chains.md),
   [streaming and tool calling](../guides/streaming-and-tools.md),
   [tenant attribution](../guides/tenant-attribution.md) and the

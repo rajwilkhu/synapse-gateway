@@ -94,7 +94,7 @@ Cada proveedor lee sus credenciales de variables de entorno; consulta
 almacén de secretos de tu orquestador, no en la línea de comandos, donde acaban en el historial
 de tu shell y en `docker inspect`.
 
-Vertex AI usa Google Application Default Credentials. Como el usuario del contenedor no tiene
+Gemini usa Google Application Default Credentials. Como el usuario del contenedor no tiene
 directorio personal, las credenciales de `gcloud auth application-default login` de tu máquina
 no son visibles dentro del contenedor. Puedes:
 
@@ -103,7 +103,7 @@ no son visibles dentro del contenedor. Puedes:
 - ejecutar en Google Cloud (Cloud Run, GKE con Workload Identity, Compute Engine), donde el
   servidor de metadatos proporciona las credenciales y no necesitas ninguna de las dos cosas.
 
-La cuenta necesita permiso para llamar a Vertex AI, por ejemplo el rol Vertex AI User.
+La cuenta necesita permiso para llamar a Gemini, por ejemplo el rol Gemini User.
 
 Con la validación estricta de proveedores por defecto, el gateway se niega a arrancar cuando
 una ruta usa un proveedor cuya variable de credencial no está definida. Solo comprueba que las

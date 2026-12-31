@@ -1,13 +1,13 @@
 ---
 sidebar_position: 1
 title: Guardar un vídeo en caché y obtener respuestas estructuradas
-description: Crea una caché de contexto de Vertex AI, consúltala a través del carril Vertex nativo de Synapse con un esquema de respuesta y encuentra las peticiones en el registro de costes y en las métricas.
+description: Crea una caché de contexto de Gemini, consúltala a través del carril Gemini nativo de Synapse con un esquema de respuesta y encuentra las peticiones en el registro de costes y en las métricas.
 ---
 
-En este tutorial guardas un vídeo en la caché de Vertex AI una sola vez, haces preguntas
+En este tutorial guardas un vídeo en la caché de Gemini una sola vez, haces preguntas
 sobre él a Gemini a través de Synapse sin volver a enviar el vídeo y restringes las
-respuestas a un esquema JSON. Ambas funcionalidades solo existen en Vertex AI, así que
-Synapse sirve estas peticiones en su carril Vertex nativo. Al final, buscas las peticiones
+respuestas a un esquema JSON. Ambas funcionalidades solo existen en Gemini, así que
+Synapse sirve estas peticiones en su carril Gemini nativo. Al final, buscas las peticiones
 en el registro de costes y en las métricas.
 
 ## Antes de empezar {#before-you-begin}
@@ -15,20 +15,20 @@ en el registro de costes y en las métricas.
 - Completa el [Inicio rápido](../quickstart.md) y mantén el gateway en marcha con su ruta
   `gemini-flash`. Este tutorial se ejecuta desde el mismo directorio `synapse-quickstart`.
 - Instala la [CLI de Google Cloud](https://cloud.google.com/sdk/docs/install) e inicia
-  sesión con una cuenta que pueda usar Vertex AI en tu proyecto (`gcloud auth login`).
+  sesión con una cuenta que pueda usar Gemini en tu proyecto (`gcloud auth login`).
 
 Los ejemplos usan el proyecto `my-gcp-project`; sustitúyelo por el tuyo.
 
 ## Crear una caché de contexto {#create-a-context-cache}
 
 Una caché de contexto almacena contenido, aquí un vídeo de ejemplo público de 98 segundos,
-en Vertex AI para que las peticiones posteriores puedan referirse a él por su nombre en
-lugar de volver a enviarlo. Vertex AI factura los tokens en caché con descuento y cobra el
+en Gemini para que las peticiones posteriores puedan referirse a él por su nombre en
+lugar de volver a enviarlo. Gemini factura los tokens en caché con descuento y cobra el
 almacenamiento hasta que la caché caduca. Consulta la guía de Google para
 [crear una caché de contexto](https://cloud.google.com/vertex-ai/generative-ai/docs/context-cache/context-cache-create)
 y ver todas las opciones.
 
-La caché debe ser para el mismo modelo y la misma ubicación que el tramo de Vertex de la
+La caché debe ser para el mismo modelo y la misma ubicación que el tramo de Gemini de la
 ruta. La ruta `gemini-flash` usa `gemini-3.5-flash-lite` en la multirregión `us`, así que
 crea la caché allí:
 
@@ -73,7 +73,7 @@ export CACHE="projects/123456789012/locations/us/cachedContents/1234567890123456
 ```
 
 :::note
-Vertex AI solo guarda en caché contenido que supere un número mínimo de tokens, que depende
+Gemini solo guarda en caché contenido que supere un número mínimo de tokens, que depende
 del modelo. Si guardas en caché tu propio contenido y la llamada de creación falla,
 consulta los límites en la
 [visión general de la caché de contexto](https://cloud.google.com/vertex-ai/generative-ai/docs/context-cache/context-cache-overview)
@@ -99,12 +99,12 @@ EOF
 ```
 
 La respuesta es un `chat.completion` estándar cuyo mensaje enumera los animales. Como la
-petición tiene un bloque `vertex` con `cached_content`, Synapse la envía al carril Vertex
-nativo, que pasa el nombre a Vertex AI como `cachedContent`. El carril estándar tendría que
+petición tiene un bloque `vertex` con `cached_content`, Synapse la envía al carril Gemini
+nativo, que pasa el nombre a Gemini como `cachedContent`. El carril estándar tendría que
 descartar ese campo.
 
-Si la caché no existe, ha caducado o se creó para otro modelo u otra ubicación, Vertex AI
-rechaza la petición y Synapse devuelve `400` con el mensaje de error de Vertex.
+Si la caché no existe, ha caducado o se creó para otro modelo u otra ubicación, Gemini
+rechaza la petición y Synapse devuelve `400` con el mensaje de error de Gemini.
 
 ## Obtener una respuesta estructurada {#get-a-structured-answer}
 
@@ -135,7 +135,7 @@ EOF
 ```
 
 Synapse envía el esquema como `generationConfig.responseSchema` con `responseMimeType`
-establecido en `application/json`, de modo que Vertex AI restringe la decodificación al
+establecido en `application/json`, de modo que Gemini restringe la decodificación al
 esquema. El contenido del mensaje es una cadena JSON que puedes parsear directamente:
 
 ```json
@@ -158,12 +158,12 @@ sqlite3 data/synapse.db \
 
 Ambas filas muestran la ruta `gemini-flash`, el carril `native` y el modelo
 `gemini-3.5-flash-lite`, atribuidas a `my-team`. `input_tokens` es el `promptTokenCount` de
-Vertex AI, que incluye los tokens del vídeo en caché, así que es mucho mayor que tu breve
+Gemini, que incluye los tokens del vídeo en caché, así que es mucho mayor que tu breve
 prompt.
 
 :::warning
 Synapse valora cada token de entrada al precio `input` de `pricing.toml`, esté en caché o
-no. Vertex AI factura los tokens en caché con descuento (90% en Gemini 2.5 y posteriores) y
+no. Gemini factura los tokens en caché con descuento (90% en Gemini 2.5 y posteriores) y
 cobra aparte el almacenamiento de la caché, así que el registro sobrestima el coste de las
 peticiones que usan caché.
 :::
@@ -194,7 +194,7 @@ curl -s -X DELETE \
 
 - [Enruta peticiones por dificultad con Jev](jev-tiers.md) para elegir un modelo y un
   esfuerzo de razonamiento en cada petición.
-- Lee sobre el [carril Vertex nativo](../../overview/architecture.md#native-vertex-lane),
+- Lee sobre el [carril Gemini nativo](../../overview/architecture.md#native-vertex-lane),
   incluidos `media_uris` y `thinking_config`.
-- Usa todas las funcionalidades de Vertex nativo, desde la salida estructurada hasta las
-  llamadas a herramientas, con la [guía de Vertex nativo](../../guides/native-vertex.md).
+- Usa todas las funcionalidades de Gemini nativo, desde la salida estructurada hasta las
+  llamadas a herramientas, con la [guía de Gemini nativo](../../guides/native-vertex.md).

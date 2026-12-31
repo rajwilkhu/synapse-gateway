@@ -1,20 +1,20 @@
 ---
 sidebar_position: 1
-title: Native Vertex features
-description: Use Vertex AI context caching, Cloud Storage media, strict response schemas, thinking configuration and native tool choice through Synapse's OpenAI-compatible API.
+title: Native Gemini features
+description: Use Gemini context caching, Cloud Storage media, strict response schemas, thinking configuration and native tool choice through Synapse's OpenAI-compatible API.
 ---
 
-Use the native Vertex lane when a request needs something only Vertex AI can do: reuse a
+Use the native Gemini lane when a request needs something only Gemini can do: reuse a
 context cache, read a video straight from Cloud Storage, force the answer into a JSON schema
 with constrained decoding, or set Gemini's thinking configuration. You keep the OpenAI
-request format and add a `vertex` block; Synapse sends the request to the Vertex REST API
+request format and add a `vertex` block; Synapse sends the request to the Gemini REST API
 directly instead of through the generic OpenAI-compatible adapter, which would drop those
 fields. If a request needs none of this, leave the `vertex` block out and it rides the
 standard lane, with fallback to any provider.
 
 ## How a request reaches the native lane
 
-A request goes to the native Vertex lane when its `vertex` block has `cached_content`,
+A request goes to the native Gemini lane when its `vertex` block has `cached_content`,
 `response_schema` or `thinking_config`, or a `media_uris` entry that starts with `gs://`.
 A `vertex` block with none of these, for example only `https://` media URIs, goes to the
 standard lane, which ignores the block. [Lane detection](../overview/architecture.md#lane-detection)
@@ -29,7 +29,7 @@ On the native lane:
   `native_feature_unsupported`.
 - Synapse always calls `:streamGenerateContent`, and buffers the stream into one response
   for non-streaming clients.
-- Each leg calls Vertex AI in its `region`, or in `VERTEX_LOCATION` when it has none. See
+- Each leg calls Gemini in its `region`, or in `VERTEX_LOCATION` when it has none. See
   [Regions](../configuration/routes.md#regions).
 
 A `strategy = "jev"` route serves native requests from the nearest tier that has a `vertex`
@@ -37,7 +37,7 @@ leg; see [Jev router](jev-router.md#tier-fallback).
 
 ## Context caching
 
-`cached_content` names a Vertex `cachedContents` resource. Synapse passes it as
+`cached_content` names a Gemini `cachedContents` resource. Synapse passes it as
 `cachedContent`, so Gemini reads the cached content instead of you sending it again:
 
 ```json
@@ -50,10 +50,10 @@ leg; see [Jev router](jev-router.md#tier-fallback).
 }
 ```
 
-Synapse does not create or manage caches; create them with the Vertex AI API. A cache is
+Synapse does not create or manage caches; create them with the Gemini platform API. A cache is
 tied to one model and one location, so it must match the leg that serves the request. If
-the cache has expired or belongs to another model or location, Vertex AI rejects the request
-and Synapse returns `400` with Vertex's message. With several `vertex` legs on different
+the cache has expired or belongs to another model or location, Gemini rejects the request
+and Synapse returns `400` with Gemini's message. With several `vertex` legs on different
 models, only the leg that matches the cache can succeed; the others fail with `400` and stop
 the chain, so give cached requests a route whose first `vertex` leg matches the cache.
 
@@ -61,7 +61,7 @@ The [caching tutorial](../get-started/tutorials/native-vertex-caching.md) walks 
 creating a cache and querying it.
 
 :::warning
-The ledger prices cached input tokens at the full `input` price, while Vertex AI bills them
+The ledger prices cached input tokens at the full `input` price, while Gemini bills them
 at a discount. See [Cost ledger](cost-ledger.md#accuracy).
 :::
 
@@ -80,13 +80,13 @@ last user message as a file part with MIME type `video/mp4`:
 
 Because every URI is labelled `video/mp4`, use `media_uris` for video. Send images inline
 instead, as `image_url` content parts with a base64 `data:` URL, which the standard and native
-Vertex lanes both support.
+Gemini lanes both support.
 
 ## Structured output
 
 `response_schema` is a JSON schema that constrains Gemini's output. Synapse sends it as
 `generationConfig.responseSchema` with `responseMimeType` set to `application/json`, so
-Vertex AI uses constrained decoding and the message content is a JSON string that matches
+Gemini uses constrained decoding and the message content is a JSON string that matches
 the schema:
 
 ```json
@@ -104,7 +104,7 @@ the schema:
 ```
 
 Synapse drops Gemini's thinking parts from the content, so the string is only the JSON
-document. Vertex AI accepts a subset of JSON Schema; check Google's structured output
+document. Gemini accepts a subset of JSON Schema; check Google's structured output
 documentation for what `responseSchema` supports.
 
 The OpenAI `response_format` field is not used on the native lane. On the standard lane,
@@ -123,10 +123,10 @@ own `thinking_config`, which always wins. See [Effort](jev-router.md#effort).
 
 ## Tool calling
 
-`tools` in OpenAI format become Vertex `functionDeclarations`, and `tool_choice` is honoured
+`tools` in OpenAI format become Gemini `functionDeclarations`, and `tool_choice` is honoured
 through `toolConfig.functionCallingConfig`:
 
-| `tool_choice` | Vertex `mode` |
+| `tool_choice` | Gemini `mode` |
 |---|---|
 | `"auto"` | `AUTO` |
 | `"none"` | `NONE` |
@@ -137,14 +137,14 @@ Naming one function sets mode `ANY`, which makes the model call a function but d
 restrict it to the one you named.
 
 Tool calls in the response get the ids `call_0`, `call_1` and so on. When you send a tool
-result back, Synapse uses the `role: "tool"` message's `name` as the Vertex function name,
+result back, Synapse uses the `role: "tool"` message's `name` as the Gemini function name,
 so set `name` to the function's name as well as `tool_call_id`. See
 [Streaming and tool calling](streaming-and-tools.md#tool-calling) for the full loop.
 
 ## Other request fields
 
 On the native lane, Synapse also forwards `temperature` and `max_tokens` (as
-`maxOutputTokens`). It sends `system` messages as user turns, not as a Vertex
+`maxOutputTokens`). It sends `system` messages as user turns, not as a Gemini
 `systemInstruction`. Other OpenAI fields, such as `top_p` or `stop`, are not forwarded.
 
 ## Timeouts
@@ -155,11 +155,11 @@ whole response, so a generation that runs longer fails even while it is still pr
 output. Raise the value if you expect long responses. See
 [Streaming and tool calling](streaming-and-tools.md#timeouts).
 
-## Fallback between Vertex legs
+## Fallback between Gemini legs
 
 When opening the stream fails with a `5xx`, `429` or `408` response, a connection error or a
 timeout, Synapse tries the route's next `vertex` leg. Any other `4xx` stops the chain and
-returns `400`. Once Vertex AI has accepted the request, a later failure is not retried, even
+returns `400`. Once Gemini has accepted the request, a later failure is not retried, even
 for non-streaming clients. See [Fallback chains](fallback-chains.md#native-vertex-lane).
 
 ## Gemini SDK clients
@@ -167,7 +167,7 @@ for non-streaming clients. See [Fallback chains](fallback-chains.md#native-verte
 Clients that use Google's Gemini SDKs instead of an OpenAI SDK can call Synapse's
 Gemini-native passthrough endpoints, `POST /v1beta/models/<model>:<action>`,
 `POST /v1/models/<model>:<action>` and `POST /google/models/<model>:<action>`. Synapse
-forwards the body verbatim to Vertex AI with its own credentials, meters `generateContent`
+forwards the body verbatim to Gemini with its own credentials, meters `generateContent`
 and `streamGenerateContent` calls in the ledger, and on a connection error or a `5xx`, `429`
 or `408` response tries the following `vertex` legs of the route that lists that model.
 Every action except `countTokens` and `computeTokens` is scanned under the route's policy,

@@ -81,7 +81,7 @@ El esfuerzo propio del cliente siempre gana en su carril:
 
 - En el carril estándar, un `reasoning_effort` en el cuerpo de la petición sustituye el
   esfuerzo del nivel.
-- En el carril Vertex nativo, un `vertex.thinking_config` sustituye el `thinkingBudget` del
+- En el carril Gemini nativo, un `vertex.thinking_config` sustituye el `thinkingBudget` del
   nivel. El carril nativo ignora `reasoning_effort`, así que enviar solo `reasoning_effort` en
   una petición nativa mantiene el presupuesto del nivel.
 
@@ -95,7 +95,7 @@ cada nivel más difícil, empezando por el más cercano, y después cada nivel m
 empezando por el más cercano. En una ruta de cuatro niveles en la que Jev eligió el segundo,
 el orden es niveles 2, 3, 4, 1. Cada tramo conserva el esfuerzo de su propio nivel.
 
-Las peticiones con [funcionalidades nativas de Vertex](native-vertex.md) solo pueden usar
+Las peticiones con [funcionalidades nativas de Gemini](native-vertex.md) solo pueden usar
 tramos `vertex`. Si el nivel elegido no tiene ninguno, sirve la petición el nivel más cercano
 que sí lo tenga, empezando por los más difíciles. Si ningún nivel tiene un tramo `vertex`, la
 petición falla con `400`.
@@ -151,7 +151,7 @@ configurado, nunca el cuerpo de la respuesta, que podría reproducir texto del c
 Si fallan los tramos del nivel que sirve la petición, entra en juego el
 [fallback entre niveles](#tier-fallback). Cuando fallan todos los tramos de todos los niveles
 elegibles, la petición falla como en una ruta estática: `502` con `all_legs_failed` en el
-carril estándar, o `502` con `upstream_error` en el carril Vertex nativo.
+carril estándar, o `502` con `upstream_error` en el carril Gemini nativo.
 
 ### Sin clave de TypeSafe {#without-a-typesafe-key}
 

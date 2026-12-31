@@ -11,8 +11,8 @@ sitúa entre tus agentes y aquello a lo que llaman: **modelos**, **herramientas*
 - **Modelos.** Los clientes envían peticiones estándar de OpenAI
   `POST /v1/chat/completions`; Synapse enruta cada una por una cadena de fallback de
   proveedores definida en la configuración y registra lo que ha costado. A diferencia de los
-  proxies genéricos compatibles con OpenAI, mantiene un carril Vertex AI nativo —para que
-  las funcionalidades exclusivas de Vertex lleguen intactas— y un carril para TypeSafe
+  proxies genéricos compatibles con OpenAI, mantiene un carril Gemini nativo —para que
+  las funcionalidades exclusivas de Gemini lleguen intactas— y un carril para TypeSafe
   System One (Jev).
 - **Herramientas.** Un gateway MCP enruta el tráfico de herramientas por Streamable HTTP a
   cada servidor, y un **registro** MCP decide a qué servidores puede llegar cada llamante,
@@ -58,9 +58,9 @@ Synapse nació después de evaluar
 proxy compatible con OpenAI delante de todo". Ese enfoque accede a Gemini mediante un
 adaptador genérico con forma de OpenAI, que descarta la caché de contexto, los medios de
 Cloud Storage (`gs://`) y los esquemas de respuesta estrictos. Synapse los conserva enviando
-esas peticiones por un carril Vertex nativo dedicado, mientras que el resto de peticiones
+esas peticiones por un carril Gemini nativo dedicado, mientras que el resto de peticiones
 va por el carril estándar compatible con OpenAI. Obtienes enrutamiento multiproveedor y las
-funcionalidades nativas de Vertex, sin tener que elegir entre uno y otro.
+funcionalidades nativas de Gemini, sin tener que elegir entre uno y otro.
 
 Además, utiliza TypeSafe System One (**Jev**) a lo largo de todo el ciclo de vida de la
 petición: una política de guardrails puede pedir a Jev que clasifique semánticamente las
@@ -81,7 +81,7 @@ su propia idea de qué es un tenant.
 
 Synapse los sirve desde un solo binario, en un solo listener, tras un solo `GatewayAuth`, con
 un solo modelo de alcances. Un tenant registrando su propio servidor MCP y una solicitud
-enrutada a Vertex resuelven el *mismo* tenant, a partir de la misma identidad verificada, y
+enrutada a Gemini resuelven el *mismo* tenant, a partir de la misma identidad verificada, y
 quedan registrados en el mismo ledger. Esa es la afirmación que merece comprobarse, y el
 resto de esta documentación es dónde comprobarla:
 [Registración MCP](../synapse-family/mcp/registration.md) para el modelo de alcances, y
@@ -102,7 +102,7 @@ llamante: sirve como atribución, no como aislamiento. Véase
 
 Usa Synapse cuando:
 
-- Dependes de funcionalidades exclusivas de Vertex, como la caché de contexto, las URIs de
+- Dependes de funcionalidades exclusivas de Gemini, como la caché de contexto, las URIs de
   medios `gs://` o un `responseSchema` estricto, y aun así quieres una API compatible con
   OpenAI con fallback a otros proveedores.
 - Quieres que cada petición se enrute al modelo y al esfuerzo de razonamiento adecuados
@@ -124,18 +124,18 @@ Synapse no encaja bien cuando:
 
 Capacidades nativas:
 
-- **Carril Vertex nativo**: `cachedContent`, URIs de medios `gs://`, `responseSchema`
+- **Carril Gemini nativo**: `cachedContent`, URIs de medios `gs://`, `responseSchema`
   estricto y `thinking_config`, enviados directamente al endpoint `:streamGenerateContent`
-  de Vertex AI. Consulta [Carril Vertex nativo](architecture.md#native-vertex-lane) y la
-  [guía de Vertex nativo](../guides/native-vertex.md).
+  de Gemini. Consulta [Carril Gemini nativo](architecture.md#native-vertex-lane) y la
+  [guía de Gemini nativo](../guides/native-vertex.md).
 - **Llamadas a herramientas nativas**: las herramientas funcionan en los carriles estándar y
-  Vertex nativo; en el carril Vertex nativo, `tool_choice` se respeta mediante `toolConfig` de Vertex. Consulta
+  Gemini nativo; en el carril Gemini nativo, `tool_choice` se respeta mediante `toolConfig` de Gemini. Consulta
   [Streaming y llamadas a herramientas](../guides/streaming-and-tools.md#tool-calling).
 - **Carril Jev**: decisiones tipadas de Jev, además de un modo híbrido que juzga y luego
   extrae en una sola llamada. Consulta [Carril Jev](architecture.md#jev-lane) y la
   [guía del carril Jev](../guides/jev-lane.md).
 - **Router Jev**: nivel y esfuerzo de razonamiento por petición, traducidos a
-  `thinkingBudget` de Vertex en los tramos Vertex nativos e indicados en los encabezados de
+  `thinkingBudget` de Gemini en los tramos Gemini nativos e indicados en los encabezados de
   respuesta `x-synapse-routing` y `x-synapse-tier`. Consulta la
   [guía del router Jev](../guides/jev-router.md) y
   [Rutas Jev](../configuration/routes.md#jev-routes).
@@ -148,7 +148,7 @@ Capacidades nativas:
   [guía del enrutador Jev 2D de arneses](../guides/jev-harness-router.md).
 - **Passthrough nativo de Gemini y Jev**: reenvía llamadas del SDK `@google/genai`
   (`POST /v1beta/models/{model}:{action}`) y de TypeSafe System One
-  (`POST /typesafe/v1/systemone`) con cadenas de fallback en Vertex, guardrails de entrada y
+  (`POST /typesafe/v1/systemone`) con cadenas de fallback en Gemini, guardrails de entrada y
   medición en el registro de costes por tenant. Consulta la
   [referencia de la API HTTP](../reference/http-api.md).
 - **Streaming real**: Synapse siempre hace streaming desde el proveedor upstream, así que
@@ -166,7 +166,7 @@ Compatibilidad y operación:
   incluido `POST /v1/embeddings`. Consulta la
   [referencia de la API HTTP](../reference/http-api.md) y la
   [guía de embeddings](../guides/embeddings.md).
-- **Fallback multiproveedor**: Vertex AI, OpenAI, Qwen (DashScope) y vLLM, Ollama o TGI
+- **Fallback multiproveedor**: Gemini, OpenAI, Qwen (DashScope) y vLLM, Ollama o TGI
   autoalojados a través del proveedor `oai_compat`. Consulta
   [Proveedores](../configuration/providers.md) y
   [Cadenas de fallback](../guides/fallback-chains.md).

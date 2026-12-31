@@ -69,13 +69,13 @@ para modelos autoalojados. Un modelo de embeddings sin entrada se valora a
 entrada, para que el uso de embeddings nunca salga gratis sin que te des cuenta.
 
 Los recuentos de tokens proceden de la respuesta del proveedor. Ten en cuenta dos detalles del
-carril Vertex nativo:
+carril Gemini nativo:
 
 - `input_tokens` incluye los tokens leídos de una caché de contexto, y Synapse los valora al
-  precio `input` completo. Vertex AI factura los tokens en caché con descuento, así que el
+  precio `input` completo. Gemini factura los tokens en caché con descuento, así que el
   registro de costes sobrestima el coste de las peticiones con caché.
-- `output_tokens` es el `candidatesTokenCount` de Vertex AI, que no incluye los tokens de
-  razonamiento. Vertex AI factura los tokens de razonamiento como salida, así que el registro
+- `output_tokens` es el `candidatesTokenCount` de Gemini, que no incluye los tokens de
+  razonamiento. Gemini factura los tokens de razonamiento como salida, así que el registro
   de costes subestima el coste de las peticiones que razonan.
 
 Los precios cambian; consulta la lista de precios de cada proveedor y actualiza el archivo

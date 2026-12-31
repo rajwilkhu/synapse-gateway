@@ -70,7 +70,7 @@ Each provider reads its own credential and endpoint variables. The table lists t
 |---|---|---|
 | `VERTEX_PROJECT_ID` | — | `vertex` and `[guardrails.<name>.model_armor]`: default Google Cloud project ID. |
 | `VERTEX_PROJECT` | — | `vertex` and `[guardrails.<name>.model_armor]`: legacy spelling, read only when `VERTEX_PROJECT_ID` is unset. |
-| `VERTEX_LOCATION` | `global` | `vertex` and `[guardrails.<name>.model_armor]`: location for native Vertex legs without a `region`, Vertex embeddings, and regional Model Armor templates (Model Armor requires a regional location `!= "global"`). |
+| `VERTEX_LOCATION` | `global` | `vertex` and `[guardrails.<name>.model_armor]`: location for native Gemini legs without a `region`, Gemini embeddings, and regional Model Armor templates (Model Armor requires a regional location `!= "global"`). |
 | `GOOGLE_APPLICATION_CREDENTIALS` | — | `vertex` and `[guardrails.<name>.model_armor]`: path to a service-account key, read by Application Default Credentials. |
 | `OPENAI_API_KEY` | — | `openai`: API key. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | `openai`: API base URL. |
@@ -89,7 +89,7 @@ Each provider reads its own credential and endpoint variables. The table lists t
 | `SYNAPSE_STREAM_IDLE_TIMEOUT_SECS` | `60` | Maximum gap, in seconds, between two chunks for non-streaming requests on the standard lane. A leg that stalls this long fails, and the next leg is tried. Streaming requests have no idle timeout once their first chunk arrives. See [Timeouts](../guides/streaming-and-tools.md#timeouts). |
 
 Both values must be whole numbers; anything else stops the gateway at startup. The native
-Vertex lane has no first-chunk or idle timeout: only the provider HTTP timeout bounds it.
+Gemini lane has no first-chunk or idle timeout: only the provider HTTP timeout bounds it.
 
 ## Ledger
 
