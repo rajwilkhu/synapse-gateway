@@ -1,21 +1,52 @@
 name: Release library crate
 
-# Publishes the library crates (synapse-context, synapse-mcp, synapse-a2a) to crates.io.
-# These ship no binary/Docker image, so they have a separate workflow from the
-# binary-crate `release.yml`. Publish order matters: synapse-context must be on
-# crates.io before synapse-mcp (which depends on it). synapse-a2a must be on
-# crates.io before synapse-gateway (which depends on it via the `server` feature).
+# Publishes the library crates to crates.io. These ship no binary/Docker image,
+# so they have a separate workflow from the binary-crate `release.yml`.
+#
+# EVERY path-and-version workspace dependency of synapse-gateway must be
+# publishable from here, or `release.yml`'s crates.io job fails. `cargo publish`
+# resolves a `{ path, version }` dependency from the **registry**, not the path,
+# so a workspace crate that has never been published makes the binary crate
+# unpublishable — with an error that names only the first missing one, so they
+# surface one at a time.
+#
+# That is exactly what happened on v3.0.1: synapse-identity, synapse-task-store
+# and synapse-registration-store were all workspace dependencies that this
+# workflow did not cover and that had never been released, so the crates.io job
+# failed with `no matching package named 'synapse-identity' found` while the
+# Docker image published fine. The three are listed below for that reason.
+#
+# PUBLISH ORDER matters, and only between crates that depend on each other:
+#   * synapse-context before synapse-mcp (which depends on it)
+#   * synapse-a2a before synapse-gateway (via the `server` feature)
+#   * synapse-identity, synapse-task-store and synapse-registration-store
+#     depend on no sibling synapse crate, so they are unordered among
+#     themselves — but all three must precede synapse-gateway.
+#
+# When adding a crate to this workspace, add it here in the same change.
 
 on:
   push:
-    tags: ["synapse-context-v*", "synapse-mcp-v*", "synapse-a2a-v*"]
+    tags:
+      - "synapse-context-v*"
+      - "synapse-mcp-v*"
+      - "synapse-a2a-v*"
+      - "synapse-identity-v*"
+      - "synapse-task-store-v*"
+      - "synapse-registration-store-v*"
   workflow_dispatch:
     inputs:
       crate:
         description: Library crate to release
         required: true
         type: choice
-        options: [synapse-context, synapse-mcp, synapse-a2a]
+        options:
+          - synapse-context
+          - synapse-mcp
+          - synapse-a2a
+          - synapse-identity
+          - synapse-task-store
+          - synapse-registration-store
 
 permissions:
   contents: read
