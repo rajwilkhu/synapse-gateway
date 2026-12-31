@@ -16,12 +16,38 @@ name: Release library crate
 # failed with `no matching package named 'synapse-identity' found` while the
 # Docker image published fine. The three are listed below for that reason.
 #
-# PUBLISH ORDER matters, and only between crates that depend on each other:
-#   * synapse-context before synapse-mcp (which depends on it)
-#   * synapse-a2a before synapse-gateway (via the `server` feature)
-#   * synapse-identity, synapse-task-store and synapse-registration-store
-#     depend on no sibling synapse crate, so they are unordered among
-#     themselves — but all three must precede synapse-gateway.
+# PUBLISH ORDER. Do not hand-maintain this list from memory — run
+# `scripts/publish-order.py`, which derives it from the manifests. The graph as
+# it stands:
+#
+#   synapse-a2a                  -> (no synapse deps)
+#   synapse-context              -> (no synapse deps)
+#   synapse-identity             -> (no synapse deps)
+#   synapse-registration-store   -> (no synapse deps)
+#   synapse-task-store           -> (no synapse deps)
+#   synapse-mcp                  -> synapse-context, synapse-registration-store
+#   synapse-proxy                -> synapse-context, synapse-identity
+#   synapse-gateway              -> synapse-a2a, synapse-identity, synapse-mcp,
+#                                   synapse-registration-store,
+#                                   synapse-task-store
+#
+# An earlier revision of this comment said the three store/identity crates
+# "depend on no sibling synapse crate, so they are unordered among themselves
+# — but all three must precede synapse-gateway". The first clause is true and
+# the second is incomplete, which is worse than saying nothing: it sent a
+# `synapse-mcp` release straight into
+# `no matching package named 'synapse-registration-store' found`, because
+# synapse-mcp depends on it too. synapse-proxy has the same relationship with
+# synapse-identity. The retraction is kept rather than quietly corrected
+# because the shape of the mistake — reading one crate's dependents and
+# generalising — is the one this file keeps inviting.
+#
+# This recurs by construction, so `ci.yml` now runs `scripts/publish-order.py
+# --check`: a workspace crate that is a `{ path, version }` dependency of
+# another and is not releasable from this workflow fails the PR, instead of
+# failing a release months later. `cargo publish` surfaces only the *first*
+# missing dependency, so without that check these arrive one failed release at
+# a time.
 #
 # When adding a crate to this workspace, add it here in the same change.
 
