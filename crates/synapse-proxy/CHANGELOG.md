@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.0.3
+
 ### Added
 
 - **OpenTelemetry 0.32 distributed tracing, W3C Trace Context propagation, structured JSON logs, and opt-in metadata-only HTTP access logs (`src/tracing_otel.rs`, `src/proxy.rs`, `src/dpop_client.rs`, `src/config.rs`)**:
@@ -35,6 +37,8 @@
 ## 0.2.18
 
 ## Unreleased
+
+## 1.0.3
 
 ## 1.0.2
 
