@@ -12,16 +12,23 @@ const QUICKSTART = `docker run --rm -p 8080:8080 -p 9090:9090 \\
   -v "$(pwd)/config:/app/config" \\
   sustentabilitas/synapse-gateway
 
-# In a second terminal:
+# A model, through the LLM gateway:
 curl -s http://localhost:8080/v1/chat/completions \\
   -H "Content-Type: application/json" \\
-  -d '{
-    "model": "gemini-flash",
-    "messages": [{"role": "user", "content": "Describe this video."}],
-    "vertex": {
-      "media_uris": ["gs://cloud-samples-data/video/animals.mp4"]
-    }
-  }'`;
+  -d '{"model": "gemini-flash",
+       "messages": [{"role": "user", "content": "Describe this video."}],
+       "vertex": {"media_uris": ["gs://cloud-samples-data/video/animals.mp4"]}}'
+
+# A tool server this tenant registers for itself, through the MCP registry:
+curl -s -X POST http://localhost:8080/mcp/servers \\
+  -H "Content-Type: application/json" \\
+  -H "x-synapse-tenant: acme" \\
+  -d '{"name": "crm",
+       "url": "https://crm.acme.example.com/mcp",
+       "read_only": true,
+       "headers": {"Authorization": "Bearer acme-crm-token"}}'
+
+# ...then called at {gateway}/mcp/crm, with acme's identity attached.`;
 
 export default function Hero(): ReactNode {
   return (
@@ -29,14 +36,14 @@ export default function Hero(): ReactNode {
       <div className={`container ${styles.inner}`}>
         <div>
           <h1 className={styles.title}>
-            <Translate id="home.hero.title.lead">The LLM gateway that keeps</Translate>{' '}
+            <Translate id="home.hero.title.lead">The gateway your agents</Translate>{' '}
             <span className={styles.accent}>
-              <Translate id="home.hero.title.accent">native power.</Translate>
+              <Translate id="home.hero.title.accent">call through.</Translate>
             </span>
           </h1>
           <p className={styles.subtitle}>
             <Translate id="home.hero.subtitle">
-              One Rust binary. OpenAI, Gemini and Universal Harness Protocol (UHP) on the outside; native Vertex AI, 1D/2D Jev routing and input/output guardrails on the inside. No lowest-common-denominator adapters.
+              One Rust binary for models, tools and the identity between them. An LLM gateway with no lowest-common-denominator adapters, an MCP gateway and registry each tenant can bring its own servers to, and a verified caller identity carried all the way to the tool.
             </Translate>
           </p>
           <div className={styles.buttons}>

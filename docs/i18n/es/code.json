@@ -1,9 +1,9 @@
 {
   "home.meta.title": {
-    "message": "El gateway de LLM que conserva la potencia nativa"
+    "message": "El gateway al que llaman tus agentes para todo"
   },
   "home.meta.description": {
-    "message": "Synapse es un gateway de LLM y arneses de agentes de código abierto escrito en Rust: OpenAI, Gemini y el Protocolo Universal de Arneses (UHP) por fuera, con Vertex AI nativo, enrutamiento Jev 1D/2D y guardrails de entrada y salida por dentro."
+    "message": "Un solo binario en Rust: un gateway de LLM, un gateway y registro MCP multi-tenant, identidad de agente verificada, y egreso con identidad vinculada para código de agente en sandbox."
   },
   "home.community.eyebrow": {
     "message": "Código abierto"
@@ -59,21 +59,6 @@
   "home.arch.bar": {
     "message": "Enrutamiento Jev 1D y 2D · Cadenas de fallback · Guardrails de entrada y salida · Registro de costes · OpenTelemetry"
   },
-  "home.family.proxy": {
-    "message": "Un sidecar de proxy inverso guiado por configuración: enrutamiento por prefijo de path, inyección de contexto, transformaciones de petición y respuesta, y streaming en modo passthrough."
-  },
-  "home.family.a2a": {
-    "message": "Un registro de agentes A2A en memoria, en el puerto de la API del gateway: registra agentes y deja que los clientes los descubran, obtengan sus agent cards y resuelvan sus URL."
-  },
-  "home.family.mcp": {
-    "message": "Un gateway MCP que enruta las llamadas a herramientas hacia servidores registrados bajo demanda e inyecta la identidad de tenant de quien llama, para que las herramientas sepan quién las invoca."
-  },
-  "home.family.eyebrow": {
-    "message": "La familia Synapse"
-  },
-  "home.family.title": {
-    "message": "Más que un gateway"
-  },
   "home.compat.openai": {
     "message": "Los SDK de OpenAI y @google/genai funcionan sin cambios"
   },
@@ -96,13 +81,13 @@
     "message": "Y todo lo que esperas"
   },
   "home.hero.title.lead": {
-    "message": "El gateway de LLM que conserva"
+    "message": "El gateway al que llaman tus agentes"
   },
   "home.hero.title.accent": {
-    "message": "la potencia nativa."
+    "message": "para todo."
   },
   "home.hero.subtitle": {
-    "message": "Un solo binario de Rust. OpenAI, Gemini y el Protocolo Universal de Arneses (UHP) por fuera; Vertex AI nativo, enrutamiento Jev 1D/2D y guardrails de entrada y salida por dentro. Sin adaptadores de mínimo común denominador."
+    "message": "Un solo binario en Rust para los modelos, las herramientas y la identidad que va entre ellos. Un gateway de LLM sin adaptadores de mínimo común denominador, un gateway y registro MCP al que cada tenant puede traer sus propios servidores, y una identidad de llamante verificada que llega hasta la herramienta."
   },
   "home.hero.cta.start": {
     "message": "Empezar"
@@ -534,5 +519,65 @@
   "theme.tags.tagsPageTitle": {
     "message": "Etiquetas",
     "description": "The title of the tag list page"
+  },
+  "home.planes.eyebrow": {
+    "message": "Un binario, cuatro planos"
+  },
+  "home.planes.title": {
+    "message": "Los modelos, las herramientas y la identidad que va entre ellos"
+  },
+  "home.planes.llm.title": {
+    "message": "Gateway de LLM"
+  },
+  "home.planes.llm.description": {
+    "message": "OpenAI, Gemini y UHP por fuera; Vertex AI nativo, enrutado Jev y guardarraíles de entrada/salida por dentro. Sin adaptadores de mínimo común denominador."
+  },
+  "home.planes.mcp.title": {
+    "message": "Gateway y registro MCP"
+  },
+  "home.planes.mcp.description": {
+    "message": "Enruta llamadas a herramientas hacia servidores MCP registrados, y deja que cada tenant registre los suyos. Con alcance por flota, tenant y workspace, resuelto de lo más específico a lo más general, y credenciales de salida cifrables en reposo."
+  },
+  "home.planes.identity.title": {
+    "message": "Identidad de agente"
+  },
+  "home.planes.identity.description": {
+    "message": "SPIFFE, DPoP y OIDC en el borde. El llamante verificado se convierte en una atribución de tenant que el gateway inyecta aguas abajo, de modo que un servidor de herramientas ve quién llama en vez de creerle sin más."
+  },
+  "home.planes.egress.title": {
+    "message": "Egreso con identidad vinculada"
+  },
+  "home.planes.egress.description": {
+    "message": "El código de agente en sandbox sale a través de un proxy que estampa una identidad que no puede elegir, y elimina cualquiera que el llamante haya intentado enviar. Se vincula una vez desde tu plano de control y se aplica a cada solicitud reenviada."
+  },
+  "home.planes.also": {
+    "message": "También lo sirve el mismo binario: un registro de agentes A2A con tareas duraderas y reanudables y compuertas con intervención humana."
+  },
+  "home.planes.also.link": {
+    "message": "Ver A2A →"
+  },
+  "home.tenancy.eyebrow": {
+    "message": "Multi-tenant en el núcleo"
+  },
+  "home.tenancy.title": {
+    "message": "Cada registración tiene un propietario"
+  },
+  "home.tenancy.scopes.title": {
+    "message": "Tres alcances, del más específico al más general"
+  },
+  "home.tenancy.scopes.description": {
+    "message": "Un servidor pertenece a la flota, a un tenant o a un workspace. Resolver un nombre recorre esa cadena y se detiene en la primera fila que encuentra, así que el servidor propio de un tenant gana sobre el del operador con el mismo nombre, y eliminarlo bloquea la herencia en vez de volver al anterior."
+  },
+  "home.tenancy.byo.title": {
+    "message": "Trae tu propio servidor MCP"
+  },
+  "home.tenancy.byo.description": {
+    "message": "Un tenant registra, actualiza, pausa y elimina sus propios servidores mediante una API de autoservicio, sin que un operador edite configuración. Las credenciales de salida son de solo escritura, ninguna ruta de lectura las devuelve, y se pueden cifrar en reposo con AES-256-GCM."
+  },
+  "home.tenancy.auth.title": {
+    "message": "Una frontera solo con autenticación estricta"
+  },
+  "home.tenancy.auth.description": {
+    "message": "Se dice sin rodeos porque decide si algo de lo anterior aísla realmente: el alcance propietario es una frontera real con SYNAPSE_AUTH_MODE=strict, donde procede de un token verificado. Con el valor por omisión, disabled, se lee de un encabezado de la solicitud y lo afirma el propio llamante. Usa strict si dependes de ello."
   }
 }
