@@ -10,7 +10,7 @@ const baseUrl = site.pathname.endsWith('/') ? site.pathname : `${site.pathname}/
 
 const config: Config = {
   title: 'Synapse',
-  tagline: 'The LLM gateway that keeps native power',
+  tagline: 'The gateway your agents call through',
   favicon: 'img/favicon.svg',
 
   future: {

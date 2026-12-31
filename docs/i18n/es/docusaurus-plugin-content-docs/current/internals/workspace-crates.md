@@ -1,32 +1,58 @@
 ---
 sidebar_position: 2
 title: Crates del workspace
-description: Los cinco crates del workspace de Cargo de Synapse, qué hace cada uno y cómo dependen unos de otros.
+description: Los ocho crates del workspace de Cargo de Synapse, qué hace cada uno, cómo dependen unos de otros y cuáles están publicados.
 ---
 
-Synapse es un único workspace de Cargo con cinco crates bajo `crates/`. Los cinco están
-publicados en crates.io, usan la edición 2021 y tienen la licencia MPL-2.0. Las versiones
-de esta página son las del `Cargo.toml` de cada crate en `main`.
+Synapse es un único workspace de Cargo con ocho crates bajo `crates/`. Todos usan la
+edición 2021 y tienen la licencia MPL-2.0. Las versiones de esta página son las del
+`Cargo.toml` de cada crate en `main`.
 
-| Crate | Versión | Nombre de la biblioteca | Binario | Imagen de Docker |
-|---|---|---|---|---|
-| [`synapse-gateway`](#synapse-gateway) | 2.0.0 | `synapse` | `synapse-gateway` | `sustentabilitas/synapse-gateway` |
-| [`synapse-proxy`](#synapse-proxy) | 1.0.0 | `synapse_proxy` | `synapse-proxy` | `sustentabilitas/synapse-proxy` |
-| [`synapse-context`](#synapse-context) | 0.1.1 | `synapse_context` | — | — |
-| [`synapse-a2a`](#synapse-a2a) | 0.2.2 | `synapse_a2a` | — | — |
-| [`synapse-mcp`](#synapse-mcp) | 0.1.4 | `synapse_mcp` | — | — |
+| Crate | Versión | Nombre de la biblioteca | Binario | Imagen de Docker | En crates.io |
+|---|---|---|---|---|---|
+| [`synapse-gateway`](#synapse-gateway) | 3.0.1 | `synapse` | `synapse-gateway` | `sustentabilitas/synapse-gateway` | Sí |
+| [`synapse-proxy`](#synapse-proxy) | 1.0.2 | `synapse_proxy` | `synapse-proxy` | `sustentabilitas/synapse-proxy` | Sí |
+| [`synapse-context`](#synapse-context) | 2.0.0 | `synapse_context` | — | — | Sí |
+| [`synapse-a2a`](#synapse-a2a) | 2.0.0 | `synapse_a2a` | — | — | Sí |
+| [`synapse-mcp`](#synapse-mcp) | 2.0.0 | `synapse_mcp` | — | — | Sí |
+| [`synapse-registration-store`](#synapse-registration-store) | 0.1.0 | `synapse_registration_store` | — | — | **Todavía no** |
+| [`synapse-identity`](#synapse-identity) | 0.1.0 | `synapse_identity` | — | — | **Todavía no** |
+| [`synapse-task-store`](#synapse-task-store) | 0.1.0 | `synapse_task_store` | — | — | **Todavía no** |
+
+Una revisión anterior de esta página decía "Los cinco están publicados en crates.io". Las dos
+mitades dejaron de ser ciertas: hay ocho crates, y los tres más nuevos nunca se han
+publicado, razón por la cual `synapse-gateway 3.0.1` y `synapse-mcp 3.0.0` fallaron ambos en
+su trabajo de crates.io mientras sus imágenes de Docker se publicaban sin problema. Véase
+[Dependencias entre los crates](#dependencies-between-the-crates) para saber por qué una hoja
+sin publicar bloquea a sus dependientes.
 
 ## Dependencias entre los crates {#dependencies-between-the-crates}
 
 ```text
-synapse-gateway ──(feature "server")──► synapse-a2a
+synapse-gateway ──► synapse-a2a, synapse-identity, synapse-mcp,
+                    synapse-registration-store, synapse-task-store
 
-synapse-proxy ──► synapse-context ◄── synapse-mcp
+synapse-mcp     ──► synapse-context, synapse-registration-store
+
+synapse-proxy   ──► synapse-context, synapse-identity
 ```
 
-El gateway y el proxy no dependen el uno del otro. `synapse-context` no tiene dependencias
-dentro del workspace, y `synapse-a2a` tampoco. Nada en el workspace depende de `synapse-mcp`:
-las aplicaciones que se construyen sobre el proxy lo montan por su cuenta.
+El gateway y el proxy siguen sin depender el uno del otro. `synapse-a2a`,
+`synapse-context`, `synapse-identity`, `synapse-registration-store` y `synapse-task-store`
+no tienen dependencias propias dentro del workspace, así que son las hojas.
+
+:::note[Esta lista se deriva, no se mantiene a mano]
+
+Ejecuta `scripts/publish-order.py` para imprimirla a partir de los manifiestos. Es también el
+orden de publicación en crates.io, y eso no es cosmético: `cargo publish` resuelve una
+dependencia `{ path, version }` desde el **registro**, así que un crate del workspace sin
+publicar deja sin publicar a todos sus dependientes, y cargo solo nombra al primero que
+falta. Una revisión anterior de esta página decía "Nada en el workspace depende de
+`synapse-mcp`", lo que dejó de ser cierto cuando el gateway pasó a servir MCP en proceso; un
+grafo escrito a mano aquí se desactualiza en silencio, así que ahora CI lo comprueba
+(`crates are releasable`).
+
+:::
 
 ## synapse-gateway {#synapse-gateway}
 
@@ -110,10 +136,25 @@ Un gateway de Model Context Protocol (MCP) bajo demanda, construido sobre `rmcp`
 clientes hablan MCP sobre Streamable HTTP con `/mcp/{server}`, y el gateway reenvía cada llamada
 al servidor MCP upstream registrado con ese nombre, añadiendo encabezados de identidad desde un
 `ContextStore` compartido según sus reglas configuradas. Si falta una clave de contexto
-obligatoria, la llamada falla antes de contactar con ningún upstream. Los servidores upstream se
-registran en tiempo de ejecución mediante el router de administración
-(`POST /internal/mcp/servers`, `DELETE /internal/mcp/servers/{name}`), opcionalmente con un
-tiempo de vida.
+obligatoria, la llamada falla antes de contactar con ningún upstream.
+
+**También es el registro, no solo el gateway** —la parte que esta sección omitía—. Los
+servidores se registran de tres maneras, no de una:
+
+- el router de administración del operador (`POST /internal/mcp/servers`,
+  `DELETE /internal/mcp/servers/{name}`), opcionalmente con un tiempo de vida;
+- de forma declarativa, desde `config/mcp.toml` o un CRD `SynapseMcpServer`;
+- **por un tenant, para sí mismo**, mediante las rutas de autoservicio que el gateway monta
+  en su listener público: véase
+  [Registración de autoservicio con alcance de tenant](../synapse-family/mcp/registration.md#self-service-registration).
+
+Cada registración pertenece exactamente a un alcance —flota, tenant o tenant+workspace— y
+resolver un nombre recorre esa cadena del más específico al más general, deteniéndose en la
+primera fila que encuentra. Una lápida `Shadowed` o una pausa `Disabled` *cortan* ese
+recorrido en vez de dejarlo pasar, de modo que a un tenant que eliminó o pausó un servidor
+nunca se le sirve en silencio el del operador. Los tipos de alcance y visibilidad viven en
+[`synapse-registration-store`](#synapse-registration-store), que también alberga el almacén
+duradero que hay detrás.
 
 El crate proporciona routers y un struct de métricas, no un binario: una aplicación monta
 `mcp_gateway_router` y `mcp_admin_router` junto a sus propios listeners y le pasa el
@@ -123,3 +164,55 @@ admitidas, en [Limitaciones](../reference/limitations-roadmap.md#synapse-mcp).
 
 - crates.io: [synapse-mcp](https://crates.io/crates/synapse-mcp)
 - docs.rs: [synapse-mcp](https://docs.rs/synapse-mcp)
+
+## synapse-registration-store
+
+El almacén duradero tras las registraciones MCP, y los tipos que le dan propietario a una
+registración.
+
+Define el trait `RegistrationStore` (`upsert`, `get`, `list_for_scope`, `list_all`,
+`delete`, `delete_expired`), la `ScopedRegistration` en la que se decodifica una fila,
+`McpScope` —el par `{tenant, workspace}` cuyos componentes ausentes significan «flota»— y
+`Visibility`, donde `Shadowed` es una lápida de borrado y `Disabled` una pausa reversible.
+Ambas *enmascaran* su alcance padre en vez de dejar pasar la resolución hacia él, que es la
+propiedad que impide que a un tenant que borró o pausó un servidor se le sirva en silencio el
+upstream del operador con las credenciales del operador.
+
+El crate incluye un backend en memoria y, tras la feature `conformance`, la suite que todo
+backend debe satisfacer: los mismos casos se ejecutan para las implementaciones en memoria,
+SQLite y Postgres, así que un backend no puede discrepar en silencio de sus hermanos.
+`synapse-gateway` alberga los dos backends duraderos, porque son dependencias `sqlx` suyas y
+no de este crate.
+
+- crates.io: [synapse-registration-store](https://crates.io/crates/synapse-registration-store)
+- docs.rs: [synapse-registration-store](https://docs.rs/synapse-registration-store)
+
+## synapse-identity
+
+La identidad del llamante en el borde, como verificación y no como afirmación.
+
+Cubre la verificación de par SPIFFE/mTLS (extraer y comparar un SAN `spiffe://` del
+certificado del par), la comprobación de pruebas de posesión DPoP y la validación de tokens
+OIDC. Qué hace el gateway con el resultado es asunto de `synapse-gateway` —véase
+[`SYNAPSE_AUTH_MODE`](../synapse-family/mcp/security.md)—, pero la distinción que traza este
+crate es la que sostiene todo lo demás: una identidad *verificada* puede ser una frontera de
+aislamiento; una afirmada solo puede ser atribución.
+
+`synapse-proxy` lo usa por la misma razón desde el otro lado: vincular una identidad que una
+carga de trabajo en sandbox no pueda elegir exige primero establecer una que no pueda
+falsificar.
+
+- crates.io: [synapse-identity](https://crates.io/crates/synapse-identity)
+- docs.rs: [synapse-identity](https://docs.rs/synapse-identity)
+
+## synapse-task-store
+
+El almacén duradero tras las tareas A2A: el trait `TaskStore`, los registros de tareas y
+eventos, el modelo de arrendamiento que permite a una réplica reclamar una tarea sin que otra
+la duplique y —como en `synapse-registration-store`— una suite de conformidad tras una
+feature `conformance` que todos sus backends satisfacen. Véase
+[Agentes ambientales](../overview/ambient-agents.md) para el ciclo de vida al que sirven
+estos registros.
+
+- crates.io: [synapse-task-store](https://crates.io/crates/synapse-task-store)
+- docs.rs: [synapse-task-store](https://docs.rs/synapse-task-store)

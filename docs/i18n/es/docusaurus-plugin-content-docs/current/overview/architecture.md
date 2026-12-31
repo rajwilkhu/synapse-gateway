@@ -1,8 +1,13 @@
 ---
 sidebar_position: 2
 title: Arquitectura
-description: Cómo lleva Synapse una petición de chat completion a través de los guardrails, la planificación de la ruta, uno de tres carriles y una cadena de fallback de proveedores.
+description: Cómo Synapse mueve una petición de chat completion por los guardrails, la planificación de ruta, uno de tres carriles y una cadena de fallback de proveedores, y cómo una llamada a herramienta MCP toma un camino distinto por el mismo binario.
 ---
+
+Esta página trata del camino de los **modelos**: cómo Synapse sirve un chat completion. El
+gateway también sirve un camino de herramientas MCP, y los dos difieren lo bastante como
+para separarlos: véase [El camino de una petición MCP](#the-mcp-request-path) más abajo, y
+[Registración MCP](../synapse-family/mcp/registration.md) para el detalle.
 
 Synapse acepta peticiones de chat completion compatibles con OpenAI y sirve cada una a
 través de uno de tres carriles de backend: el carril **estándar**, el carril **Vertex
@@ -135,3 +140,54 @@ La detección de carril y la estrategia de enrutamiento son independientes. En u
 carril sigue dependiendo del cuerpo de la petición: una petición Vertex nativa la sirve el
 nivel más cercano que tenga un tramo `vertex`. Consulta la
 [guía del router Jev](../guides/jev-router.md).
+
+## El camino de una petición MCP {#the-mcp-request-path}
+
+Una llamada a herramienta no pasa en absoluto por los carriles anteriores. Llega a
+`/mcp/{server}` como MCP sobre Streamable HTTP y se sirve así:
+
+```text
+                      ┌──────────────────────────────────────────┐
+  cliente MCP ──────► │ GatewayAuth (SYNAPSE_AUTH_MODE)          │
+  POST /mcp/{server}  │   SPIFFE / DPoP / OIDC → tenant verificado│
+                      └────────────────┬─────────────────────────┘
+                                       ▼
+                      ┌──────────────────────────────────────────┐
+                      │ Resolución de alcance, del más específico│
+                      │   workspace → tenant → flota             │
+                      │   la primera fila encontrada corta;      │
+                      │   una lápida o pausa corta sin resultado  │
+                      └────────────────┬─────────────────────────┘
+                                       ▼
+                      ┌──────────────────────────────────────────┐
+                      │ RBAC (política de acceso) + cuotas       │
+                      │   denegar gana, por servidor y por tool  │
+                      └────────────────┬─────────────────────────┘
+                                       ▼
+                      ┌──────────────────────────────────────────┐
+                      │ Llamada al upstream                      │
+                      │   url registrada + encabezados de salida │
+                      │   almacenados + identidad inyectada      │
+                      └──────────────────────────────────────────┘
+```
+
+Cuatro cosas difieren del camino de los modelos, y cada una es la razón de que exista un
+diagrama aparte:
+
+- **La ruta se resuelve por llamante, no por configuración.** Dos tenants que envíen la
+  misma petición a `/mcp/crm` pueden alcanzar upstreams distintos, porque `crm` se resuelve
+  por la cadena de alcances de cada uno. Nada en el camino de los modelos se comporta así.
+- **Las registraciones son datos, no configuración.** Un tenant puede crear, actualizar,
+  pausar y eliminar sus propios servidores en caliente mediante la API de autoservicio; una
+  ruta de proveedor no se puede cambiar sin recargar.
+- **El gateway guarda la credencial del upstream.** Los `headers` de salida de una
+  registración se almacenan y se adjuntan al llamar —cifrables en reposo y nunca devueltos
+  por ninguna ruta de lectura—. El camino de los modelos lee las credenciales de proveedor
+  del entorno del proceso.
+- **Dos compuertas, y denegar gana.** La resolución responde *si este llamante puede ver
+  este servidor*; la política de acceso responde después *si puede usar esta herramienta en
+  él*. Un servidor que resuelve aún puede ser rechazado herramienta por herramienta.
+
+El catálogo en `GET /mcp/servers` es la vista de esa misma resolución orientada al agente:
+lista lo que el llamante puede alcanzar, filtrado por RBAC, con cada URL upstream reescrita
+a `{gateway}/mcp/{name}` para que un nombre de host privado nunca salga del gateway.
